@@ -41,7 +41,7 @@ BASE = ("ld-linux-x86-64", "ld-linux-armhf", "ld-linux", "ld-musl-armhf", "libc"
 
 # Between the program and the compositor
 
-class Relay:
+class Watch:
     """Stands between a program and the compositor, passes everything on and notes when frames come.
 
     It is a process of its own, so that what this script does meanwhile delays nothing.
@@ -49,12 +49,7 @@ class Relay:
 
     def __init__(self, hold=0):
         self.path = f"{drive.display_path()}.measure-{os.getpid()}"
-        real = drive.display_path()
-        if os.path.exists(self.path):
-            os.unlink(self.path)
-        door = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
-        door.bind(self.path)
-        door.listen(8)
+        door = drive.open_door(self.path)
         self.told, tell = os.pipe()
         wait, self.go_on = os.pipe()
         self.pid = os.fork()
@@ -62,7 +57,11 @@ class Relay:
             try:
                 os.close(self.told)
                 os.close(self.go_on)
-                Passing(door, real, tell, wait, hold).run()
+                notes = Notes(tell, wait, hold)
+                relay = drive.Relay(door, lambda client, server: Watched(client, server, notes))
+                # The other end closes when this script ends, however it ends.
+                relay.doors[wait] = lambda _: os._exit(0)
+                relay.run()
             finally:
                 os._exit(0)
         door.close()
@@ -70,8 +69,8 @@ class Relay:
         os.close(wait)
         self.rest = b""
 
-    def events(self, seconds=0):
-        """What happened: lists of a word, the time and more."""
+    def frames(self, seconds=0):
+        """The frames that came: when, from which process, and whether in memory both share."""
         while select.select([self.told], [], [], seconds)[0]:
             seconds = 0
             data = os.read(self.told, 65536)
@@ -92,96 +91,37 @@ class Relay:
         os.unlink(self.path)
 
 
-class Passing:
-    """The relay's own process."""
+class Notes:
+    """The watching process's side of the pipes."""
 
-    def __init__(self, door, real, tell, wait, hold):
-        self.door, self.real, self.tell, self.wait, self.hold, self.links = door, real, tell, wait, hold, []
+    def __init__(self, tell, wait, hold):
+        self.tell, self.wait, self.hold, self.last = tell, wait, hold, 0
 
-    def run(self):
-        while True:
-            reads, writes = [self.door], []
-            for link in self.links:
-                for way in link.ways:
-                    (writes if way.data else reads).append(way.to if way.data else way.source)
-            readable, writable, _ = select.select(reads, writes, [])
-            if self.door in readable:
-                client, _ = self.door.accept()
-                server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
-                server.connect(self.real)
-                self.links.append(Link(client, server, self))
-            for link in list(self.links):
-                for way in link.ways:
-                    if not way.data and way.source in readable and not way.take() or way.data and way.to in writable and not way.give():
-                        self.links.remove(link)
-                        link.close()
-                        break
-
-    def say(self, *what):
-        os.write(self.tell, json.dumps(what).encode() + b"\n")
+    def frame(self, at, pid, shared):
+        # A window made of several surfaces commits them together: one frame.
+        if at - self.last > 0.003:
+            os.write(self.tell, json.dumps((at, pid, shared)).encode() + b"\n")
+            self.hold -= 1
+            if self.hold == 0:
+                os.read(self.wait, 1)
+        self.last = at
 
 
-class Way:
-    """One direction of a connection."""
-
-    def __init__(self, source, to, heard=None):
-        self.source, self.to, self.heard, self.data, self.fds = source, to, heard, b"", []
-
-    def take(self):
-        try:
-            self.data, self.fds, _, _ = socket.recv_fds(self.source, 65536, 253)
-        except BlockingIOError:
-            return True
-        except OSError:
-            return False
-        if not self.data:
-            return False
-        at, data = time.monotonic(), self.data
-        going = self.give()
-        if self.heard:
-            self.heard(at, data)
-        return going
-
-    def give(self):
-        try:
-            sent = socket.send_fds(self.to, [self.data], self.fds) if self.fds else self.to.send(self.data)
-        except BlockingIOError:
-            return True
-        except OSError:
-            return False
-        self.data = self.data[sent:]
-        for fd in self.fds:
-            os.close(fd)
-        self.fds = []
-        return True
-
-
-class Link:
+class Watched:
     """A connection of the program's, and what is known of its windows."""
 
-    def __init__(self, client, server, passing):
-        client.setblocking(False)
-        server.setblocking(False)
-        self.passing, self.rest, self.windows, self.last = passing, b"", 0, 0
+    def __init__(self, client, server, notes):
+        self.ways = drive.Way(client, server, after=self.listen), drive.Way(server, client)
+        self.notes, self.rest = notes, b""
         self.pid = struct.unpack("=3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
-        # Objects by number: what they are. Surfaces: whether they are part of a window, and have something new to show.
+        # Objects by number: what they are. Surfaces: whether they are part of a window, have something new to show, and where that is.
         self.things, self.surfaces, self.roles = {1: "display"}, {}, {}
-        self.ways = Way(client, server, self.listen), Way(server, client)
-
-    def close(self):
-        for way in self.ways:
-            way.source.close()
 
     def listen(self, at, data):
-        self.rest += data
-        while len(self.rest) >= 8:
-            thing, word = struct.unpack_from("=II", self.rest)
-            size = word >> 16
-            if len(self.rest) < size:
-                return
+        found, self.rest = drive.messages(self.rest + data)
+        for thing, number, body, _ in found:
             if thing in self.things:
-                self.request(at, thing, self.things[thing], word & 0xFFFF, self.rest[8:size])
-            self.rest = self.rest[size:]
+                self.request(at, thing, self.things[thing], number, body)
 
     def request(self, at, thing, kind, number, body):
         words = struct.unpack_from(f"={min(3, len(body) // 4)}I", body)
@@ -189,11 +129,15 @@ class Link:
             self.things[words[0]] = "registry"
         elif kind == "registry" and number == 0:
             name, end = drive.read_text(body, 4)
-            if name in ("wl_compositor", "wl_subcompositor", "xdg_wm_base"):
+            if name in ("wl_compositor", "wl_subcompositor", "xdg_wm_base", "wl_shm"):
                 self.things[struct.unpack_from("=II", body, end)[1]] = name
         elif kind == "wl_compositor" and number == 0:
             self.things[words[0]] = "surface"
-            self.surfaces[words[0]] = {"window": False, "new": False}
+            self.surfaces[words[0]] = {"window": False, "new": False, "shared": False}
+        elif kind == "wl_shm" and number == 0:
+            self.things[words[0]] = "pool"
+        elif kind == "pool" and number == 0:
+            self.things[words[0]] = "buffer"
         elif kind == "wl_subcompositor" and number == 1 and words[1] in self.surfaces:
             self.surfaces[words[1]]["window"] = True
         elif kind == "xdg_wm_base" and number == 2:
@@ -202,22 +146,15 @@ class Link:
         elif kind == "xdg_surface" and number == 1 and self.roles[thing] in self.surfaces:
             self.things[words[0]] = "toplevel"
             self.surfaces[self.roles[thing]]["window"] = True
-        elif kind == "toplevel" and number == 2:
-            self.passing.say("title", at, drive.read_text(body, 0)[0])
         elif kind == "surface" and number == 1:
             self.surfaces[thing]["new"] = words[0] != 0
+            self.surfaces[thing]["shared"] = self.things.get(words[0]) == "buffer"
         elif kind == "surface" and number == 6:
             surface = self.surfaces[thing]
             if surface["window"] and surface["new"]:
                 surface["new"] = False
-                # A window made of several surfaces commits them together: one frame.
-                if at - self.last > 0.003:
-                    self.passing.say("frame", at, self.pid)
-                    self.passing.hold -= 1
-                    if self.passing.hold == 0:
-                        os.read(self.passing.wait, 1)
-                self.last = at
-        elif number == 0 and kind in ("surface", "xdg_surface", "toplevel"):
+                self.notes.frame(at, self.pid, surface["shared"])
+        elif number == 0 and kind in ("surface", "xdg_surface", "toplevel", "buffer") or number == 1 and kind == "pool":
             del self.things[thing]
             self.surfaces.pop(thing, None)
 
@@ -264,9 +201,21 @@ def status(pids, field):
     return sum(int(line.split()[1]) for pid in pids for line in lines(f"/proc/{pid}/status") if line.startswith(field + ":"))
 
 
-def sleeps(pids):
-    """How often all threads went to sleep, which is as often as they woke."""
-    return sum(int(line.split()[1]) for pid in pids for path in glob.glob(f"/proc/{pid}/task/*/status") for line in lines(path) if line.startswith("voluntary"))
+class Sleep:
+    """How often the threads go to sleep from now on, which is as often as they wake."""
+
+    def __init__(self, pids):
+        self.pids, self.before = pids, self.read(pids)
+
+    @staticmethod
+    def read(pids):
+        return {
+            path: int(line.split()[1])
+            for pid in pids for path in glob.glob(f"/proc/{pid}/task/*/status") for line in lines(path) if line.startswith("voluntary")
+        }
+
+    def times(self):
+        return sum(count - self.before.get(path, 0) for path, count in self.read(self.pids).items())
 
 
 class Work:
@@ -341,20 +290,20 @@ class Run:
     """A program that was started, with a window on the screen."""
 
     def __init__(self, program, stage, hold=0):
-        self.stage, self.driver, self.frames, self.title = stage, stage.driver, [], ""
-        self.relay = Relay(hold)
+        self.stage, self.driver, self.frames, self.shared = stage, stage.driver, [], False
+        self.watch = Watch(hold)
         words = shlex.split(program["command"])
         words = [w.replace("{}", stage.start) for w in words] if any("{}" in w for w in words) else words + [stage.start]
-        home = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_SOCKET", "DISPLAY")} | {"WAYLAND_DISPLAY": os.path.basename(self.relay.path)}
+        home = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_SOCKET", "DISPLAY")} | {"WAYLAND_DISPLAY": os.path.basename(self.watch.path)}
         log = drive.display_path() + ".log"
         to_log = [(os.POSIX_SPAWN_OPEN, 1, log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), (os.POSIX_SPAWN_DUP2, 1, 2)]
         self.began = time.monotonic()
         try:
             self.child = os.posix_spawnp(words[0], words, home, file_actions=to_log, setpgroup=0)
         except OSError as e:
-            self.relay.end()
+            self.watch.end()
             raise Wrong(f"can't start {words[0]}: {e.strerror}")
-        self.pid = None
+        self.log, self.pid = log, None
         while not self.frames:
             self.look(0.5)
             if not self.frames and time.monotonic() - self.began > 60:
@@ -363,12 +312,9 @@ class Run:
                 raise Wrong(f"{program['name']} showed no window within a minute. Is it running already, and hands over to that one? It said:\n{said}")
 
     def look(self, seconds=0):
-        for what, at, more in self.relay.events(seconds):
-            if what == "frame":
-                self.frames.append(at)
-                self.pid = self.pid or more
-            else:
-                self.title = more
+        for at, pid, shared in self.watch.frames(seconds):
+            self.frames.append(at)
+            self.pid, self.shared = self.pid or pid, shared
 
     def still(self, since, limit=20):
         """Waits until the window has stood still for a while. Answers the ms from `since` to its last frame, or None if it never rests."""
@@ -407,7 +353,7 @@ class Run:
                 except ProcessLookupError:
                     pass
             time.sleep(0.03)
-        self.relay.end()
+        self.watch.end()
         # The compositor takes the window away and gives the keyboard to nobody.
         self.driver.pause(150)
 
@@ -483,7 +429,7 @@ def find_full(program, stage, shots):
             if shots:
                 picture(f"{shots}-frame-{number}.png")
             if finished is None:
-                run.relay.release()
+                run.watch.release()
                 run.still(run.began)
                 stage.driver.pause(500)
                 finished = picture()
@@ -532,6 +478,7 @@ def whole(program, stage, note, rest, pictures=None):
     try:
         note("still", run.still(run.began))
         note("first", run.full(program))
+        note("frame", (run.frames[0] - run.began) * 1000)
         driver.pause(3000)
         remember("start")
         show("start")
@@ -581,16 +528,18 @@ def whole(program, stage, note, rest, pictures=None):
         # What a program does once after work, it may do; what it does all the time counts.
         driver.pause(min(5, rest / 3) * 1000)
         pids = run.all()
-        work, before, since = Work(pids), sleeps(pids), time.monotonic()
+        work, sleep, since = Work(pids), Sleep(pids), time.monotonic()
         driver.pause((rest - min(5, rest / 3)) * 1000)
         seconds = time.monotonic() - since
-        note("wakes", (sleeps(pids) - before) / seconds)
+        note("wakes", sleep.times() / seconds)
         note("rest work", work.spent() / seconds)
         remember("rest")
         note("threads", status(run.all(), "Threads"))
         note("peak", status(run.all(), "VmHWM") / 1024)
         binary, program["libraries"], program["files"] = mapped(run.all())
-        program["size"], program["stripped"] = os.path.getsize(binary), stripped(binary)
+        program["stripped"] = stripped(binary)
+        program["drawn"] = "by the processor" if run.shared else "by the graphics driver"
+        program["said"] = [line[:200] for line in lines(run.log)[-4:]]
     finally:
         run.stop()
 
@@ -603,6 +552,7 @@ def quick(program, stage, note, name):
         note(name, run.full(program))
         if name == "first":
             note("still", still)
+            note("frame", (run.frames[0] - run.began) * 1000)
     finally:
         run.stop()
 
@@ -619,6 +569,7 @@ def push_out(program):
 
 ROWS = [
     ("", "Start", ""),
+    ("frame", "until the first frame, empty or not", "ms"),
     ("first", "until a frame has contents", "ms"),
     ("still", "until it stands still", "ms"),
     ("cold", "contents, files not in memory", "ms"),
@@ -674,12 +625,13 @@ def table(results):
     text = "\n".join("  ".join(cell.ljust(wide[i]) if i == 0 and len(row) > 1 else cell.rjust(wide[i]) if i else cell for i, cell in enumerate(row)).rstrip() for row in rows)
     for r, libraries in zip(results, own):
         names = [f"{name} {size / 1024:.0f}" for name, size in sorted(libraries.items(), key=lambda x: -x[1])]
-        text += f"\n\n{r['name']}: {r['command']}\n  {r['machine']}\n  libraries, KiB: {', '.join(names) or 'none'}"
+        text += f"\n\n{r['name']}: {r['command']}\n  {r['machine']}\n  drawn {r['drawn']}\n  libraries, KiB: {', '.join(names) or 'none'}"
+        text += "".join(f"\n  it said: {line}" for line in r["said"])
     return text
 
 
 def detour():
-    """How many ms the relay adds each time a program waits for an answer of the compositor."""
+    """How many ms watching adds each time a program waits for an answer of the compositor."""
     def trip(path):
         wire, took = drive.Wire(path), []
         for _ in range(200):
@@ -689,11 +641,11 @@ def detour():
         wire.socket.close()
         return statistics.median(took) * 1000
 
-    relay = Relay()
+    watch = Watch()
     try:
-        return trip(relay.path) - trip(drive.display_path())
+        return trip(watch.path) - trip(drive.display_path())
     finally:
-        relay.end()
+        watch.end()
 
 
 def machine(driver):
