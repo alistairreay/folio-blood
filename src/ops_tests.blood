@@ -565,8 +565,8 @@ test "folders are copied, moved and deleted as deep as a path goes" {
         let t = temp()
         let home = t.home()
         let deep = t.path("deep")
-        // The copy's paths are the longest there can be.
-        while deep.len() < 4090 { deep = "$deep/a" }
+        // The copy's paths are about the longest there can be, with room for the longer name of the other drive.
+        while deep.len() < 4076 { deep = "$deep/a" }
         assert folio.sys.make_dirs(deep) == 0
         let copied = moving(home, [t.path("deep")], t.folder("to"), .Copy)?.answer()
         assert copied.run.error.is_empty() && folio.sys.exists("${t.path("to")}${deep[t.at.len()..]}")
@@ -574,7 +574,8 @@ test "folders are copied, moved and deleted as deep as a path goes" {
         assert gone.run.failures.is_empty() && t.list("to") == ""
         let .Some(other) = elsewhere() else { t.gone(); return }
         let moved = moving(home, [t.path("deep")], other.at, .Move)?.answer()
-        assert moved.run.error.is_empty() && !t.has("deep") && other.has("deep/a/a")
+        assert say(moved.run.error) == ""
+        assert !t.has("deep") && other.has("deep/a/a")
         t.gone()
         other.gone()
     }

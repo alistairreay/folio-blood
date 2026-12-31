@@ -55,7 +55,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
         let cell = k.side(folio.scene.box((i % n).to_f64() * g.wide, folio.rows.top(l, g.high, i / n, from), g.wide, g.high), whole)
         let mood = Mood {
             on: r.selected, ring: look.cursor && f.cursor == at && !r.selected, hover: look.hover == at, drop: look.drop == at,
-            cut: !look.cut.is_empty() && look.cut.contains(f.path_of(i)),
+            cut: !k.cut.is_empty() && k.cut.contains(f.path_of(i)),
         }
         l.part()
         let b = art(g, cell)

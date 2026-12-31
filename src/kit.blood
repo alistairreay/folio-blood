@@ -5,6 +5,8 @@ pub struct Kit {
     pub ink: folio.ink.Ink = folio.ink.Ink.new(),
     pub theme: folio.theme.Theme = folio.theme.Theme.new(),
     pub words: folio.words.Words = folio.words.Words.english(),
+    /// Files that were cut and are not pasted yet, which look like it wherever they are shown.
+    pub cut: Set<str> = Set.new(),
     /// The home directory, which paths are shortened by.
     pub home: str = "/",
     /// Pictures of files that are there or on their way, and those to be made. `fresh` goes up when
