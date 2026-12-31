@@ -26,7 +26,7 @@ priv fn Win.rest(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } {
     w.menu("Open - Trash")
     let _ = w.frame()
 }
-priv fn Win.finger(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } { folio.hand.touch_move(mut w.front, mut w.hand, mut w.kit, mut w.desk, 3, p.0, p.1, 0); let _ = w.frame() }
+priv fn Win.slide(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } { folio.hand.touch_move(mut w.front, mut w.hand, mut w.kit, mut w.desk, 3, p.0, p.1, 0); let _ = w.frame() }
 priv fn Win.lift_off(mut w: Win) needs { folio.sys.Sys } { folio.hand.touch_up(mut w.front, mut w.hand, mut w.kit, mut w.desk, 3, 0, 0.0); let _ = w.frame() }
 /// The middle of a file's row, or of its tile.
 priv fn Win.spot(w: Win, name: str) -> (f64, f64) {
@@ -80,7 +80,7 @@ test "a long press beside the files has the folder's menu, and lifts nothing" {
         w.rest((b.x + 100.0, b.bottom() - 50.0))
         assert w.phase() == .Nothing && !w.shown(folio.front.DIM)
         assert w.deeds.len() == 1 && (if w.deeds[0] is .Menu { path, folder, .. } { path.is_empty() && folder == w.at } else { false })
-        w.finger((b.x + 200.0, b.bottom() - 50.0))
+        w.slide((b.x + 200.0, b.bottom() - 50.0))
         assert w.phase() == .Nothing && w.front.pop.menu.is_some()
         w.gone()
     }
@@ -92,7 +92,7 @@ test "without touch mode a finger that rests has the menu, and then the window c
         let at = w.spot("b.txt")
         w.rest(at)
         assert w.phase() == .Nothing && !w.shown(folio.front.HELD) && w.hand.taken().is_none()
-        w.finger((at.0 + 40.0, at.1))
+        w.slide((at.0 + 40.0, at.1))
         assert w.phase() == .Nothing && w.hand.taken() is .Some(_)
         w.gone()
     }
@@ -128,7 +128,7 @@ test "in select mode what is lifted joins the rest, and else it is all there is"
             w.rest(w.spot("b.txt"))
             assert w.folder().selected == n
             let _ = w.dropped()
-            w.finger(w.spot("d"))
+            w.slide(w.spot("d"))
             assert w.phase() == .Dragged && w.shown(folio.front.COUNT)
             w.lift_off()
             assert w.dropped() == [if picking { "a.txt b.txt c.txt > d" } else { "b.txt c.txt > d" }]
@@ -143,15 +143,15 @@ test "moved on, a lifted file is dragged, folders spring open under it, and take
             let w = touches(["a.txt", "Alfama/x.txt", "Belem/"], mode)
             let at = w.spot("a.txt")
             w.rest(at)
-            w.finger((at.0 + 8.0, at.1 - 8.0))
+            w.slide((at.0 + 8.0, at.1 - 8.0))
             assert w.phase() == .Lifted && w.front.pop.menu.is_some()
-            w.finger((at.0 + 8.0, at.1 - 9.0))
+            w.slide((at.0 + 8.0, at.1 - 9.0))
             assert w.phase() == .Dragged && w.front.pop.menu.is_none() && !w.shown(folio.front.DIM) && w.shown(folio.front.HELD) && !w.shown(folio.front.COUNT)
             // Where it is already it can't go, and no folder opens.
             assert !w.shown(folio.front.SAYS) && w.front.lift.says.is_empty() && !w.shown(folio.front.RING)
 
             let row = w.folder().row_named("Alfama")
-            w.finger(w.spot("Alfama"))
+            w.slide(w.spot("Alfama"))
             assert w.front.lift.says == "Move to Alfama" && w.shown(folio.front.SAYS) && w.shown(folio.front.RING)
             assert w.pane().here.drop == row && w.front.halves[0].hint.is_empty()
             let _ = w.frame(999)
@@ -175,12 +175,12 @@ test "let go of where nothing takes it, a file stays" {
         w.rest(w.spot("d"))
         let _ = w.dropped()
         // On itself, on the empty bar, and out of the window.
-        for p in [(w.spot("d").0 + 60.0, w.spot("d").1), (900.0, 5.0), (0.0 - 20.0, 5000.0)] { w.finger(p); assert w.phase() == .Dragged && w.front.lift.says.is_empty() }
+        for p in [(w.spot("d").0 + 60.0, w.spot("d").1), (900.0, 5.0), (0.0 - 20.0, 5000.0)] { w.slide(p); assert w.phase() == .Dragged && w.front.lift.says.is_empty() }
         w.lift_off()
         assert w.phase() == .Nothing && w.deeds.is_empty()
         // Taken over by the compositor, it is put back.
         w.rest(w.spot("d"))
-        w.finger(w.on(.Bar(0, folio.bar.CRUMB, 0)))
+        w.slide(w.on(.Bar(0, folio.bar.CRUMB, 0)))
         assert w.front.lift.says == "Move to ~" && w.front.halves[0].crumb_drop == 0
         w.deeds.clear()
         folio.hand.cancel(mut w.front, mut w.hand)
@@ -201,9 +201,9 @@ test "the sidebar takes what a finger drags, and says it by its own names" {
         w.settle()
         for (row, says, rings) in [(0u32, "Move to A stick", true), (1u32, "", false), (2u32, "Move to Trash", false)] {
             w.rest(w.spot("a.txt"))
-            w.finger(w.on(.Side(folio.side.ROW, 0)))
+            w.slide(w.on(.Side(folio.side.ROW, 0)))
             assert w.front.side.dragging
-            w.finger(w.on(.Side(folio.side.ROW, row)))
+            w.slide(w.on(.Side(folio.side.ROW, row)))
             assert w.front.lift.says == says && w.shown(folio.front.RING) == rings && w.shown(folio.front.SAYS) == !says.is_empty()
             w.deeds.clear()
             w.lift_off()
@@ -211,15 +211,15 @@ test "the sidebar takes what a finger drags, and says it by its own names" {
             match row { 0 => { assert w.dropped() == ["a.txt > b"] }, 2 => { assert w.deeds[0] is .Trash(_) }, _ => {} }
         }
         w.rest(w.spot("a.txt"))
-        w.finger(w.on(.Side(folio.side.ROW, 0)))
-        w.finger(w.on(.Side(folio.side.PIN_HERE, 0)))
+        w.slide(w.on(.Side(folio.side.ROW, 0)))
+        w.slide(w.on(.Side(folio.side.PIN_HERE, 0)))
         assert w.front.lift.says == "Pin" && w.front.side.drop_pin
         w.deeds.clear()
         w.lift_off()
         assert w.deeds.len() == 1 && (if w.deeds[0] is .PinAll(files) { files == ["${w.at}/a.txt"] } else { false })
         // Held there, a place opens.
         w.rest(w.spot("a.txt"))
-        w.finger(w.on(.Side(folio.side.ROW, 0)))
+        w.slide(w.on(.Side(folio.side.ROW, 0)))
         let _ = w.frame(1000)
         assert w.here() == "b"
         w.gone()
@@ -233,20 +233,20 @@ test "near its edges a list scrolls under a file, the faster the nearer" {
         let w = touches(names, .List)
         let b = w.pane().here.box
         w.rest(w.spot("f102"))
-        w.finger((b.x + 50.0, b.y + 200.0))
+        w.slide((b.x + 50.0, b.y + 200.0))
         assert w.pane().here.scroll.at == 0.0 && !w.frame(16)
-        w.finger((b.x + 50.0, b.bottom() - 28.0))
+        w.slide((b.x + 50.0, b.bottom() - 28.0))
         // 4 pixels and half of the 20 it is in, for each 16 ms.
         let from = w.pane().here.scroll.at
         assert w.frame(16) && w.pane().here.scroll.at == from + 14.0
         assert w.frame(32) && w.pane().here.scroll.at == from + 42.0
-        w.finger((b.x + 50.0, b.bottom() - 47.0))
+        w.slide((b.x + 50.0, b.bottom() - 47.0))
         from = w.pane().here.scroll.at
         assert w.frame(16) && w.pane().here.scroll.at == from + 4.5
         // At the end nothing moves, and no frames follow.
         for _ in 0..1000 { let _ = w.frame(16) }
         assert w.pane().here.scroll.at == w.pane().here.scroll.most && w.pane().here.scroll.most > 500.0 && !w.frame(16)
-        w.finger((b.x + 50.0, b.y + 8.0))
+        w.slide((b.x + 50.0, b.y + 8.0))
         from = w.pane().here.scroll.at
         assert w.frame(16) && w.pane().here.scroll.at == from - 24.0
         w.lift_off()
@@ -259,29 +259,29 @@ test "what a finger drags is only moved" {
     provide { std.Unsafe, folio.sys.Sys } {
         let w = touches(["a.txt", "b/", "c/"], .Grid)
         w.rest(w.spot("a.txt"))
-        w.finger(w.spot("b"))
+        w.slide(w.spot("b"))
         let drawn: Vec<u32> = []
         for n in [folio.front.HELD, folio.front.SAYS] { drawn.push(w.front.scene.layers[n].version) }
         let at = w.front.scene.layers[folio.front.HELD].at
-        w.finger((w.spot("b").0 + 9.0, w.spot("b").1 + 5.0))
+        w.slide((w.spot("b").0 + 9.0, w.spot("b").1 + 5.0))
         assert w.front.scene.layers[folio.front.HELD].at == folio.scene.Spot { x: at.x + 9, y: at.y + 5 }
         assert w.front.scene.layers[folio.front.HELD].version == drawn[0] && w.front.scene.layers[folio.front.SAYS].version == drawn[1]
         // 28 pixels above the finger, as large as 200 by 120 leave room for, and never out of the window.
         let b = w.front.scene.layers[folio.front.HELD].box
         assert b.high() == 120 && b.wide() <= 200 && (w.spot("b").1 + 5.0).to_i32() - b.y1 <= 28
-        w.finger((0.0, 0.0))
+        w.slide((0.0, 0.0))
         assert w.front.scene.layers[folio.front.HELD].box.x0 == 4 && w.front.scene.layers[folio.front.HELD].box.y0 == 4
         // The ring asks for as many frames as it has steps, and for none once it isn't there.
-        w.finger(w.spot("c"))
+        w.slide(w.spot("c"))
         let since = w.desk.now
         assert folio.lifted.due(w.front.lift, since) == since + 25
         assert folio.lifted.due(w.front.lift, since + 30) == since + 30
         let _ = w.frame(30)
         assert folio.lifted.due(w.front.lift, since + 30) == since + 50
-        w.finger((w.pane().here.box.x + 5.0, w.pane().here.box.bottom() - 100.0))
+        w.slide((w.pane().here.box.x + 5.0, w.pane().here.box.bottom() - 100.0))
         assert folio.lifted.due(w.front.lift, w.desk.now) == 0 && !w.frame()
         // Drawn again for another theme, it is still there, though its folder isn't.
-        w.finger(w.spot("b"))
+        w.slide(w.spot("b"))
         let _ = w.frame(1000)
         w.front.renew()
         let _ = w.frame()
