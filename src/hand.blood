@@ -968,7 +968,7 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
             _ => {},
         }
     }
-    if f.sheet.open && sym == folio.keys.ESCAPE { f.sheet.go(false); return }
+    if f.sheet.open && !f.halves[i].picking && sym == folio.keys.ESCAPE { f.sheet.go(false); return }
     if bare && s.text == '/' && f.halves[i].pane.path() != folio.folder.RECENT { f.focus = .Files; search(mut f, mut d); return }
     match f.focus {
         .Side => side_key(mut f, mut d, s, sym),
