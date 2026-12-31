@@ -88,7 +88,8 @@ END
     [ "${#tests[@]}" -gt 100 ] || { echo "only ${#tests[@]} tests found" >&2; exit 1; }
     pick=()
     for test in "${tests[@]}"; do pick+=(-k "$test"); done
-    exec "$blood" test --exact "${pick[@]}"
+    # Compiled for speed, as the package is: that is where 32 bits have gone wrong.
+    exec "$blood" test --release --exact "${pick[@]}"
 fi
 
 (cd tree/folio && BLOOD_CC="$work/bin/$triple-clang" "$blood" build -o folio --target linux-armv7 --cpu cortex-a9 --opt 2 --lto full --strip-blame)

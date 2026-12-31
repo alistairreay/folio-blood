@@ -203,8 +203,31 @@ priv fn reduced(i: image.Image, size: u64, full: Option<(u64, u64)> = .None) -> 
     let (w, h) = full ?? (i.w.to_u64(), i.h.to_u64())
     if w <= size && h <= size { return shown(i) }
     let (w, h) = fitted(w, h, size)
+    // Compiled for speed on 32-bit ARM, Blood 0.0.28 makes a resize to exactly half the size crash.
+    if folio.sys.narrow() && i.w.to_u64() == w * 2 && i.h.to_u64() == h * 2 { return halved(i) }
     let small = image.resize_with_cap(i, w.to_u32(), h.to_u32(), CAPS.max_pixels) catch { _ => return Image {} }
     shown(small)
+}
+
+/// A picture at half its size. Each pixel is the mean of four, of which those seen through count less.
+priv fn halved(i: image.Image) -> Image {
+    let d = i.pixels.view_of()
+    let w = i.w.to_u64() / 2
+    let h = i.h.to_u64() / 2
+    let out: Vec<u32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let at = (y * w * 2 + x) * 8
+            let sum = [0u32; 4]
+            for p in [at, at + 4, at + w * 8, at + w * 8 + 4] {
+                let a = d[p + 3].to_u32()
+                for c in 0..3u64 { sum[c] += d[p + c].to_u32() * a }
+                sum[3] += a
+            }
+            out.push((sum[3] + 2) / 4 << 24 | (sum[0] + 510) / 1020 << 16 | (sum[1] + 510) / 1020 << 8 | (sum[2] + 510) / 1020)
+        }
+    }
+    Image { w: w.to_i32(), h: h.to_i32(), pixels: move out }
 }
 
 /// The same picture with no side longer than `size`.
@@ -624,6 +647,23 @@ priv fn load(mut t: Thumbs, path: str, mime: str, size: u64) -> Image needs { fo
     job.release()
     t.keep(made)
     move made.image
+}
+
+test "a picture is halved" {
+    // Two by two pixels for each of the two: one colour, and one of which half can be seen.
+    let red: [u8] = [255, 0, 0, 255]
+    let blue: [u8] = [0, 0, 255, 255]
+    let none: [u8] = [255, 255, 255, 0]
+    let d: Vec<u8> = []
+    for _ in 0..2 { for p in [red, red, blue, none] { d.push_bytes(p) } }
+    let small = halved(image.Image { w: 4, h: 2, pixels: d.clone() })
+    assert small.w == 2 && small.h == 1 && small.pixels.len() == 2
+    assert small.pixels[0] == 0xffff0000 && small.pixels[1] == 0x80000080
+    // The way through the package, or around it, for pictures of exactly twice the size.
+    let plain: Vec<u8> = []
+    for _ in 0..(256 * 128) { plain.push_bytes(red) }
+    let half = reduced(image.Image { w: 256, h: 128, pixels: move plain }, 128)
+    assert half.w == 128 && half.h == 64 && half.pixels[0] == 0xffff0000 && half.pixels[128 * 64 - 1] == 0xffff0000
 }
 
 test "thumbnails follow the shared cache" {

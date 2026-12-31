@@ -151,7 +151,6 @@ Sway: it types, drags, answers questions, and looks at what became of the files.
 [docs/parity.md](docs/parity.md) has them all. The ones to know:
 
 - Wayland only. The original also runs on X11, through Qt.
-- Screen readers find nothing in it. The original gives its controls names for them.
 - On a touch screen a tap opens, a swipe scrolls, and a finger that rests opens the
   menu. In the original a tap opens the menu and a swipe doesn't scroll a list.
 - Emptying the trash and deleting for good follow no links and don't go into other
