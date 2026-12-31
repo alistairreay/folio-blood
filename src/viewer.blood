@@ -459,7 +459,7 @@ priv fn View.zoom_pages(mut v: View, by: f64, x: f64, y: f64) {
 }
 /// Where the widest page begins, and how wide the contents are.
 priv fn View.page_left(v: View, p: folio.pages.Pages) -> (f64, f64) { let wide = std.num.max(p.extent().0, v.room.w); ((wide - p.wide()) / 2.0, wide) }
-priv fn View.zoom_to(mut v: View, to: f64, x: f64, y: f64) {
+fn View.zoom_to(mut v: View, to: f64, x: f64, y: f64) {
     let (cx, cy) = (x - v.room.x, y - v.room.y)
     let b = v.picture_box()
     let (u, w) = ((v.across.at + cx - b.x) / v.zoom, (v.down.at + cy - b.y) / v.zoom)
