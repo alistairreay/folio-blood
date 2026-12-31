@@ -33,6 +33,10 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `chooser` | File dialogs of other programs: what a portal's request asks for, and the answers |
 | `drag`, `drops` | Files that are dragged: what is under them, folders that spring open, the picture at the pointer; and what windows do about it |
 | `tips` | The words about a button, after a moment |
+| `touch` | Touch mode: whether it is on, the three layouts, and what slides in over the files |
+| `picking` | Touch mode: what taps on files do, selecting several, the bars at the foot |
+| `lifted` | Touch mode: a file that a finger holds, its menu, and where it can go |
+| `drawer`, `sheet` | Touch mode: the sidebar and the details where they lie over the files |
 | `told`, `access` | What is in a window by name, for screen readers; telling them over AT-SPI, and doing what they ask |
 | `foot`, `asking` | The bar at the foot of a file dialog, and what keys and clicks do there |
 | `dialogs` | Opens a window for each request, and answers it |
@@ -70,6 +74,11 @@ A frame is drawn when the compositor says that the last one was shown (`wl_surfa
 more ahead of that. What moves by itself is drawn where it will be when the frame is seen. There are
 no timers for it, and nothing is sent while nothing changes. How fast a list was thrown comes from
 the times in the touch events, not from when they were read.
+
+What touch mode slides over the files, the sidebar, the details and a file that is dragged, is drawn
+once into layers of its own. After that a frame only says where they are and how dark the shade below
+them is. Drawing in software, that is still the whole window for each frame, since all of it is seen
+through the shade; there a slow machine misses frames.
 
 `folio --bench SECONDS FOLDER` scrolls a folder by itself in each view, first steadily, then with
 flicks, with each painter that works, and prints what the frames cost. It needs no other program and
