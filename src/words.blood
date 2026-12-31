@@ -16,6 +16,9 @@ pub fn verbatim(text: str) -> Said { said("%1", [text.clone()]) }
 /// The same with another sentence in it, such as why something failed.
 pub fn Said.because(move s: Said, move why: Said) -> Said { s.parts.push(move why); s }
 pub fn Said.is_empty(s: Said) -> bool { s.key.is_empty() }
+/// Several sentences as one, with `between` between them.
+pub fn together(move parts: Vec<Said>, between: str = " ") -> Said { Said { key: between.clone(), count: ALL, parts } }
+priv const ALL: i64 = -2
 
 struct Entry { text: str = "", forms: Vec<(str, str)> = [], regional: bool = false }
 
@@ -223,8 +226,10 @@ pub fn Words.fill(w: Words, text: str, args: [str]) -> str {
 
 pub fn Words.say(w: Words, s: Said) -> str {
     if s.key.is_empty() { return "" }
+    let parts = s.parts.map { p => w.say(p) }
+    if s.count == ALL { return std.text.join(parts, s.key) }
     let args = s.args.clone()
-    for p in s.parts { args.push(w.say(p)) }
+    args.append_move(move parts)
     w.fill(if s.count >= 0 { w.many(s.key, s.count) } else { w.tr(s.key) }, args)
 }
 
@@ -317,6 +322,8 @@ test "sentences are put together at once" {
     let w = Words.english()
     assert w.say(Said { key: "Moving %Ln items: %1 of %2…", args: ["%2", "9 MB"], count: 3 }) == "Moving 3 items: %2 of 9 MB…"
     assert w.many("%Ln items", 1) == "1 item"
+    let why = Said { key: "Moved only part of %1: %2", args: ["a"], parts: [together([said("Couldn't copy %1.", ["%1"]), said("b")], ", ")] }
+    assert w.say(why) == "Moved only part of a: Couldn't copy %1., b"
     assert w.size(999) == "999 B" && w.size(1000) == "1.0 KB" && w.size(1_250_000) == "1.2 MB" && w.size(-1) == "" && w.size(4_700_000_000) == "4.7 GB"
 }
 test "dates are written as their place does" {
