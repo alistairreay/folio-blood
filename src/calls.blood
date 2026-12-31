@@ -8,15 +8,16 @@ pub fn App.connect_bus(mut a: App) needs { folio.sys.Sys, std.sys.Env } { if a.b
 pub fn App.hear(mut a: App) needs { folio.sys.Sys } {
     for m in a.bus.receive() {
         if a.mounter.receive(mut a.bus, m) { continue }
-        if a.notes.receive(mut a.bus, m) is .Some(pane) { if a.half_of(pane) is .Some((i, h)) { a.wins[i].front.active = h; a.come_forward(i) }; continue }
+        if a.notes.receive(mut a.bus, m) is .Some(click) { if a.half_of(click.owner) is .Some((i, h)) { a.wins[i].front.active = h; a.come_forward(i, click.token) }; continue }
         if m.kind == folio.bus.CALL { a.answer_call(m) }
     }
 }
 pub fn App.flush_bus(mut a: App) needs { folio.sys.Sys } { if a.bus.fd >= 0 { a.bus.flush() } }
 
-/// Brings a window to the front, as far as the compositor allows that.
-fn App.come_forward(mut a: App, i: u64) needs { folio.sys.Sys } {
-    let token = a.wins[i].window.ask_token("folio")
-    a.wins[i].window.come_forward(token)
+/// Brings a window to the front, as far as the compositor allows that: for a token that came with the
+/// wish, or for one of its own.
+fn App.come_forward(mut a: App, i: u64, token: str) needs { folio.sys.Sys } {
+    let own = if token.is_empty() { a.wins[i].window.ask_token("folio") } else { token.clone() }
+    a.wins[i].window.come_forward(own)
     a.wins[i].dirty = true
 }
