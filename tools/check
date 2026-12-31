@@ -73,8 +73,8 @@ class Session:
             (work / name).write_text(text)
         return work
 
-    def open(self, *args):
-        self.app = self.start([self.program, *map(str, args)])
+    def open(self, *args, before=()):
+        self.app = self.start([*before, self.program, *map(str, args)])
         self.until(lambda: self.windows() == 1, "the window opens")
         self.do("wait", "150")
 
@@ -435,6 +435,19 @@ def details(s):
     s.quit()
     # What a plugin lists isn't known when the first window opens.
     s.open("plugin:facts")
+
+
+@scene
+def picking(s):
+    """Fingers on a touchscreen pick files, cut them and paste them elsewhere, and sweep over the boxes of others."""
+    work = s.fresh()
+    s.open(work, before=(str(HERE / "drive"), "touchable"))
+    select, foot = (1227, 30), 768
+    s.do("tap", *select, "wait", 200, "tap", 474, 140, "wait", 150, "tap", 367, foot, "wait", 200)
+    s.do("tap", 647, 140, "wait", 400, "tap", 836, foot)
+    s.until(lambda: names(work) == ["a.txt", "sub", "sub/a.txt", "sub/b.txt"], "what was cut is moved into the folder that a tap opened")
+    s.do("wait", 300, "tap", *select, "wait", 200, "swipe", 242, 99, 474, 140, 300, "wait", 200, "tap", 843, foot)
+    s.until(lambda: names(work) == ["a.txt", "sub"], "both files the finger went over go to the trash")
 
 
 @scene
