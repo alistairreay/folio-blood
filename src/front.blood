@@ -99,6 +99,8 @@ pub struct Half {
     pub details: folio.details.Details = folio.details.Details.new(),
     pub stood: Stand = Stand {},
     pub free: i64 = -1,
+    /// What `moves` said when it was drawn.
+    moved: i64 = 0,
     head: f64 = 0.0,
     bar_high: f64 = 0.0,
 }
@@ -135,6 +137,8 @@ pub struct Front {
     /// The pane that a menu is about, or a question; its half is covered by the latter.
     pub about: u64 = 0,
     drawn: [u64; 2] = [0; 2],
+    /// What the sidebar's `moves` said when it was drawn.
+    side_moved: i64 = 0,
     /// The size of text and the direction of reading, for finding what is under the pointer.
     text: f64 = 1.0,
     mirrored: bool = false,
@@ -246,7 +250,8 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
     let whole = folio.scene.box(0.0, 0.0, f.wide, f.high)
     let top = k.at(60.0)
     let left = k.at(190.0)
-    if again { f.draw_side(mut k, d, whole, top, left, scale) }
+    let turn = f.side.moves(d.now)
+    if again || turn != f.side_moved { f.side_moved = turn; f.draw_side(mut k, d, whole, top, left, scale) }
     if again && f.chooser { f.draw_ask(mut k, whole, scale) }
     f.place_side(k, whole, top, left)
     for i in 0..f.halves.len() { f.draw_half(mut k, mut d, i, again, top, scale) }
@@ -373,7 +378,8 @@ priv fn Front.place_side(mut f: Front, k: folio.kit.Kit, whole: folio.scene.Box,
 
 priv fn Front.draw_half(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk, i: u64, again: bool, top: f64, scale: f64) needs { folio.sys.Sys } {
     let key = stir(stir(stir(f.halves[i].pane.version, f.halves[i].pane.here.folder.version), f.version), if f.halves[i].pane.here.folder.loading { 1 } else { 0 })
-    if again || key != f.halves[i].drawn { f.halves[i].drawn = key; f.draw_frame(mut k, d, i, top, scale) }
+    let step = f.halves[i].moves(d.now)
+    if again || key != f.halves[i].drawn || step != f.halves[i].moved { f.halves[i].drawn = key; f.halves[i].moved = step; f.draw_frame(mut k, d, i, top, scale) }
 
     // The lists. Each column keeps its layers while it is seen.
     let used: [bool; 12] = [false; 12]
@@ -671,15 +677,23 @@ priv fn Front.draw_pill(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
     if age > SAID { f.scene.layers[n].fade = (256 - (age - SAID) * 256 / GOING).to_u32() }
 }
 
+/// When its bar or banner looks different by itself next, or 0: the same answer for as long as it
+/// doesn't.
+priv fn Half.moves(h: Half, now: i64) -> i64 {
+    if !h.busy.text.is_empty() && h.busy.progress < 0.0 { now }
+    else if h.pane.here.folder.loading && !h.pane.here.folder.query.is_empty() { folio.controls.spinner_next(now) }
+    else { 0 }
+}
 /// When something moves by itself next, or 0.
 pub fn Front.due(f: Front, now: i64) -> i64 {
-    let out: i64 = 0
+    let turn = f.side.moves(now)
+    let out = if turn != f.side_moved { now } else { turn }
     for h in f.halves {
         if h.said.is_some() { let age = now - h.said_at; out = soon(out, if age < SAID { h.said_at + SAID } else { now }) }
         if h.pane.notice_until != 0 { out = soon(out, h.pane.notice_until) }
         if h.bar.due != 0 { out = soon(out, h.bar.due) }
-        if !h.busy.text.is_empty() && h.busy.progress < 0.0 { out = soon(out, now) }
-        if h.pane.here.folder.loading && !h.pane.here.folder.query.is_empty() { out = soon(out, now + folio.controls.spinner_step(now)) }
+        let step = h.moves(now)
+        out = soon(out, if step != h.moved { now } else { step })
     }
     out
 }

@@ -133,6 +133,8 @@ pub struct Popup {
     pub menu: Option<Menu> = .None,
     pub dialog: Option<Dialog> = .None,
     pub help: bool = false,
+    /// The keys are those of a preview.
+    pub preview: bool = false,
     help_scroll: folio.scroll.Scroll = folio.scroll.Scroll.new(),
     help_view: f64 = 0.0,
     pub picked: Vec<Choice> = [],
@@ -322,7 +324,7 @@ pub fn Popup.hold(mut p: Popup, shift: bool) {
     }
 }
 
-priv fn Popup.help_key(mut p: Popup, s: folio.keyboard.Stroke, now: f64) {
+pub fn Popup.help_key(mut p: Popup, s: folio.keyboard.Stroke, now: f64) {
     let sym = folio.keys.plain(s.sym)
     let page = p.help_view - 40.0
     let by: f64 = match sym {
@@ -949,6 +951,18 @@ priv fn groups(w: folio.words.Words) -> Vec<Group> {
         ] },
     ]
 }
+priv fn previews(w: folio.words.Words) -> Vec<Group> {
+    [Group { title: "Preview", shorts: [
+        short("Previous / next file", if w.mirrored { ["→", "←", "↑", "↓"] } else { ["←", "→", "↑", "↓"] }),
+        short("Open in its app", ["⏎"]),
+        short("Scroll", ["↑ ↓", "Page_Up", "Page_Down"]),
+        short("Zoom in / out", ["Ctrl =", "Ctrl -"]),
+        short("Fit to the window", ["Ctrl 0"]),
+        short("Play or pause", ["K"]),
+        short("Back / ahead 5 seconds", ["Shift ←", "Shift →"]),
+        short("Close", ["Space", "Escape"]),
+    ] }]
+}
 /// Spreads the groups over columns that are about equally long, each in the order of the groups.
 priv fn spread(all: [Group], n: u64) -> Vec<Vec<u64>> {
     let out: Vec<Vec<u64>> = []
@@ -990,7 +1004,7 @@ priv fn ways_width(mut k: folio.kit.Kit, ways: [Vec<str>]) -> f64 needs { folio.
 priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, whole: folio.scene.Box) needs { folio.sys.Sys } {
     let t = k.theme.clone()
     let scale = s.scale
-    let all = groups(k.words)
+    let all = if p.preview { previews(k.words) } else { groups(k.words) }
     let gap = k.at(40.0)
     let room = std.num.max(whole.w - 96.0, 0.0)
     let n = std.num.clamp(((room + gap) / (k.at(520.0) + gap)).floor().to_i64(), 1, 3).to_u64()

@@ -458,7 +458,13 @@ pub fn App.settle(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std
     }
     for n in 0..a.works.len() {
         let asks = std.mem.replace(mut a.works[n].ops.wanted, [])
-        for ask in move asks { let id = ask.id; let ticket = j.ask(.File(move ask)); a.works[n].runs.push((id, ticket)) }
+        for ask in move asks {
+            let id = ask.id
+            let far = ask.writes_in(a.desk.machines)
+            let ticket = j.ask(.File(move ask))
+            if far { a.far.push(ticket) }
+            a.works[n].runs.push((id, ticket))
+        }
         for e in std.mem.replace(mut a.works[n].ops.events, []) { a.event_of(n, e) }
         let stop = std.mem.replace(mut a.works[n].ops.stop, 0)
         if stop != 0 { for (id, ticket) in a.works[n].runs { if id == stop { j.stop(ticket) } } }

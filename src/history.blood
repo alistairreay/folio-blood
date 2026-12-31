@@ -56,6 +56,14 @@ enum Kind { Renaming, Moving, Copying, Duplicating, MakingFolder, Compressing, E
 /// What undo names: the kind of change, and the item or how many there were.
 struct Change { kind: Kind, name: str, count: i64, steps: Vec<Step> }
 
+/// Whether two paths are one place, there or not: a drive's trash notes where something was without
+/// the links on the way.
+priv fn same_place(a: str, b: str) -> bool needs { folio.sys.Sys } {
+    if a.is_empty() || b.is_empty() || a == b { return a == b }
+    let up = folio.sys.real_path(folio.text.parent_of(a))
+    folio.text.name_of(a) == folio.text.name_of(b) && !up.is_empty() && up == folio.sys.real_path(folio.text.parent_of(b))
+}
+
 /// Whether everything is where the steps left it, so that turning them does what it says: each item
 /// where it was put, and nothing in the place it goes back to. A sentence when not.
 priv fn unchanged(home: Home, steps: Vec<Step>, undoing: bool) -> folio.words.Said needs { folio.sys.Sys } {
@@ -70,7 +78,7 @@ priv fn unchanged(home: Home, steps: Vec<Step>, undoing: bool) -> folio.words.Sa
             let moved = after.lookup(now)
             // What lies in the trash is the item that was trashed only while its note says so: once
             // that was deleted for good, its name can have gone to another.
-            let stale = step.trash && !step.other.is_empty() && original_path(home, now) != step.path
+            let stale = step.trash && !step.other.is_empty() && !same_place(original_path(home, now), step.path)
             if !(moved ?? folio.sys.exists(now)) || stale || moved.is_none() && !step.left(now) {
                 return folio.words.said(if undoing { "Can't undo that: %1 isn't where it was left." } else { "Can't redo that: %1 isn't where it was left." }, [folio.text.name_of(step.path)])
             }

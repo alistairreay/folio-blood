@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Plays with the window the way a person does, and looks at what became of the files.
 
-    tools/check [--program build/folio] [--keep] [NAME…]
+    tools/check [--program build/folio] [--keep] [--jobs N] [NAME…]
 
-Everything happens in a headless sway, with a bus and a home of its own in a new folder below /tmp,
-which goes when all is well. Needs sway, dbus-daemon and tools/drive; wl-clipboard if it is there.
+Every scene plays in a headless sway, with a bus and a home of its own in a new folder below /tmp,
+which goes when all is well. Some play at the same time. Needs sway, dbus-daemon and tools/drive; wl-clipboard if it is there.
 A step is over as soon as its outcome is there, so a run takes well under a minute."""
 
-import argparse, os, shutil, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -31,10 +31,14 @@ class Session:
         self.log = open(self.top / "log", "w")
         (self.top / "sway.conf").write_text("output * resolution 1280x800\ndefault_border none\nfocus_follows_mouse no\n")
         self.own = [self.start(["dbus-daemon", "--session", "--nofork", f"--address=unix:path={self.run}/bus"]), self.start(["sway", "-c", str(self.top / "sway.conf")])]
-        self.until(lambda: any(self.run.glob("wayland-?")) and any(self.run.glob("sway-ipc.*")), "sway starts")
+        self.app = None
+        try:
+            self.until(lambda: any(self.run.glob("wayland-?")) and any(self.run.glob("sway-ipc.*")), "sway starts")
+        except Failed:
+            self.close(keep=True)
+            raise
         self.env["WAYLAND_DISPLAY"] = next(p.name for p in self.run.glob("wayland-?"))
         self.env["SWAYSOCK"] = str(next(self.run.glob("sway-ipc.*")))
-        self.app = None
 
     def start(self, args):
         return subprocess.Popen(args, env=self.env, stdout=self.log, stderr=self.log, stdin=subprocess.DEVNULL, cwd=self.home)
@@ -320,27 +324,39 @@ def shown_for_others(s):
         raise Failed(f"the service ends well, not with {app.returncode}")
 
 
+def play(name, program, keep):
+    """One scene in a session of its own. Answers whether it went well, and what to say of it."""
+    began, s, well = time.monotonic(), None, False
+    try:
+        s = Session(program)
+        left = SCENES[name](s)
+        well, said = True, f"{'left out' if left else 'ok':8} {name}  {left or f'{time.monotonic() - began:.1f} s'}"
+    except (Failed, OSError, subprocess.TimeoutExpired) as e:
+        said = f"{'FAILED':8} {name}: {e}"
+        if s:
+            said += f"\n         files: {names(s.home / 'Work')}"
+            if s.app and s.app.poll() is None:
+                s.ask(str(HERE / "drive"), "shot", str(s.top / f"{name}.png"))
+    finally:
+        if s:
+            s.close(keep or not well)
+    return well, said + (f"\n         left in {s.top}" if s and (keep or not well) else "")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--program", default=str(HERE.parent / "build/folio"))
-    p.add_argument("--keep", action="store_true", help="leaves the folder with the log")
+    p.add_argument("--keep", action="store_true", help="leaves the folders with the logs")
+    p.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="how many scenes play at once")
     p.add_argument("scenes", nargs="*", metavar="NAME", help=", ".join(SCENES))
     o = p.parse_args()
-    s, bad = Session(os.path.abspath(o.program)), 0
-    try:
-        for name in o.scenes or SCENES:
-            began = time.monotonic()
-            try:
-                left = SCENES[name](s)
-                print(f"{'left out' if left else 'ok':8} {name}  {left or f'{time.monotonic() - began:.1f} s'}", flush=True)
-            except (Failed, OSError, subprocess.TimeoutExpired) as e:
-                bad += 1
-                print(f"{'FAILED':8} {name}: {e}\n         files: {names(s.home / 'Work')}", flush=True)
-                s.do("shot", str(s.top / f"{name}.png")) if s.app and s.app.poll() is None else None
-    finally:
-        s.close(o.keep or bad)
-        if o.keep or bad:
-            print(f"left in {s.top}")
+    if unknown := [n for n in o.scenes if n not in SCENES]:
+        p.error(f"no scene is called {unknown[0]}; there are {', '.join(SCENES)}")
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(max(1, o.jobs)) as pool:
+        for well, said in pool.map(lambda n: play(n, os.path.abspath(o.program), o.keep), o.scenes or SCENES):
+            bad += not well
+            print(said, flush=True)
     sys.exit(1 if bad else 0)
 
 
