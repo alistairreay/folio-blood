@@ -111,39 +111,44 @@ fn Win.reload(mut w: Win) needs { folio.sys.Sys } { w.front.halves[w.front.activ
 
 // ---- hands
 
-/// Presses keys, written as "Ctrl+Shift+Down" with spaces between them; a single character is typed.
+/// A key, written as "Ctrl+Shift+Down"; a single character is typed.
+fn stroke(chord: str) -> folio.keyboard.Stroke {
+    let s = folio.keyboard.Stroke { sym: 0, text: 0, shift: false, ctrl: false, other: false, logo: false, repeats: true }
+    for part in std.text.split(chord, "+") {
+        match part {
+            "Shift" => s.shift = true,
+            "Ctrl" => s.ctrl = true,
+            "Alt" => s.other = true,
+            "Super" => s.logo = true,
+            "Up" => s.sym = folio.keys.UP,
+            "Down" => s.sym = folio.keys.DOWN,
+            "Left" => s.sym = folio.keys.LEFT,
+            "Right" => s.sym = folio.keys.RIGHT,
+            "Home" => s.sym = folio.keys.HOME,
+            "End" => s.sym = folio.keys.END,
+            "PageUp" => s.sym = folio.keys.PAGE_UP,
+            "PageDown" => s.sym = folio.keys.PAGE_DOWN,
+            "Return" => s.sym = folio.keys.RETURN,
+            "Escape" => s.sym = folio.keys.ESCAPE,
+            "Backspace" => s.sym = folio.keys.BACKSPACE,
+            "Delete" => s.sym = folio.keys.DELETE,
+            "Tab" => s.sym = folio.keys.TAB,
+            "Menu" => s.sym = folio.keys.MENU,
+            "F2" => s.sym = folio.keys.F2,
+            "F5" => s.sym = folio.keys.F5,
+            "F10" => s.sym = folio.keys.F10,
+            "Insert" => s.sym = folio.keys.INSERT,
+            "Space" => { s.sym = ' '; s.text = ' ' },
+            _ => { s.sym = part.byte(0).to_u32(); s.text = s.sym },
+        }
+    }
+    if s.ctrl || s.other { s.text = 0 }
+    s
+}
+/// Presses keys, with spaces between them.
 fn Win.keys(mut w: Win, keys: str) needs { folio.sys.Sys } {
     for chord in std.text.split(keys, " ") {
-        let s = folio.keyboard.Stroke { sym: 0, text: 0, shift: false, ctrl: false, other: false, logo: false, repeats: true }
-        for part in std.text.split(chord, "+") {
-            match part {
-                "Shift" => s.shift = true,
-                "Ctrl" => s.ctrl = true,
-                "Alt" => s.other = true,
-                "Super" => s.logo = true,
-                "Up" => s.sym = folio.keys.UP,
-                "Down" => s.sym = folio.keys.DOWN,
-                "Left" => s.sym = folio.keys.LEFT,
-                "Right" => s.sym = folio.keys.RIGHT,
-                "Home" => s.sym = folio.keys.HOME,
-                "End" => s.sym = folio.keys.END,
-                "PageUp" => s.sym = folio.keys.PAGE_UP,
-                "PageDown" => s.sym = folio.keys.PAGE_DOWN,
-                "Return" => s.sym = folio.keys.RETURN,
-                "Escape" => s.sym = folio.keys.ESCAPE,
-                "Backspace" => s.sym = folio.keys.BACKSPACE,
-                "Delete" => s.sym = folio.keys.DELETE,
-                "Tab" => s.sym = folio.keys.TAB,
-                "Menu" => s.sym = folio.keys.MENU,
-                "F2" => s.sym = folio.keys.F2,
-                "F5" => s.sym = folio.keys.F5,
-                "F10" => s.sym = folio.keys.F10,
-                "Insert" => s.sym = folio.keys.INSERT,
-                "Space" => { s.sym = ' '; s.text = ' ' },
-                _ => { s.sym = part.byte(0).to_u32(); s.text = s.sym },
-            }
-        }
-        if s.ctrl || s.other { s.text = 0 }
+        let s = stroke(chord)
         folio.hand.key(mut w.front, mut w.hand, mut w.desk, s, false)
         if s.ctrl { for i in 0..w.front.halves.len() { let _ = w.front.halves[i].pane.resort(mut w.desk) } }
         w.settle()
