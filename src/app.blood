@@ -226,7 +226,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .Redraw => {},
         .Scale { scale } => if scale > 0.0 { a.wins[i].scale = scale },
         .Close => a.wins[i].closing = true,
-        .Active { on } => { a.wins[i].active = on; if on { a.last = a.wins[i].id; a.wins[i].front.touch() } else { a.wins[i].held = .None } },
+        .Active { on } => { a.wins[i].active = on; if on { a.last = a.wins[i].id; a.wins[i].front.touch(); a.desk.settings.refresh(); a.same_order() } else { a.wins[i].held = .None } },
         .Motion { x, y } => { folio.hand.motion(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y); a.wins[i].window.point(folio.hand.shape(a.wins[i].front, a.wins[i].hand)) },
         .Leave => folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand),
         .Button { button, down, .. } => a.button(i, button, down),
@@ -237,6 +237,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .TouchCancel => folio.hand.cancel(mut a.wins[i].front, mut a.wins[i].hand),
         .Key { code, stroke } => {
             folio.hand.key(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, stroke, false)
+            if stroke.ctrl { a.same_order() }
             let keys = a.wins[i].window.keys
             // A key that doesn't repeat leaves the one that does alone.
             if stroke.repeats && keys.rate > 0 { a.wins[i].held = .Some(Held { code, stroke, at: a.desk.now + keys.delay.to_i64() }) }
@@ -349,6 +350,14 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
 }
 priv fn collect(mut d: folio.desk.Desk, mut c: folio.pane.Column) { if c.folder.wanted.is_empty() { return }; let all = std.mem.replace(mut c.folder.wanted, []); for w in move all { d.wants.push(.Work(c.number, move w)) } }
 
+/// Folders come first in all panes or in none. Another Folio, such as a file chooser, may have
+/// changed that.
+pub fn App.same_order(mut a: App) needs { folio.sys.Sys } {
+    let on = a.desk.settings.folders_first()
+    for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() {
+        if a.wins[i].front.halves[h].pane.here.folder.folders_first != on { a.wins[i].front.halves[h].pane.resort(mut a.desk); a.wins[i].dirty = true }
+    } }
+}
 /// Takes note of what a pane's folders say, and of where it went.
 priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
     let news = std.mem.replace(mut a.wins[i].front.halves[h].pane.here.folder.news, [])
@@ -363,6 +372,7 @@ priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
     if path == a.wins[i].places[h] { return }
     a.wins[i].places[h] = path.clone()
     a.wins[i].dirty = true
+    a.same_order()
     folio.hand.moved_on(mut a.wins[i].front, h)
     a.wins[i].front.touch()
     if h == a.wins[i].front.active {
