@@ -1280,7 +1280,7 @@ pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.In
 
 /// The same with the graphics processor. When that has no memory left, the software goes on.
 priv fn Window.paint_hard(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
-    let late = if gpu is .Some(g) { g.late } else { false }
+    let late = if gpu is .Some(g) { g.is_late(w.number) } else { false }
     let damage = s.changes(sheet.shown, false).areas
     if late && damage.is_empty() { damage.push(s.whole()) }
     if damage.is_empty() { return false }

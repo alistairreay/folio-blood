@@ -231,7 +231,7 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
     if again { f.draw_side(mut k, d, whole, top, left, scale) }
     f.place_side(k, whole, top, left)
     for i in 0..f.halves.len() { f.draw_half(mut k, mut d, i, again, top, scale) }
-    if f.halves.len() < 2 { for n in 0..EACH { f.scene.layers[layer(1, n)].shown = false } }
+    if f.halves.len() < 2 { for n in 0..EACH { f.scene.layers[layer(1, n)].empty() } }
     let own = whole
     if f.pop.dialog is .Some(q) { if q.half >= 0 && q.half.to_u64() < f.halves.len() { own = f.halves[q.half.to_u64()].box } }
     let pop = std.mem.replace(mut f.pop, folio.popup.Popup.new())
@@ -260,7 +260,7 @@ pub fn Front.unsplit(mut f: Front, mut d: folio.desk.Desk) -> u64 {
     let gone = f.halves.try_pop() ?? return 0
     let h = gone
     h.pane.close(mut d)
-    for n in 0..EACH { f.scene.layers[layer(1, n)].shown = false }
+    for n in 0..EACH { f.scene.layers[layer(1, n)].empty() }
     f.touch()
     h.pane.id
 }
