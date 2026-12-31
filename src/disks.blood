@@ -290,7 +290,10 @@ pub fn Kind.refuses(k: Kind, label: str) -> folio.words.Said {
 pub struct Call { pub path: str, pub interface: str, pub member: str, pub signature: str, pub body: folio.bus.Body, pub ms: i64 = HOUR }
 
 /// Asks the real one. A password may be asked for.
-pub fn call(mut b: folio.bus.Bus, c: Call) -> folio.bus.Message needs { folio.sys.Sys } { b.ask(SERVICE, c.path, c.interface, c.member, c.signature, c.body, c.ms, folio.bus.MAY_ASK) }
+pub fn call(mut b: folio.bus.Bus, c: Call) -> folio.bus.Message needs { folio.sys.Sys } {
+    if b.fd < 0 { return folio.bus.Message { kind: folio.bus.ERROR, flags: 0, serial: 0, error: "org.freedesktop.DBus.Error.ServiceUnknown" } }
+    b.ask(SERVICE, c.path, c.interface, c.member, c.signature, c.body, c.ms, folio.bus.MAY_ASK)
+}
 
 /// Adds one option after another.
 priv fn options(mut o: folio.bus.Body, list: [(str, str)]) {

@@ -1,0 +1,10 @@
+/// What Folio says on the desktop, and what other programs ask it to show.
+namespace folio.notify
+
+/// A notification. `opens` comes back when it is clicked.
+pub struct Note {
+    pub summary: folio.words.Said,
+    pub body: folio.words.Said,
+    pub urgent: bool = false,
+    pub opens: str = "",
+}
