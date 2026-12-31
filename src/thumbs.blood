@@ -173,6 +173,9 @@ priv fn drawing(d: [u8]) -> Vec<u8> {
 priv fn picture(d: [u8], mime: str, size: u64, grow: bool) -> Option<Image> needs { folio.sys.Sys } {
     if is_drawing(mime) {
         let doc = drawing(d)
+        // Anything else would be read as a drawing with nothing in it.
+        let root: [u8] = "svg"
+        if std.bytes.find(doc, 0, doc.len(), root) == doc.len() { return .None }
         let own = svg.probe_svg_viewport(doc, 0, 0) catch { _ => return .None }
         let (w, h) = if grow || std.num.max(own.width, own.height) > size { fitted(own.width, own.height, size) } else { (own.width, own.height) }
         if folio.cairo.is_rich(doc) {
@@ -653,6 +656,8 @@ test "thumbnails follow the shared cache" {
         assert load(mut t, "$d/small.png", "image/png", 256).w == 32
         let red = load(mut t, "$d/small.svg", "image/svg+xml", 256)
         assert red.w == 256 && red.h == 128 && red.pixels[2570] == 0xffff0000
+        put("$d/none.svg", "no drawing")
+        assert load(mut t, "$d/none.svg", "image/svg+xml", 256).is_empty()
         // What only librsvg draws it draws, when it is there.
         put("$d/rich.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><style>.a { fill: #00ff00 }</style><rect class=\"a\" width=\"10\" height=\"10\"/></svg>")
         let rich = load(mut t, "$d/rich.svg", "image/svg+xml", 256)
