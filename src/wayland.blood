@@ -120,6 +120,8 @@ struct Ids {
     activation: u32 = 0,
     token: u32 = 0,
     importer: u32 = 0,
+    /// The global that measures screens, by its name. It is hardly ever needed.
+    screens: u32 = 0,
     sync: u32 = 0,
     frame: u32 = 0,
     cursor: u32 = 0,
@@ -173,6 +175,8 @@ pub struct Window {
     priv synced: bool = false,
     /// Screens: the object, the scale, and the shorter side in device pixels.
     priv outputs: Vec<(u32, i32, i32)> = [],
+    /// While the size of a screen is asked for: what tells it, and what it told.
+    priv measured: (u32, i32, i32),
     /// Those the window is on.
     priv on_outputs: Vec<u32> = [],
     priv sheet: Sheet = Sheet {},
@@ -403,7 +407,7 @@ pub fn Window.open(session: Session, wish: Wish) -> Option<Window> needs { folio
     if fd < 0 { return .None }
     let page = folio.sys.pages(DATA + ROOM)
     if page == 0 { return .None }
-    let w = Window { fd, number: wish.number, page, mouse: (0.0, 0.0), want: (0, 0), cursor_theme: session.cursor_theme.clone(), cursor_size: session.cursor_size, home: session.home.clone() }
+    let w = Window { fd, number: wish.number, page, mouse: (0.0, 0.0), want: (0, 0), measured: (0, 0, 0), cursor_theme: session.cursor_theme.clone(), cursor_size: session.cursor_size, home: session.home.clone() }
     w.ids.registry = w.make(1, 1, [])
     w.settle()
     if w.broken || w.ids.compositor == 0 || w.ids.shm == 0 || w.ids.wm == 0 { return .None }
@@ -465,6 +469,19 @@ pub fn Window.ask_token(mut w: Window, app: str) -> str needs { folio.sys.Sys } 
     std.mem.replace(mut w.token, "")
 }
 
+/// How large the first screen is, in interface pixels; zeros where that can't be told.
+pub fn Window.screen(mut w: Window) -> (i32, i32) needs { folio.sys.Sys } {
+    if w.ids.screens == 0 || w.outputs.is_empty() { return (0, 0) }
+    let manager = w.bind(w.ids.screens, "zxdg_output_manager_v1", 1)
+    w.measured = (w.make(manager, 1, [w.outputs[0].0]), 0, 0)
+    w.settle()
+    let (id, wide, high) = w.measured
+    w.call(id, 0, [])
+    w.call(manager, 0, [])
+    w.measured = (0, 0, 0)
+    (wide, high)
+}
+
 pub fn Window.title(mut w: Window, text: str) { w.say(w.ids.toplevel, 2, text) }
 
 /// Waits until the compositor has answered everything so far.
@@ -503,6 +520,7 @@ priv fn Window.global(mut w: Window, name: u32, interface: str, version: u32) {
         "zwp_text_input_manager_v3" => w.ids.inputs = w.bind(name, interface, 1),
         "xdg_activation_v1" => w.ids.activation = w.bind(name, interface, 1),
         "xdg_wm_base" => w.ids.wm = w.bind(name, interface, 1),
+        "zxdg_output_manager_v1" => w.ids.screens = name,
         "zwp_linux_dmabuf_v1" => { w.offered.global = name; w.offered.version = version },
         "wp_viewporter" => w.ids.viewporter = w.bind(name, interface, 1),
         "wp_fractional_scale_manager_v1" => w.ids.fraction_manager = w.bind(name, interface, 1),
@@ -598,6 +616,8 @@ priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { foli
         w.input_event(op, d)
     } else if object == i.token {
         if op == 0 { w.token = string_at(d, 0).0 }
+    } else if object == w.measured.0 {
+        if op == 1 { w.measured = (object, int(d, 0), int(d, 4)) }
     } else if object == w.offered.feedback {
         w.offer_event(op, d)
     } else if object == w.offered.params {
