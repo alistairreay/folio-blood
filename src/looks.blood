@@ -5,6 +5,8 @@ namespace folio.looks
 pub struct Looks {
     home: str,
     config: str,
+    /// Where the answers about fonts are kept for the next start.
+    kept: str,
     /// Omarchy's current theme.
     theme: str,
     pub colors: folio.watch.Watch = folio.watch.Watch.new(),
@@ -18,6 +20,10 @@ pub struct Looks {
     /// The two that look for fonts, while they do, and what they have said.
     normal: Option<folio.child.Child> = .None,
     bold: Option<folio.child.Child> = .None,
+    /// What was kept, or was found last.
+    known: str = "",
+    /// When to see whether the two are done, while nothing waits for them.
+    ask_at: i64 = 0,
     /// The files for text, for whoever draws elsewhere.
     pub font: str = "",
     pub language: str = "en",
@@ -30,10 +36,13 @@ pub enum News { Nothing, Colors, Everything }
 pub fn Looks.new(home: str) -> Looks needs { folio.sys.Sys, std.sys.Env } {
     let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
     let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
-    let l = Looks { home: home.clone(), config, theme: "$state/omarchy/current/theme" }
+    let cache = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"
+    let l = Looks { home: home.clone(), config, kept: "$cache/folio/fonts", theme: "$state/omarchy/current/theme" }
     if std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE") is .Some(s) { l.socket = "${std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/tmp"}/hypr/$s" }
-    // They look for the fonts while everything else starts.
-    l.look_for_fonts()
+    // Looking for the fonts takes longer than everything else before the first frame together. So
+    // that begins with the fonts of last time, and whether they are still right is found out later.
+    l.known = folio.sys.read_text(l.kept)
+    if !are_there(l.known) { l.known = ""; l.look_for_fonts() }
     l
 }
 priv const FORM: str = "%{file}|%{index}|%{fontvariations}"
@@ -47,6 +56,16 @@ priv fn Looks.look_for_fonts(mut l: Looks) needs { folio.sys.Sys } {
     l.normal = asking("monospace")
     l.bold = asking("monospace:weight=180")
 }
+/// What is kept about a font's file, to tell when it is another.
+priv fn mark(answer: str) -> str needs { folio.sys.Sys } {
+    if folio.sys.stat(answer.split("|")[0]) is .Some(s) { "${s.size} ${s.modified}" } else { "" }
+}
+/// What is kept: both answers and their marks, a line each.
+priv fn kept_as(normal: str, bold: str) -> str needs { folio.sys.Sys } { "$normal\n$bold\n${mark(normal)}\n${mark(bold)}\n" }
+priv fn are_there(kept: str) -> bool needs { folio.sys.Sys } {
+    let lines = kept.split("\n")
+    lines.len() == 5 && !mark(lines[0]).is_empty() && !mark(lines[1]).is_empty() && kept == kept_as(lines[0], lines[1])
+}
 /// What one of them said, once it is done.
 priv fn answer(mut c: Option<folio.child.Child>) -> str needs { folio.sys.Sys } {
     let .Some(found) = std.mem.replace(mut c, .None) else { return "" }
@@ -58,14 +77,29 @@ priv fn answer(mut c: Option<folio.child.Child>) -> str needs { folio.sys.Sys } 
     let _ = child.ended(true)
     std.text.from_utf8_lossy(out.view_of())
 }
-/// Takes the fonts that were found.
-pub fn Looks.take_fonts(mut l: Looks, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
-    if l.normal.is_none() { return }
-    let normal = answer(mut l.normal)
-    let bold = answer(mut l.bold)
-    if normal.is_empty() { return }
+/// Takes the fonts that were found or kept. True when they are others than before.
+pub fn Looks.take_fonts(mut l: Looks, mut k: folio.kit.Kit) -> bool needs { folio.sys.Sys } {
+    if l.normal.is_none() && l.known.is_empty() { return false }
+    let normal = ""
+    let bold = ""
+    if l.normal.is_none() {
+        let lines = l.known.split("\n")
+        normal = lines[0].clone()
+        bold = lines[1].clone()
+    } else {
+        normal = answer(mut l.normal)
+        bold = answer(mut l.bold)
+        if normal.is_empty() { return false }
+        if bold.is_empty() { bold = normal.clone() }
+        let now = kept_as(normal, bold)
+        if now == l.known { return false }
+        let _ = folio.sys.make_dirs(folio.text.parent_of(l.kept))
+        let _ = folio.sys.replace_file(l.kept, now)
+        l.known = now
+    }
     k.ink.set_fonts(normal, bold)
     l.font = normal
+    true
 }
 
 /// Reads the colours, the size of text and the language, and watches where they come from.
@@ -141,10 +175,18 @@ pub fn Looks.notice(mut l: Looks, n: u64, now: i64, mut k: folio.kit.Kit) -> New
     .Nothing
 }
 /// Follows the fonts too. That comes after the first frame, as it isn't needed for it.
-pub fn Looks.watch_fonts(mut l: Looks) needs { folio.sys.Sys } { l.fonts.aim(["${l.config}/fontconfig/fonts.conf"], 2) }
+pub fn Looks.watch_fonts(mut l: Looks) needs { folio.sys.Sys } {
+    l.fonts.aim(["${l.config}/fontconfig/fonts.conf"], 2)
+    l.look_for_fonts()
+    l.ask_at = folio.sys.now_ms() + ASKING
+}
+/// How long the two usually have been done after, on slow machines too.
+priv const ASKING: i64 = 400
+/// Whether both have said all; nothing waits for that.
+priv fn is_said(c: Option<folio.child.Child>) -> bool needs { folio.sys.Sys } { if c is .Some(p) { p.out < 0 || folio.sys.wait(p.out, 0) } else { true } }
 
 /// When `tend` is due, or 0.
-pub fn Looks.due(l: Looks) -> i64 { let d: i64 = 0; for w in [l.colors.due, l.fonts.due, l.sizes.due, l.speech.due] { d = folio.front.soon(d, w) }; d }
+pub fn Looks.due(l: Looks) -> i64 { let d: i64 = 0; for w in [l.colors.due, l.fonts.due, l.sizes.due, l.speech.due, l.ask_at] { d = folio.front.soon(d, w) }; d }
 pub fn Looks.tend(mut l: Looks, now: i64, mut k: folio.kit.Kit) -> News needs { folio.sys.Sys, std.sys.Env } {
     let out: News = .Nothing
     if l.colors.due != 0 && now >= l.colors.due {
@@ -159,9 +201,10 @@ pub fn Looks.tend(mut l: Looks, now: i64, mut k: folio.kit.Kit) -> News needs { 
     if l.fonts.due != 0 && now >= l.fonts.due {
         l.fonts.due = 0
         l.watch_fonts()
-        l.look_for_fonts()
-        l.take_fonts(mut k)
-        out = .Everything
+    }
+    if l.ask_at != 0 && now >= l.ask_at {
+        l.ask_at = if is_said(l.normal) && is_said(l.bold) { 0 } else { now + ASKING }
+        if l.ask_at == 0 && l.take_fonts(mut k) { out = .Everything }
     }
     out
 }

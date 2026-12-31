@@ -12,6 +12,8 @@ pub struct Field {
     pub pending: str = "",
     /// How far the text is moved to the left to keep the cursor in sight.
     pub shift: f64 = 0.0,
+    /// Where the cursor was drawn, in its layer.
+    pub caret: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
     priv before: Vec<(str, u64)> = [],
     priv after: Vec<(str, u64)> = [],
     priv typing: bool = false,
@@ -160,16 +162,25 @@ pub fn Field.draw(mut f: Field, mut k: folio.kit.Kit, mut l: folio.scene.Layer, 
     f.shift = std.num.clamp(f.shift, 0.0, std.num.max(wide + 2.0 - b.w, 0.0))
     if on { if here < f.shift { f.shift = here } else if here > f.shift + b.w - 2.0 { f.shift = here - b.w + 2.0 } }
     if s.is_empty() && !hint.is_empty() { let _ = k.ink.label(mut l, b, hint, k.style(size, k.theme.second), .Left) }
+    let marked: Vec<folio.scene.Area> = []
     if on && from != to {
         for (x0, x1) in k.ink.marked(s, st, f.to_seen(from), f.to_seen(to)) {
             let x0 = std.num.max(x0 - f.shift, 0.0)
             let x1 = std.num.min(x1 - f.shift, b.w)
-            if x1 > x0 { l.fill(l.area(folio.scene.box(b.x + x0, y, x1 - x0, line)), folio.theme.over(k.theme.dark, k.theme.accent, 0.4)) }
+            if x1 > x0 { marked.push(l.area(folio.scene.box(b.x + x0, y, x1 - x0, line))) }
         }
     }
+    for a in marked { l.fill(a, k.theme.accent) }
     // Only as much is drawn as fits; what sticks out on either side is cut off by the clip.
+    let first = l.stamps.len()
     let _ = k.ink.clipped(mut l, b, b.x - f.shift, y, s, st)
+    for i in first..l.stamps.len() {
+        let g = l.stamps[i]
+        let middle = g.x + k.ink.masks.list[g.mask.to_u64()].w / 2
+        for a in marked { if middle >= a.x0 && middle < a.x1 { l.stamps[i].color = k.theme.accent_ink } }
+    }
     if on {
+        f.caret = folio.scene.box(b.x + here - f.shift, y, 1.0, line)
         let x = l.px(b.x + here - f.shift)
         l.lift()
         l.fill(folio.scene.Area { x0: x, y0: l.px(y), x1: x + l.hair(), y1: l.px(y + line) }, k.theme.accent)

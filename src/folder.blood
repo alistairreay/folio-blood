@@ -22,6 +22,11 @@ pub struct Folder {
     pub path: str = "",
     /// Which path is the home trash. It shows every drive's.
     pub trash: str = "",
+    /// What the lists of the trash and of files used lately are made from.
+    pub home: Option<folio.ops.Home> = .None,
+    pub data: str = "",
+    /// Folders to watch beside the one shown.
+    pub also: Vec<str> = [],
     pub hidden: bool = false,
     pub sort: folio.listing.Sort = .Name,
     pub folders_first: bool = false,
@@ -75,7 +80,10 @@ pub fn Cache.get(c: Cache, key: str) -> Option<folio.listing.Listing> {
 pub fn Cache.put(mut c: Cache, key: str, l: folio.listing.Listing) {
     c.drop(key)
     if l.names.len() > KEPT_BYTES / 2 { return }
-    c.kept.push((key.clone(), l.clone()))
+    let kept = l.clone()
+    // What was selected belongs to the view, not to the list.
+    for i in 0..kept.rows.len() { kept.rows[i].selected = false }
+    c.kept.push((key.clone(), move kept))
     let bytes: u64 = 0
     for (_, l) in c.kept { bytes += l.names.len() }
     while c.kept.len() > KEPT || bytes > KEPT_BYTES { if c.kept.try_remove(0) is .Some((_, l)) { bytes -= l.names.len() } }
@@ -146,7 +154,7 @@ priv fn Folder.key(f: Folder) -> str {
     k
 }
 priv fn Folder.want(f: Folder, folder: str) -> folio.listing.Want {
-    folio.listing.Want { folder: folder.clone(), hidden: f.hidden, sort: f.sort, folders_first: f.folders_first, language: f.language.clone(), filter: f.filter.clone() }
+    folio.listing.Want { folder: folder.clone(), hidden: f.hidden, sort: f.sort, folders_first: f.folders_first, language: f.language.clone(), filter: f.filter.clone(), data: f.data.clone(), home: if folder == f.trash { f.home.clone() } else { .None } }
 }
 priv fn Folder.ask(mut f: Folder, move ask: folio.jobs.Ask) -> u64 { f.tag += 1; f.wanted.push(.Ask(f.tag, ask)); f.tag }
 /// The jobs a folder still waits for.
@@ -244,8 +252,9 @@ pub fn Folder.reload(mut f: Folder, now: i64) {
 pub fn Folder.changed(mut f: Folder, now: i64) { if f.due == 0 { f.due = now + 250 } }
 /// What to watch: the folder and those opened in place.
 pub fn Folder.watched(f: Folder) -> Vec<str> {
-    if f.path.is_empty() || is_view(f.path) || f.path == f.trash { return [] }
+    if f.path.is_empty() || is_view(f.path) { return f.also.clone() }
     let out: Vec<str> = [f.path.clone()]
+    out.append_cloned(f.also)
     for i in 1..f.parts.len() { out.push(f.parts[i].path.clone()) }
     out
 }
@@ -335,11 +344,13 @@ priv fn Folder.remember(f: Folder, mut cache: Cache) {
     if f.query.is_empty() && f.path != RECENT && !f.path.is_empty() { cache.put(f.key(), f.parts[0].listing) }
 }
 
-/// Puts a newer list in a part's place. What was selected and counted stays with its path.
+/// Puts a newer list in a part's place. What was selected and counted stays with its path, so a
+/// list of another folder takes over nothing.
 priv fn Folder.replace(mut f: Folder, part: u64, move l: folio.listing.Listing) {
     let here = f.current()
     let start = f.anchor_path()
     let old = std.mem.replace(mut f.parts[part].listing, move l)
+    if old.folder != f.parts[part].listing.folder { f.arrange_at(here, start); return }
     // Both are in the same order as a rule, so a name is found close to where the last one was.
     let next: u64 = 0
     for r in old.rows {
@@ -587,9 +598,9 @@ pub fn Folder.go_to(mut f: Folder, to: i64) { f.cursor = to; f.select_only(to); 
 // ---- tests
 
 /// Does what a folder wants done, here and now.
-priv fn settle(mut f: Folder, now: i64, mut cache: Cache) needs { folio.sys.Sys } {
+pub fn settle(mut f: Folder, now: i64, mut cache: Cache, data: Vec<str> = []) needs { folio.sys.Sys } {
     let job = folio.work.Job.new()
-    let types = folio.mime.Types.load([])
+    let types = folio.mime.Types.load(data)
     while !f.wanted.is_empty() {
         for w in std.mem.replace(mut f.wanted, []) {
             let .Ask(tag, ask) = w else { continue }
@@ -676,6 +687,14 @@ test "a folder keeps its place while files come and go" {
         assert f.count() == 1 && f.name(0) == "d/e/y" && f.path_of(0) == "$at/d/e/y"
         f.set_query("", 3100, mut cache)
         assert f.count() == 4
+
+        // Another look at the folder doesn't begin with what was selected in the first.
+        f.select(0, false)
+        f.count_folders(true)
+        settle(mut f, 3200, mut cache)
+        let g = Folder.new()
+        g.go(at, .Name, false, 3300, mut cache)
+        assert f.selected == 1 && g.count() == 4 && g.selected == 0
 
         for n in ["a", "b", "c", "d/x", "d/e/y"] { let _ = folio.sys.unlink("$at/$n") }
         for d in ["d/e", "d", ""] { let _ = folio.sys.rmdir("$at/$d") }

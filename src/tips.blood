@@ -1,0 +1,69 @@
+/// What a button is for, said once the pointer has rested on it for a moment.
+namespace folio.tips
+
+/// What the pointer is on, and since when.
+@derive(Copy)
+pub struct Rest { over: folio.front.Over = .Nothing, since: i64 = 0 }
+pub fn Rest.new() -> Rest { Rest {} }
+
+priv const RESTS: i64 = 600
+
+/// The words for a button. Everything else, and a button that does nothing now, has none.
+priv fn words(f: folio.front.Front, w: folio.words.Words, over: folio.front.Over) -> str {
+    let pane = f.halves[f.active].pane
+    match over {
+        .Foot(folio.front.HELP) => w.tr("Keyboard shortcuts"),
+        .Foot(folio.front.FILTER) if f.filter < f.filters.len() => f.filters[f.filter].clone(),
+        // What a click does, not what there is.
+        .Foot(folio.front.VIEW) => w.tr(match pane.mode { .Columns => "Show as list", .List => "Show as grid", .Grid => "Show as columns" }),
+        .Foot(folio.front.SORT) => w.tr(folio.hand.order_tip(pane.here.folder.sort)),
+        .Bar(i, folio.bar.BACK, _) if f.halves[i].pane.can_back() => w.tr("Back"),
+        .Bar(i, folio.bar.FORWARD, _) if f.halves[i].pane.can_forward() => w.tr("Forward"),
+        .Bar(_, folio.bar.CLOSE, _) => w.tr("Close this pane"),
+        .Banner(_, folio.front.DISMISS, _) => w.tr("Dismiss"),
+        .Banner(_, folio.front.DEQUEUE, _) => w.tr("Take out of the queue"),
+        .Side(folio.side.DISMISS, n) if n.to_u64() < f.side.rows.len() => w.tr(if f.side.rows[n.to_u64()].sort == .Pin { "Unpin" } else { "Remove from the sidebar" }),
+        .Side(folio.side.EJECT, n) if n.to_u64() < f.side.rows.len() => w.tr(match f.side.rows[n.to_u64()].release { "eject" => "Eject", "unmount" => "Unmount", _ => "Mount" }),
+        _ => "",
+    }
+}
+
+/// Shows the words when it is time, and takes them away when the pointer is elsewhere or keys are
+/// used. Answers when to come back, or 0; and whether something is to be drawn.
+pub fn tend(mut f: folio.front.Front, w: folio.words.Words, now: i64) -> (i64, bool) {
+    let over: folio.front.Over = if f.keyboard || f.pop.is_open() { .Nothing } else { f.over }
+    if over != f.rest.over { f.rest = Rest { over, since: now } }
+    let text = words(f, w, over)
+    let due = if text.is_empty() { 0 } else { f.rest.since + RESTS }
+    if now < due { text = "" } else { due = 0 }
+    if text == f.pop.tip { return (due, false) }
+    if !text.is_empty() { f.pop.tip_at = f.box_of(over) }
+    f.pop.tip = text
+    f.pop.touch()
+    (due, true)
+}
+
+test "a button says what it is for after a moment" {
+    let desk = folio.desk.Desk.new("/home/me")
+    let f = folio.front.Front.new(mut desk)
+    let w = folio.words.Words.english()
+    f.keyboard = false
+    assert tend(mut f, w, 1000) == (0, false)
+    f.over = .Foot(folio.front.VIEW)
+    assert tend(mut f, w, 1000) == (1600, false) && tend(mut f, w, 1599) == (1600, false) && f.pop.tip.is_empty()
+    assert tend(mut f, w, 1600) == (0, true) && f.pop.tip == "Show as list" && tend(mut f, w, 9000) == (0, false)
+    // Clicked, it does something else.
+    f.halves[0].pane.mode = .List
+    assert tend(mut f, w, 9100) == (0, true) && f.pop.tip == "Show as grid"
+    // The next one waits again. There is nowhere to go back to.
+    f.over = .Foot(folio.front.SORT)
+    assert tend(mut f, w, 9200) == (9800, true) && f.pop.tip.is_empty()
+    f.over = .Bar(0, folio.bar.BACK, 0)
+    assert tend(mut f, w, 9900) == (0, false) && tend(mut f, w, 20000) == (0, false)
+    // Keys take it away.
+    f.over = .Foot(folio.front.HELP)
+    let _ = tend(mut f, w, 20000)
+    assert tend(mut f, w, 20600) == (0, true) && f.pop.tip == "Keyboard shortcuts"
+    f.keyboard = true
+    assert tend(mut f, w, 20700) == (0, true) && f.pop.tip.is_empty()
+}

@@ -1,0 +1,245 @@
+/// What is in the menus, and the questions that are asked.
+namespace folio.app
+
+fn item(text: str, move pick: folio.popup.Choice, keys: str = "") -> folio.popup.Entry { folio.popup.entry(text, keys, move pick) }
+/// An entry that only shows when it applies.
+priv fn put(mut all: Vec<folio.popup.Entry>, on: bool, move e: folio.popup.Entry) { if on { all.push(move e) } }
+priv const PLAIN_LINK: str = "inode/symlink"
+
+/// The types a file is, from its own to the most general, going by its name.
+fn App.kinds(a: App, path: str, folder: bool) -> Vec<str> { if folder { [folio.mime.FOLDER] } else { a.types.ancestry(a.types.by_name(folio.text.name_of(path))) } }
+
+/// The menu for a file, or for the empty space in a folder. Names of actions as in the original:
+/// one place for everything that can be done, which also teaches the keys.
+fn App.file_menu(mut a: App, i: u64, h: u64, path: str, folder: str) -> Vec<folio.popup.Entry> needs { folio.sys.Sys, std.sys.Env } {
+    let out: Vec<folio.popup.Entry> = []
+    let item_here = !path.is_empty()
+    let files = !folio.folder.is_plugin_view(folder)
+    if !item_here && !files { return out }
+    if !files { return [item(a.kit.tr("Open"), .Open(path.clone()), "⏎")] }
+    a.know()
+    let trash = folder.starts_with("/") && folio.ops.in_trash(a.history.home, folder) || folder == a.desk.trash
+    let is_folder = item_here && folio.sys.is_dir(path)
+    let mime = if !item_here { "" } else if is_folder { folio.mime.FOLDER } else if folio.sys.stat(path).is_none() { PLAIN_LINK } else { a.types.by_name(folio.text.name_of(path)) }
+    let dead = mime == PLAIN_LINK
+    let paths: Vec<str> = []
+    let several = false
+    if item_here {
+        let shown: view folio.folder.Folder = a.wins[i].front.halves[h].pane.here.folder
+        // A selected file stands for all that are selected.
+        several = folder == shown.path && shown.selected > 1 && shown.is_selected(shown.row_of(path))
+        paths = if several { shown.selection() } else { [path.clone()] }
+    }
+    let hidden = a.wins[i].front.halves[h].pane.here.folder.hidden
+    let undo = a.kit.words.say(a.history.undo_name())
+    let many = paths.len().to_i64()
+
+    if !item_here && !undo.is_empty() { out.push(item(undo, .Do(.Undo), "Ctrl+Z")); out.push(folio.popup.line()) }
+    put(mut out, item_here && trash, item(if several { a.kit.words.many("Restore %Ln Items", many) } else { a.kit.tr("Restore") }, .Do(.Restore(paths.clone()))))
+    put(mut out, trash, item(a.kit.tr("Empty Trash…"), .Do(.AskEmpty)))
+    let unpacks = item_here && !is_folder && !a.wins[i].front.chooser && !folio.ops.in_trash(a.history.home, path) && folio.ops.can_extract([path.clone()])
+    if item_here && !dead {
+        let app = if is_folder { "" } else { a.apps.default_name(a.types, mime) }
+        out.push(item(if is_folder { a.kit.tr("Open Folder") } else if unpacks { a.kit.tr("Extract") } else if !app.is_empty() { a.kit.words.fill(a.kit.tr("Open With %1"), [app]) } else { a.kit.tr("Open") }, .Open(path.clone()), "⏎"))
+        let with = item(a.kit.tr("Open With"), .Nothing)
+        for p in a.apps.for_type(a.types, mime) { with.below.push(item(if p.is_default { a.kit.words.fill(a.kit.tr("%1 (default)"), [p.name.clone()]) } else { p.name.clone() }, .OpenWith { path: path.clone(), app: p.id.clone() })) }
+        if !with.below.is_empty() { with.below.push(folio.popup.line()) }
+        with.below.push(item(a.kit.tr("Other Application…"), .OpenOther { path: path.clone(), mime: mime.clone() }))
+        out.push(with)
+    }
+    put(mut out, item_here, item(a.kit.tr("Preview"), .Do(.Preview(path.clone())), "Space"))
+    put(mut out, is_folder, item(a.kit.tr(if a.places.is_pinned(path) { "Unpin" } else { "Pin" }), .Do(.Pin(path.clone())), "Ctrl+P"))
+    put(mut out, is_folder && a.places.is_hidden(path), item(a.kit.tr("Show in Home"), .Do(.ShowInHome(path.clone()))))
+    put(mut out, item_here, folio.popup.line())
+    put(mut out, item_here && !trash, item(a.kit.tr("Rename…"), .Do(.AskRename(path.clone())), "F2"))
+    put(mut out, item_here && !trash, item(a.kit.tr("Duplicate"), .Do(.Duplicate(path.clone())), "Ctrl+Shift+D"))
+    put(mut out, item_here, item(a.kit.tr("Copy"), .Do(.Copy(paths.clone())), "Ctrl+C"))
+    put(mut out, item_here && !trash, item(a.kit.tr("Cut"), .Do(.Cut(paths.clone())), "Ctrl+X"))
+    if !trash && (!item_here || is_folder) {
+        let e = item(a.kit.tr(if is_folder { "Paste Into Folder" } else { "Paste" }), .Do(.Paste(if item_here { path.clone() } else { folder.clone() })), if item_here { "" } else { "Ctrl+V" })
+        e.off = a.wins[i].window.clipboard_as(FILES).is_empty()
+        out.push(e)
+    }
+    out.push(item(a.kit.tr("Copy Path"), .Do(.CopyPaths(if item_here { paths.clone() } else { [folder.clone()] })), "Ctrl+Shift+C"))
+    put(mut out, !item_here && !trash, item(a.kit.tr("New Folder"), .Do(.AskFolder(folder.clone())), "Ctrl+Shift+N"))
+    put(mut out, !(item_here && trash), folio.popup.line())
+    if item_here && !trash {
+        let archives = folio.ops.can_extract(paths)
+        put(mut out, !archives, item(a.kit.tr("Compress"), .Do(.Compress(paths.clone()))))
+        put(mut out, archives && !(unpacks && !several), item(a.kit.tr("Extract"), .Do(.Extract(paths.clone()))))
+        if folio.ops.can_set_executable(paths) {
+            let runs = folio.ops.is_executable(paths)
+            out.push(item(a.kit.tr(if runs { "Make Not Executable" } else { "Make Executable" }), .Do(.Executable(paths.clone(), !runs))))
+        }
+        if !several && !is_folder && !dead && folio.drives.is_image(a.kinds(path, false)) {
+            let burn = item(a.kit.tr("Burn"), .Nothing)
+            for t in a.drives.targets(path, a.kit.words) {
+                let e = item(t.text, .Burn { path: path.clone(), identity: t.identity.clone(), name: t.text.clone() })
+                e.off = !t.enabled
+                burn.below.push(e)
+            }
+            if burn.below.is_empty() { let none = item(a.kit.tr("No USB drives or SD cards"), .Nothing); none.off = true; burn.below.push(none) }
+            out.push(burn)
+        }
+        let kinds: Vec<Vec<str>> = []
+        for p in paths { kinds.push(a.kinds(p, if several { folio.sys.is_dir(p) } else { is_folder })) }
+        let share = item(a.kit.tr("Share"), .Nothing)
+        let more: Vec<folio.plugins.Entry> = if a.plugins is .Some(p) { p.entries(paths, kinds) } else { [] }
+        for e in more {
+            let one = item(e.label, if e.targets.is_empty() { .Plugin { plugin: e.plugin.clone(), action: e.id.clone(), paths: paths.clone(), target: "" } } else { .Nothing })
+            for (id, name) in e.targets { one.below.push(item(name, .Plugin { plugin: e.plugin.clone(), action: e.id.clone(), paths: paths.clone(), target: id.clone() })) }
+            if e.share { share.below.push(one) } else { out.push(one) }
+        }
+        put(mut out, !share.below.is_empty(), share)
+    }
+    let place = if item_here { path.clone() } else { folder.clone() }
+    put(mut out, !trash && (if item_here { is_folder } else { folder.starts_with("/") }), item(a.kit.tr("Open Terminal Here"), .Do(.Terminal(place))))
+    put(mut out, !item_here, item(a.kit.tr(if hidden { "Hide Hidden Files" } else { "Show Hidden Files" }), .Hidden, "Ctrl+H"))
+    if item_here {
+        out.push(folio.popup.line())
+        // In the trash there is only deleting for good, which Shift makes of it elsewhere.
+        let e = item(a.kit.tr(if trash { "Delete…" } else { "Trash" }), if trash { .Do(.AskDelete(paths.clone())) } else { .Do(.Trash(paths.clone())) }, "Delete")
+        if !trash { e.shifted.push(item(a.kit.tr("Delete…"), .Do(.AskDelete(paths.clone())), "Shift+Delete")) }
+        out.push(e)
+    }
+    out
+}
+
+/// The menu for a row of the sidebar; nothing for most plugins' rows.
+fn App.side_menu(a: App, r: folio.side.Row) -> Vec<folio.popup.Entry> {
+    let k: view folio.kit.Kit = a.kit
+    match r.sort {
+        .Home | .Pin => {
+            let out: Vec<folio.popup.Entry> = [item(k.tr("Rename…"), .Do(.AskRename(r.path.clone())))]
+            if r.sort == .Home { out.push(item(k.tr("Hide"), .Do(.Hide(r.path.clone())))) }
+            else {
+                out.push(item(k.tr("Unpin"), .Do(.Unpin(r.path.clone()))))
+                let at: u64 = 0
+                while at < a.places.pinned.len() && a.places.pinned[at].path != r.path { at += 1 }
+                if a.places.pinned.len() > 1 && at < a.places.pinned.len() {
+                    let up = item(k.tr("Move Up"), if at > 0 { .Do(.MovePin(r.path.clone(), a.places.pinned[at - 1].path.clone())) } else { .Nothing })
+                    up.off = at == 0
+                    let down = item(k.tr("Move Down"), if at + 1 < a.places.pinned.len() { .Do(.MovePin(r.path.clone(), a.places.pinned[at + 1].path.clone())) } else { .Nothing })
+                    down.off = at + 1 == a.places.pinned.len()
+                    out.push(up)
+                    out.push(down)
+                }
+            }
+            out.push(folio.popup.line())
+            let e = item(k.tr("Trash"), .Do(.Trash([r.path.clone()])))
+            e.shifted.push(item(k.tr("Delete…"), .Do(.AskDelete([r.path.clone()]))))
+            out.push(e)
+            out
+        },
+        .View => if r.icon == "recent" { [item(k.tr("Clear Recents"), .Do(.ClearRecents))] } else { [] },
+        .Drive => {
+            let out: Vec<folio.popup.Entry> = [item(k.tr("Mount"), .Do(if r.volume.is_empty() { .Go(r.path.clone()) } else { .MountDrive { volume: r.volume.clone(), identity: r.identity.clone(), key: r.key.clone() } }))]
+            put(mut out, !r.release.is_empty(), item(k.tr(if r.release == "eject" { "Eject" } else { "Unmount" }), .Do(.Release { path: r.path.clone(), identity: r.identity.clone() })))
+            if !r.path.is_empty() && a.drives.disk_at(r.path.clone()).is_some() { out.push(folio.popup.line()); out.push(item(k.tr("Format…"), .Format { root: r.path.clone() })) }
+            out
+        },
+        .Plugin => [],
+    }
+}
+
+priv const ORDERS: [str; 5] = ["Name", "Kind", "Newest", "Oldest", "Size"]
+fn App.sort_menu(a: App, i: u64, h: u64) -> Vec<folio.popup.Entry> {
+    let out: Vec<folio.popup.Entry> = []
+    let now = a.wins[i].front.halves[h].pane.here.folder.sort
+    for (n, sort) in [(0u64, folio.listing.Sort.Name), (1, .Kind), (2, .Newest), (3, .Oldest), (4, .Size)] {
+        let e = item(a.kit.tr(ORDERS[n]), .Sort(sort))
+        e.on = sort == now
+        out.push(e)
+    }
+    out.push(folio.popup.line())
+    let e = item(a.kit.tr("Folders first"), .FoldersFirst)
+    e.on = a.desk.settings.folders_first()
+    out.push(e)
+    out
+}
+
+// ---- questions
+
+priv fn button(id: u32, text: str, tone: folio.controls.Tone = .Plain) -> folio.popup.Button { folio.popup.Button { id, text: text.clone(), tone } }
+priv fn field(text: str, hint: str = "") -> folio.popup.Input { folio.popup.Input { field: folio.field.Field.with(text), hint: hint.clone() } }
+
+/// Asks before something that can't be taken back.
+fn App.confirm(a: App, half: u64, title: str, message: str, action: str, move then: folio.popup.Choice, erases: bool = false) -> folio.popup.Dialog {
+    folio.popup.Dialog {
+        subject: .Confirm { then, erases }, half: half.to_i64(), title: title.clone(), message: message.clone(), wide: 480.0, red: true,
+        buttons: [button(folio.popup.CANCEL, a.kit.tr("Cancel")), button(folio.popup.OK, action, if erases { .Erases } else { .Primary })],
+    }
+}
+/// A name to type: another one for what is at `path`, or without that one for a new folder in `folder`.
+fn App.ask_name(a: App, half: u64, path: str, folder: str) -> folio.popup.Dialog needs { folio.sys.Sys } {
+    let fresh = path.is_empty()
+    let name = if fresh { folio.ops.free_folder_name(a.history.home.names, folder) } else { folio.text.name_of(path) }
+    let one = field(name)
+    one.field.select(0, if fresh { name.len() } else { folio.ops.extension_start(name, folio.sys.is_dir(path)) ?? name.len() })
+    let title = a.kit.tr(if fresh { "New Folder" } else { "Rename" })
+    folio.popup.Dialog {
+        subject: if fresh { .NewFolder(folder.clone()) } else { .Rename(path.clone()) }, half: half.to_i64(), title, inputs: [one],
+        buttons: [button(folio.popup.CANCEL, a.kit.tr("Cancel")), button(folio.popup.OK, title, .Primary)],
+    }
+}
+fn App.ask_clash(a: App, half: u64, c: folio.ops.Clash) -> folio.popup.Dialog {
+    folio.popup.Dialog {
+        subject: .Clash, half: half.to_i64(), title: a.kit.words.fill(a.kit.tr("“%1” already exists in %2."), [c.name.clone(), c.folder.clone()]),
+        message: a.kit.tr(if c.merge { "Merging adds what's in this folder to the one there. What has the same name inside is replaced, and the replaced items go to the trash." } else { "Replacing moves the one there now to the trash." }),
+        check: if c.others > 0 { .Some((a.kit.words.many("Do this for the other %Ln clashes", c.others.to_i64()), false)) } else { .None },
+        buttons: [button(folio.popup.OK, a.kit.tr(if c.merge { "Merge" } else { "Replace" })), button(folio.popup.SKIP, a.kit.tr("Skip")), button(folio.popup.BOTH, a.kit.tr("Keep Both"), .Primary)],
+    }
+}
+/// What another machine wants to know.
+fn App.ask_server(a: App, half: u64, q: folio.mounter.Question) -> folio.popup.Dialog {
+    let d = folio.popup.Dialog { subject: if q.choices.is_empty() { .SignIn } else { .Vouch }, half: half.to_i64(), title: a.kit.tr(if q.choices.is_empty() { "Sign in" } else { "Check the server" }), message: q.prompt.clone(), wide: 600.0 }
+    if !q.choices.is_empty() {
+        for n in 0..q.choices.len() { d.buttons.push(button(folio.popup.OWN + n.to_u32(), q.choices[n])) }
+        return d
+    }
+    d.inputs.push(field(q.user, a.kit.tr("User")))
+    if q.needs_domain { d.inputs.push(field(q.domain, a.kit.tr("Domain or workgroup"))) }
+    let password = field("", a.kit.tr("Password"))
+    password.field.secret = true
+    d.inputs.push(password)
+    if q.remember { d.check = .Some((a.kit.tr("Remember the password in the keyring"), a.desk.settings.get("connect", "rememberPassword") == "true")) }
+    d.buttons.push(button(folio.popup.CANCEL, a.kit.tr("Cancel")))
+    if q.guest { d.buttons.push(button(folio.popup.GUEST, a.kit.tr("Connect as Guest"))) }
+    d.buttons.push(button(folio.popup.OK, a.kit.tr("Connect"), .Primary))
+    d
+}
+/// Any program there is, those for the type first.
+fn App.ask_program(mut a: App, half: u64, path: str, mime: str) -> folio.popup.Dialog needs { folio.sys.Sys, std.sys.Env } {
+    let rows = folio.popup.Rows { all: [] }
+    for p in a.apps.all(a.types, mime) { rows.shown.push(rows.all.len()); rows.all.push((p.id.clone(), if p.is_default { a.kit.words.fill(a.kit.tr("%1 (default)"), [p.name.clone()]) } else { p.name.clone() })) }
+    let ok = button(folio.popup.OK, a.kit.tr("Open"), .Primary)
+    ok.off = rows.all.is_empty()
+    folio.popup.Dialog {
+        subject: .OpenWith(path.clone()), half: half.to_i64(), title: a.kit.tr("Open With"), aside: folio.text.name_of(path), inputs: [field("", a.kit.tr("Search applications"))], rows: .Some(rows),
+        buttons: [button(folio.popup.CANCEL, a.kit.tr("Cancel")), ok],
+    }
+}
+fn App.ask_format(a: App, half: u64, d: folio.disks.Disk) -> folio.popup.Dialog {
+    let kinds = a.drives.kinds.clone()
+    if kinds.is_empty() { kinds = [folio.disks.kinds()[0].clone()] }
+    let name = field(d.label, a.kit.tr("Name"))
+    name.most = kinds[0].most
+    name.field.select_all()
+    folio.popup.Dialog {
+        subject: .Format(d.identity.clone()), half: half.to_i64(), title: a.kit.tr("Format Drive"), wide: 480.0, red: true,
+        drive: .Some(folio.popup.Drive { label: d.label.clone(), title: d.title(a.kit.words), kinds: kinds.map { k => (k.id.clone(), k.name.clone()) } }), inputs: [name],
+        problem: a.kit.tr("Everything on this drive will be erased. This can't be undone."),
+        buttons: [button(folio.popup.CANCEL, a.kit.tr("Cancel")), button(folio.popup.OK, a.kit.tr("Format"), .Erases)],
+    }
+}
+/// What a drive can be formatted as, in a menu under the button that says it.
+fn App.system_menu(a: App, now: u64) -> Vec<folio.popup.Entry> {
+    let out: Vec<folio.popup.Entry> = []
+    for n in 0..a.drives.kinds.len() {
+        let e = item(a.drives.kinds[n].name, .System(n))
+        e.tip = a.kit.tr(a.drives.kinds[n].detail)
+        e.on = n == now
+        out.push(e)
+    }
+    out
+}
