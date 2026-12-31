@@ -208,11 +208,11 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         },
         .Menu { path, folder, x, y, shift } => { let all = a.file_menu(i, h, path, folder); a.show_menu(i, pane, move all, x, y, shift) },
         .SideMenu { row, x, y, shift } => if row < a.wins[i].front.side.rows.len() { let r = a.wins[i].front.side.rows[row].clone(); a.show_menu(i, pane, a.side_menu(r), x, y, shift) },
-        .SortMenu { x, y } => a.show_menu(i, pane, a.sort_menu(i, h), x, y, false),
+        .SortMenu { x, y } => a.show_above(i, pane, a.sort_menu(i, h), x, y),
         .FilterMenu { x, y } => {
             let out: Vec<folio.popup.Entry> = []
             for n in 0..a.wins[i].front.filters.len() { let e = item(a.wins[i].front.filters[n], .Filter(n)); e.on = n == a.wins[i].front.filter; out.push(e) }
-            a.show_menu(i, pane, move out, x, y, false)
+            a.show_above(i, pane, move out, x, y)
         },
         .Help => a.wins[i].front.pop.show_help(),
         .Split => {
@@ -284,6 +284,12 @@ fn App.show_menu(mut a: App, i: u64, pane: u64, move all: Vec<folio.popup.Entry>
     a.wins[i].front.about = pane
     let first = a.wins[i].front.keyboard
     a.wins[i].front.pop.open(mut a.kit, move all, x, y, whole, first, shift)
+}
+/// The menu of a button under the sidebar opens above that.
+fn App.show_above(mut a: App, i: u64, pane: u64, move all: Vec<folio.popup.Entry>, x: f64, y: f64) needs { folio.sys.Sys } {
+    let side = if a.kit.words.mirrored { a.kit.at(26.0) } else { 0.0 }
+    let tall = folio.popup.tall(mut a.kit, all)
+    a.show_menu(i, pane, move all, x + side, y - tall - 4.0, false)
 }
 /// Puts a question, unless there is one already.
 pub fn App.ask(mut a: App, i: u64, pane: u64, move d: folio.popup.Dialog) {
