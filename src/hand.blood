@@ -373,6 +373,11 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
             folio.front.EMPTY => d.wants.push(.Do(f.halves[i].pane.id, .AskEmpty)),
             _ => {},
         },
+        .Details(i, what, _) if now == h.over => {
+            activate(mut f, i)
+            if what == folio.details.OPENS { f.focus = .Details; f.touch(); d.wants.push(.Do(f.halves[i].pane.id, .ProgramsMenu)) }
+            else { to_files(mut f, mut d); if what == folio.details.MAIN { if f.halves[i].details.press(f.halves[i].pane.id) is .Some(w) { d.wants.push(w) } } }
+        },
         .Foot(what) if now == h.over => foot(mut f, mut d, what),
         .Ask(what) if now == h.over => foot_click(mut f, mut d, what),
         .Side(what, n) if now == h.over || what == folio.side.ROW && row_under(now) == n.to_i64() => side_click(mut f, mut d, what, n.to_u64()),
@@ -846,6 +851,10 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
     match f.focus {
         .Side => side_key(mut f, mut d, s, sym),
         .Files => files_key(mut f, mut d, s, sym, h.x, h.y),
+        .Details => {
+            if sym == folio.keys.ESCAPE { to_files(mut f, mut d) }
+            else if (sym == ' ' || sym == folio.keys.RETURN) && bare && !repeated { d.wants.push(.Do(me, .ProgramsMenu)) }
+        },
         _ => {},
     }
 }
@@ -866,14 +875,21 @@ pub fn step_sort(mut f: folio.front.Front, mut d: folio.desk.Desk, by: i64) need
 pub fn order_tip(s: folio.listing.Sort) -> str { match s { .Name => "Sorted by name", .Kind => "Sorted by kind", .Newest => "Newest first", .Oldest => "Oldest first", .Size => "Biggest first" } }
 priv fn say_order(mut f: folio.front.Front, d: folio.desk.Desk, icon: folio.icon.Icon, key: str) { f.halves[f.active].said = .Some((icon, folio.words.said(key))); f.halves[f.active].said_at = d.now; f.touch() }
 
-/// Tab moves the keyboard from the sidebar over the panes to a dialog's bar, and round again.
+/// Tab moves the keyboard from the sidebar over the panes, each with its details while there is a
+/// program to pick, to a dialog's bar, and round again.
 priv fn move_keyboard(mut f: folio.front.Front, mut d: folio.desk.Desk, step: i64) {
-    let panes = f.halves.len().to_i64()
-    let here = if f.focus == .Side { 0 } else if f.focus == .Chooser { panes + 1 } else { f.active.to_i64() + 1 }
-    let next = (here + step).rem_floor(panes + (if f.chooser { 2 } else { 1 }))
-    if next > panes { to_foot(mut f); return }
+    let stops: Vec<(u64, bool)> = []
+    for i in 0..f.halves.len() { stops.push((i, false)); if f.details_take_keys(i) { stops.push((i, true)) } }
+    let count = stops.len().to_i64()
+    let here = if f.focus == .Side { 0 } else if f.focus == .Chooser { count + 1 } else { (stops.find_index({ s => s == (f.active, f.focus == .Details) }) ?? 0).to_i64() + 1 }
+    let next = (here + step).rem_floor(count + (if f.chooser { 2 } else { 1 }))
+    if next > count { to_foot(mut f); return }
     if next == 0 { let row = f.side.active(f.halves[f.active].pane.path()); f.side.go(row, f.view_of_side); f.focus = .Side; f.touch() }
-    else { activate(mut f, (next - 1).to_u64()); to_files(mut f, mut d) }
+    else {
+        let (i, details) = stops[(next - 1).to_u64()]
+        activate(mut f, i)
+        if details { f.focus = .Details; f.touch() } else { to_files(mut f, mut d) }
+    }
 }
 
 priv fn side_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, sym: u32) needs { folio.sys.Sys } {

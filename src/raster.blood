@@ -111,6 +111,7 @@ pub struct Outline {
     priv scale: f32 = 0.0,
     priv dx: f32 = 0.0,
     priv dy: f32 = 0.0,
+    priv lean: f32 = 0.0,
     priv x: f32 = 0.0,
     priv y: f32 = 0.0,
     priv start_x: f32 = 0.0,
@@ -120,8 +121,8 @@ pub struct Outline {
 pub fn Outline.new() -> Outline { Outline {} }
 
 /// Prepares for a mask of w by h pixels. A point (x, y) in font units, y up, lands on
-/// (dx + x * scale, dy - y * scale).
-pub fn Outline.begin(mut o: Outline, w: i32, h: i32, scale: f32, dx: f32, dy: f32) {
+/// (dx + x * scale, dy - y * scale), moved on by `lean` times its height.
+pub fn Outline.begin(mut o: Outline, w: i32, h: i32, scale: f32, dx: f32, dy: f32, lean: f32 = 0.0) {
     o.cells.clear()
     for _ in 0..(w + 2) * (h + 1) { o.cells.push(0.0) }
     o.w = w + 2
@@ -129,7 +130,10 @@ pub fn Outline.begin(mut o: Outline, w: i32, h: i32, scale: f32, dx: f32, dy: f3
     o.scale = scale
     o.dx = dx
     o.dy = dy
+    o.lean = lean
 }
+@inline
+priv fn Outline.across(o: Outline, x: f32, y: f32) -> f32 { o.dx + (x + o.lean * y) * o.scale }
 
 priv fn Outline.add(mut o: Outline, x: i32, y: i32, v: f32) {
     if x < 0 || x >= o.w { return }
@@ -200,13 +204,13 @@ pub fn Outline.finish(mut o: Outline, mut out: std.bytes.Bytes) {
 
 impl text.font.OutlineSink for Outline {
     fn move_to(mut o: Self, x: f32, y: f32) {
-        o.x = o.dx + x * o.scale
+        o.x = o.across(x, y)
         o.y = o.dy - y * o.scale
         o.start_x = o.x
         o.start_y = o.y
     }
     fn line_to(mut o: Self, x: f32, y: f32) {
-        let nx = o.dx + x * o.scale
+        let nx = o.across(x, y)
         let ny = o.dy - y * o.scale
         o.edge(o.x, o.y, nx, ny)
         o.x = nx
@@ -215,9 +219,9 @@ impl text.font.OutlineSink for Outline {
     fn quad_to(mut o: Self, cx: f32, cy: f32, x: f32, y: f32) {
         let ax = o.x
         let ay = o.y
-        let bx = o.dx + cx * o.scale
+        let bx = o.across(cx, cy)
         let by = o.dy - cy * o.scale
-        let ex = o.dx + x * o.scale
+        let ex = o.across(x, y)
         let ey = o.dy - y * o.scale
         // As many pieces as keep the flat ones within a tenth of a pixel of the curve.
         let bend = std.num.max((ax - 2.0 * bx + ex).abs(), (ay - 2.0 * by + ey).abs())

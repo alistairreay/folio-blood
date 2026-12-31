@@ -21,8 +21,8 @@ pub enum Deed {
     Trash(Vec<str>), Delete(Vec<str>), Restore(Vec<str>), EmptyTrash,
     Undo, Redo, Cancel, ClearQueue, Dequeue(u64), Duplicate(str),
     Compress(Vec<str>), Extract(Vec<str>), Executable(Vec<str>, bool), Terminal(str),
-    /// Shows a file large, or stops that; and shows the one the cursor is on now.
-    Preview(str), Follow(str),
+    /// Shows the selected file large, or stops that.
+    Preview(str),
     /// Connects to another machine.
     Mount(str),
     /// Goes to a place of the sidebar: the columns begin there.
@@ -39,6 +39,8 @@ pub enum Deed {
     /// The menu for a row of the sidebar, by its number.
     SideMenu { row: u64, x: f64, y: f64, shift: bool },
     SortMenu { x: f64, y: f64 }, FilterMenu { x: f64, y: f64 },
+    /// The programs that open the selected file.
+    ProgramsMenu,
     Help, Split, Unsplit,
 }
 

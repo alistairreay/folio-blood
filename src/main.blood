@@ -161,6 +161,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         for w in a.wins { fds.push(readable(w.window.fd)) }
         let pipes: Vec<u64> = []
         for i in 0..a.wins.len() { for (fd, events) in a.wins[i].window.pipes() { fds.push(folio.sys.PollFd { fd, events, revents: 0 }); pipes.push(i) } }
+        for fd in a.preview_fds() { fds.push(readable(fd)) }
         let _ = folio.sys.Sys.poll(mut fds.view_of_mut(), wait)
         a.clock()
         let now = a.desk.now
@@ -169,6 +170,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         for i in 0..windows { if fds[own + i].revents != 0 { a.receive(i) } }
         if fds[3].revents != 0 { a.hear() }
         for n in 0..pipes.len() { if fds[own + windows + n].revents != 0 { a.wins[pipes[n]].window.pump(); a.receive(pipes[n]) } }
+        a.hear_previews()
         if fds[0].revents != 0 { a.deliver(mut jobs) }
         if fds[1].revents != 0 { a.notice() }
         if fds[2].revents & (PRIORITY | 8) != 0 || look_at != 0 && now >= look_at { a.places.refresh(); a.drives.refresh(); look_at = now + DRIVES }
@@ -180,6 +182,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
             folio.sys.Sys.trim()
         }
     }
+    a.previews.quit()
     jobs.quit(500)
     0
 }
