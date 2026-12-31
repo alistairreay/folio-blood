@@ -141,7 +141,7 @@ def clashes(s):
     """What is pasted never replaces anything by itself."""
     work = s.fresh()
     s.open(work)
-    s.do("key", "Home", "key", "Ctrl+c", "wait", 100, "key", "End", "key", "Return", "wait", 300, "key", "Ctrl+v", "wait", 300)
+    s.do("key", "Home", "key", "Ctrl+c", "wait", 100, "key", "End", "key", "Return", "wait", 300, "key", "Ctrl+v", "wait", 1000)
     if names(work) != PLAIN:
         raise Failed("a clash is asked about first")
     s.do("key", "Return")

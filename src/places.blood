@@ -100,7 +100,7 @@ priv fn title(name: str) -> str {
 /// Every folder in home but those with a dot and those the user hid, so that whatever they keep there
 /// is one click away without pinning it.
 priv fn Places.list_home(mut p: Places) needs { folio.sys.Sys } {
-    p.hidden = strings(folio.sys.read_file(p.hidden_file()).view_of()) catch { std.json.Bad { .. } => [] }
+    if !p.read_hidden() { p.hidden = [] }
     let names: Vec<str> = []
     let dir = folio.sys.open(p.home, folio.sys.o_directory())
     if dir >= 0 {
@@ -122,6 +122,15 @@ priv fn Places.list_home(mut p: Places) needs { folio.sys.Sys } {
     p.folders = out
 }
 
+/// False when there is a list that can't be read, which must not be written over then.
+priv fn Places.read_hidden(mut p: Places) -> bool needs { folio.sys.Sys } {
+    let error: i64 = 0
+    let d = folio.sys.read_whole(p.hidden_file(), mut error)
+    if error != 0 { return false }
+    p.hidden = if d.is_empty() { [] } else { strings(d.view_of()) catch { std.json.Bad { .. } => return false } }
+    true
+}
+
 priv fn strings(d: [u8]) -> Vec<str> fails { std.json.Bad } {
     let out: Vec<str> = []
     let c = std.json.Cursor.new(d)
@@ -132,7 +141,7 @@ priv fn strings(d: [u8]) -> Vec<str> fails { std.json.Bad } {
 /// Writes a list of JSON values, one to a line, as something people may read. True when that worked.
 priv fn save(path: str, list: [str]) -> bool needs { folio.sys.Sys } {
     let _ = folio.sys.make_dirs(folio.text.parent_of(path))
-    folio.sys.replace_file(path, if list.is_empty() { "[\n]\n" } else { "[\n    ${std.text.join(list.to_vec(), ",\n    ")}\n]\n" }, 0o644) == 0
+    folio.sys.replace_file(path, if list.is_empty() { "[\n]\n" } else { "[\n    ${std.text.join(list.to_vec(), ",\n    ")}\n]\n" }, 0o644, true) == 0
 }
 priv fn quoted(s: str) -> str { let b = std.bytes.Bytes.new(); std.json.push_str(mut b, s); std.text.from_utf8_lossy(b.view_of()) }
 
@@ -149,6 +158,8 @@ pub fn Places.is_hidden(p: Places, path: str) -> bool { let at = folio.text.clea
 pub fn Places.hide(mut p: Places, path: str, hidden: bool) needs { folio.sys.Sys } {
     let at = folio.text.clean(path)
     if !p.in_home(at) || p.is_hidden(at) == hidden { return }
+    // Another Folio can have hidden others.
+    if !p.read_hidden() { p.unsaved(); return }
     let name = folio.text.name_of(at)
     let names = p.hidden.filter { n => n != name }
     if hidden { names.push(name) }
@@ -158,9 +169,10 @@ priv fn Places.save_hidden(mut p: Places, names: [str]) -> bool needs { folio.sy
     let list: Vec<str> = []
     for n in names { list.push(quoted(n)) }
     let ok = save(p.hidden_file(), list)
-    if !ok { p.failed.push(folio.words.said("Couldn't save the hidden folders to %1.", [p.hidden_file()])) }
+    if !ok { p.unsaved() }
     ok
 }
+priv fn Places.unsaved(mut p: Places) { p.failed.push(folio.words.said("Couldn't save the hidden folders to %1.", [p.hidden_file()])) }
 
 // ---- pins
 
@@ -310,7 +322,7 @@ pub fn Places.move_pin(mut p: Places, path: str, to: str) -> bool needs { folio.
 pub fn Places.renamed(mut p: Places, from: str, to: str) needs { folio.sys.Sys } {
     let from = folio.text.clean(from)
     let to = folio.text.clean(to)
-    if p.is_hidden(from) {
+    if p.is_hidden(from) && p.read_hidden() {
         let names = p.hidden.filter { n => n != folio.text.name_of(from) }
         if p.in_home(to) { names.push(folio.text.name_of(to)) }
         let _ = p.save_hidden(names)
@@ -379,6 +391,15 @@ test "home lists its folders by name, but for those that are hidden" {
         assert t.places.is_hidden("${t.home}/gone") && t.places.folders.len() == 9
         t.places.hide("${t.home}/gone", false)
         assert t.places.folders.len() == 10 && !t.places.is_hidden("${t.home}/gone")
+        // Another Folio hid one meanwhile, which stays so.
+        let list = "${t.home}/.config/folio/hidden-in-home"
+        let _ = folio.sys.replace_file(list, "[\"Musik\"]")
+        t.places.hide("${t.home}/Go", true)
+        assert folio.sys.read_text(list) == "[\n    \"Musik\",\n    \"Go\"\n]\n"
+        // A list that can't be read isn't written over.
+        let _ = folio.sys.replace_file(list, "[\"Musik\", ")
+        t.places.hide("${t.home}/gone", true)
+        assert folio.sys.read_text(list) == "[\"Musik\", " && t.said() == ["Couldn't save the hidden folders to %1."]
         t.end()
     }
 }

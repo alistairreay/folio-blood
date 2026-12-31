@@ -55,6 +55,8 @@ pub struct Side {
     pub tall: f64 = 0.0,
 }
 pub fn Side.new() -> Side { Side {} }
+/// When a row looks different by itself next, or 0.
+pub fn Side.moves(s: Side, now: i64) -> i64 { for r in s.rows { if r.spins { return folio.controls.spinner_next(now) } }; 0 }
 
 /// The deepest place that holds the folder shown. A plugin's row stands for itself.
 priv fn Side.place(s: Side, path: str) -> str {

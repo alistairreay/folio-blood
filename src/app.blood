@@ -172,7 +172,6 @@ fn App.show_in(mut a: App, mut f: folio.front.Front, path: str, within: bool) ne
         return
     }
     if folio.text.name_of(path).starts_with(".") { f.halves[0].pane.set_hidden(mut a.desk, true) }
-    f.halves[0].pane.begin_at(folio.text.parent_of(path))
     f.halves[0].pane.show(mut a.desk, path)
 }
 
@@ -314,11 +313,12 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
     match e {
         .Motion { x, y } => {
             folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand)
-            a.wins[i].front.top_motion(mut a.kit, x, y, whole)
+            a.wins[i].front.top_motion(mut a.kit, x, y, a.desk.now)
             a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
         },
         .Button { button, down, x, y } => {
-            if button != folio.wayland.LEFT && button != folio.wayland.RIGHT { return true }
+            // Other buttons only close a menu, by a press beside it.
+            if button != folio.wayland.LEFT && !(down && a.wins[i].front.top_aside(x, y)) { return true }
             if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
             a.wins[i].front.top_release(x, y)
         },
@@ -340,7 +340,7 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             // A finger scrolls what is too long, and else points.
             if a.wins[i].front.pop.menu.is_none() { a.wins[i].front.pop.wheel(a.wins[i].touched - y, 0, at, 0.0) }
             a.wins[i].touched = y
-            a.wins[i].front.top_motion(mut a.kit, x, y, whole)
+            a.wins[i].front.top_motion(mut a.kit, x, y, a.desk.now)
         },
         .TouchUp { id, at } => if id == a.wins[i].finger {
             a.wins[i].finger = -1
@@ -370,7 +370,7 @@ priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { f
 priv fn App.button(mut a: App, i: u64, button: u32, down: bool, x: f64, y: f64) needs { folio.sys.Sys } {
     match button {
         folio.wayland.LEFT => if down { folio.hand.press(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y) } else { folio.hand.release(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk) },
-        folio.wayland.RIGHT => if down { folio.hand.menu(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y) },
+        folio.wayland.RIGHT => folio.hand.right(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, down),
         folio.wayland.BACK => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, true) },
         folio.wayland.FORWARD => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, false) },
         _ => {},
@@ -592,6 +592,8 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
         let (tip, changed) = folio.tips.tend(mut a.wins[i].front, a.kit.words, now)
         if changed { a.wins[i].dirty = true }
         due = folio.front.soon(due, tip)
+        let opens = a.wins[i].front.pop.tend(mut a.kit, a.whole(i), now)
+        if opens == now { a.wins[i].dirty = true } else { due = folio.front.soon(due, opens) }
         let own = a.wins[i].due(now)
         if own != 0 && own <= now { a.wins[i].dirty = true; own = now + 16 }
         due = folio.front.soon(due, own)

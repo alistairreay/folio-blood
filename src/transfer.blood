@@ -57,6 +57,8 @@ struct Run {
     into: str = "",
     steps: Vec<Step> = [],
     renumbered: Vec<Renumbered> = [],
+    /// The folder that is being made, which its original can turn out to hold.
+    target: Item = Item {},
     /// A single folder counts what is in it as the items.
     count_in: str = "",
     done: i64 = 0,
@@ -95,6 +97,9 @@ pub fn extension_start(name: str, folder: bool) -> Option<u64> {
     .Some(if dot > 4 && std.text.from_utf8_lossy(b[dot - 4..dot]).eq_ignore_ascii_case(".tar") { dot - 4 } else { dot })
 }
 
+/// The most bytes a name can have.
+const LONGEST: u64 = 255
+
 /// A name in `folder` that isn't taken, not even by a link that leads nowhere: the name itself, or
 /// "name (copy).ext", "name (copy 2).ext" and so on.
 pub fn free_name(names: Names, folder: str, name: str) -> str needs { folio.sys.Sys } {
@@ -102,8 +107,11 @@ pub fn free_name(names: Names, folder: str, name: str) -> str needs { folio.sys.
     if !folio.sys.exists(there) { return name.clone() }
     let dot = extension_start(name, folio.sys.is_dir(there)) ?? name.len()
     let n: i64 = 1
+    let base = name[..dot].clone()
     while true {
-        let next = if n == 1 { fill(names.copy, [name[..dot].clone(), name[dot..].clone()]) } else { fill(names.copies, [name[..dot].clone(), "$n", name[dot..].clone()]) }
+        let next = if n == 1 { fill(names.copy, [base.clone(), name[dot..].clone()]) } else { fill(names.copies, [base.clone(), "$n", name[dot..].clone()]) }
+        // No drive takes a longer name, so the original's gives way.
+        if next.len() > LONGEST && next.len() - LONGEST < base.len() { base = base[..base.floor_char_boundary(base.len() + LONGEST - next.len())].clone(); continue }
         if !folio.sys.exists(folio.text.join(folder, next)) { return next }
         n += 1
     }
@@ -132,6 +140,8 @@ priv fn is_folder(path: str) -> bool needs { folio.sys.Sys } { if look(path) is 
 /// up is copied as a link and not gone into, so what was picked beyond it stays, and goes first:
 /// once the link had moved it would be out of reach.
 pub fn outermost(paths: Vec<str>) -> Vec<str> needs { folio.sys.Sys } {
+    // What isn't a whole path would be cleaned into one that nobody picked, and nothing into "/".
+    let paths = paths.filter { p => p.starts_with("/") }
     let picked = gathered(paths.map { p => folio.text.clean(p) })
     let beyond: Vec<str> = []
     let outer: Vec<str> = []
@@ -171,7 +181,17 @@ priv fn above(path: str, picked: Set<str>) -> Above needs { folio.sys.Sys } {
 
 /// Whether `folder` is the folder at `path` or lies in it, wherever links lead.
 priv fn holds(path: str, folder: str) -> bool needs { folio.sys.Sys } {
-    is_folder(path) && folio.text.inside(folio.sys.real_path(folder), folio.sys.real_path(path))
+    let .Some(own) = look(path) else { return false }
+    if !own.is_dir() { return false }
+    let at = folio.sys.real_path(folder)
+    if folio.text.inside(at, folio.sys.real_path(path)) { return true }
+    // One folder can have two paths without any link: where a drive is mounted twice, or doesn't
+    // tell names apart by their case.
+    while at.len() > 1 {
+        if look(at) is .Some(s) { if s.inode != 0 && s.inode == own.inode && s.device == own.device { return true } }
+        at = folio.text.parent_of(at)
+    }
+    false
 }
 
 /// Whether two paths lead to one item: a file in a folder that is reached through a link is the
@@ -296,7 +316,8 @@ priv fn copy_span(from: i32, to: i32, most: i64, job: folio.work.Job) -> bool ne
 
 const TO_THE_END: i64 = 0x7fff_ffff_ffff_ffff
 
-/// Copies only where a file has data, so that its holes stay holes.
+/// Copies only where a file has data, so that its holes stay holes. What was added to it since it
+/// had this size comes after.
 priv fn copy_sparse(from: i32, to: i32, size: i64, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
     let at: i64 = 0
     while at < size {
@@ -310,7 +331,7 @@ priv fn copy_sparse(from: i32, to: i32, size: i64, job: folio.work.Job) -> bool 
         if hole > data && (folio.sys.seek(from, data, 0) < 0 || folio.sys.seek(to, data, 0) < 0 || !copy_span(from, to, hole - data, job)) { return false }
         at = hole
     }
-    folio.sys.resize(to, at) == 0
+    folio.sys.resize(to, at) == 0 && folio.sys.seek(from, at, 0) >= 0 && folio.sys.seek(to, at, 0) >= 0 && copy_span(from, to, TO_THE_END, job)
 }
 
 priv fn copy_contents(from: i32, to: i32, s: folio.sys.Stat, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
@@ -364,7 +385,7 @@ priv fn copy_tree(mut r: Run, from: str, to: str, moving: bool, mut made: bool, 
     if was.is_dir() { return copy_folder(mut r, from, to, was, moving, mut made, mut moved, job) }
     if was.is_link() {
         // As written: a link relative to its folder points into the copy, not at the original.
-        if folio.sys.symlink(folio.sys.read_link(from), to) < 0 { return r.fail("Couldn't copy the link %1.", [name]) }
+        if folio.sys.copy_link(from, to) < 0 { return r.fail("Couldn't copy the link %1.", [name]) }
         if moving { let _ = folio.sys.set_times(to, was.accessed, was.modified) }
     } else if !copy_file(from, to, if moving && was.is_file() { .Some(was) } else { .None }, job) {
         // Stopped when asked to: that is no problem to tell of.
@@ -372,7 +393,9 @@ priv fn copy_tree(mut r: Run, from: str, to: str, moving: bool, mut made: bool, 
     }
     made = true
     if !moving { return true }
-    if folio.sys.unlink(from) == 0 { r.went(from, to, was, mut moved) }
+    // One that was written to meanwhile stays: the copy may not have it all.
+    let same = if look(from) is .Some(now) { !was.is_file() || now.size == was.size && now.modified == was.modified } else { true }
+    if same && folio.sys.unlink(from) == 0 { r.went(from, to, was, mut moved) }
     // An original that couldn't go leaves its copy as a copy, which undo sends to the trash.
     else { moved.push(identified(Step { trash: true, path: to.clone() })) }
     true
@@ -387,12 +410,16 @@ fn Run.went(mut r: Run, from: str, to: str, was: folio.sys.Stat, mut moved: Vec<
 
 priv fn copy_folder(mut r: Run, from: str, to: str, was: folio.sys.Stat, moving: bool, mut made: bool, mut moved: Vec<Step>, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
     // A folder that can't be read would seem empty and be copied empty.
-    if !folio.sys.access(from, 4) { return r.fail("Couldn't read %1.", [folio.text.name_of(from)]) }
+    let error: i64 = 0
+    let names = folio.sys.names_or(from, mut error)
+    if error < 0 { return r.fail("Couldn't read %1.", [folio.text.name_of(from)]) }
+    // Where a drive is mounted twice, a folder can meet its own copy, and would be copied for ever.
+    if Item.of(was) == r.target { return r.fail("Can't put %1 inside itself.", [folio.text.name_of(from)]) }
     // Made with its permissions and its owner's besides: a private one is never open to others,
     // and a read-only one can be filled before it gets them exactly.
     if folio.sys.mkdir(to, was.mode & BITS | 0o700) < 0 { return r.fail("Couldn't create %1.", [folio.text.name_of(to)]) }
     made = true
-    let names = folio.sys.names(from)
+    if !r.target.is_known() { r.target = found(to) }
     let counts = !r.count_in.is_empty() && r.count_in == folio.text.clean(from)
     if counts { r.expect(names.len(), job) }
     let inside: Vec<Step> = []
@@ -435,6 +462,7 @@ priv fn put(mut r: Run, from: str, to: str, moving: bool, measured: bool, mut ma
         job.expect(std.num.max(before.total, 0) + bytes)
     }
     let name = folio.text.name_of(from)
+    r.target = Item {}
     if !copy_tree(mut r, from, to, moving, mut made, mut moved, job) {
         // Each original went as it was copied, so what arrived is now the only copy of it.
         if moving && !r.error.is_empty() && folio.sys.exists(to) {
@@ -478,8 +506,10 @@ priv fn put_noted(mut r: Run, from: str, to: str, moving: bool, replacing: bool,
 /// goes once it is empty, noted as it was before anything left it, for undo to make it again.
 priv fn merge(mut r: Run, from: str, to: str, moving: bool, measured: bool, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
     let before = look(from)
-    if !folio.sys.access(from, 4) { return r.fail("Couldn't read %1.", [folio.text.name_of(from)]) }
-    for name in folio.sys.names(from) {
+    let error: i64 = 0
+    let names = folio.sys.names_or(from, mut error)
+    if error < 0 { return r.fail("Couldn't read %1.", [folio.text.name_of(from)]) }
+    for name in names {
         if job.stopped() { return false }
         let item = folio.text.join(from, name)
         let there = folio.text.join(to, name)

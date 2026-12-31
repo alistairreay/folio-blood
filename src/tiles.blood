@@ -62,7 +62,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
         if r.kind == folio.listing.FOLDER { folder(mut l, mut k, b, z, mood) }
         else if f.item(i) is .Some(item) {
             let color = if mood.on { t.accent } else if mood.hover { if t.bright == t.ink { folio.theme.over(t.ink, t.accent, 0.35) } else { t.bright } } else { t.ink }
-            k.icon(mut l, folio.icon.named(item.icon), b, 76.0 * z, color, 1.2)
+            k.icon(mut l, folio.icon.named(item.icon), b, 76.0 * z, color, 1.2 * z)
             if mood.ring { frame(mut l, mut k, b.middle(82.0 * z, 82.0 * z), if t.radius > 0.0 { k.corner(10.0) + 3.0 } else { 0.0 }, l.hair(), t.accent) }
         } else { file(mut l, mut k, f, i, b, z, mood) }
         l.lift()
@@ -157,12 +157,12 @@ priv fn file(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fol
         if kind == .Video {
             l.lift()
             l.round(mut k.ink.masks, l.area(on(z, b, 49.0, 31.0, 30.0, 30.0)), k.corner(4.0) * z * l.scale, folio.theme.fade(t.dark, 0.75))
-            k.icon(mut l, .Play, on(z, b, 49.0, 31.0, 30.0, 30.0), 16.0 * z, t.bright)
+            k.icon(mut l, .Play, on(z, b, 49.0, 31.0, 30.0, 30.0), 16.0 * z, t.bright, 1.6 * z)
         }
     } else if kind == .Audio || kind == .Video {
         own = folio.scene.box(0.0, 0.0, 128.0, 92.0)
         l.round(mut k.ink.masks, l.area(b), radius * z * l.scale, if kind == .Video { dim(t, t.dark, m.cut) } else { card })
-        if kind == .Video { k.icon(mut l, .Play, b, 22.0 * z, tint) }
+        if kind == .Video { k.icon(mut l, .Play, b, 22.0 * z, tint, 1.6 * z) }
         else {
             l.lift()
             let name = f.name(i)
@@ -181,7 +181,7 @@ priv fn file(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fol
         let whole = on(z, b, 20.0, 2.0, 88.0, 88.0)
         l.round(mut k.ink.masks, l.area(whole), 44.0 * z * l.scale, card, thick(l, 1.5 * z), folio.theme.over(t.lighter, tint, 0.55))
         l.lift()
-        k.icon(mut l, .DiscShine, whole, 88.0 * z, folio.theme.over(t.lighter, tint, 0.45), 2.0 * 24.0 / 88.0)
+        k.icon(mut l, .DiscShine, whole, 88.0 * z, folio.theme.over(t.lighter, tint, 0.45), 2.0 * z)
         l.round(mut k.ink.masks, l.area(on(z, b, 48.0, 30.0, 32.0, 32.0)), 16.0 * z * l.scale, 0, thick(l, z), folio.theme.over(t.lighter, tint, 0.45))
         l.round(mut k.ink.masks, l.area(on(z, b, 56.0, 38.0, 16.0, 16.0)), 8.0 * z * l.scale, t.ground, thick(l, 1.5 * z), folio.theme.over(t.ground, t.ink, 0.22))
         badge(mut l, mut k, on(z, b, 0.0, 0.0, 128.0, 83.0), true, f.extension(i), z, tint)
@@ -190,7 +190,7 @@ priv fn file(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fol
         l.round(mut k.ink.masks, l.area(on(z, b, 22.0, 0.0, 84.0, 92.0)), radius * z * l.scale, card, l.hair(), edge)
         l.lift()
         let ext = f.extension(i)
-        k.icon(mut l, folio.kit.icon_of(kind), on(z, b, 22.0, if ext.is_empty() { 0.0 } else { 0.0 - 8.0 }, 84.0, 92.0), 40.0 * z, tint, 1.4)
+        k.icon(mut l, folio.kit.icon_of(kind), on(z, b, 22.0, if ext.is_empty() { 0.0 } else { 0.0 - 8.0 }, 84.0, 92.0), 40.0 * z, tint, 1.4 * z)
         badge(mut l, mut k, on(z, b, 22.0, 0.0, 84.0, 86.0), false, ext, z, tint)
     } else {
         l.round(mut k.ink.masks, l.area(on(z, b, 31.0, 0.0, 66.0, 92.0)), radius * z * l.scale, card, l.hair(), edge)
