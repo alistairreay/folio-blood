@@ -1008,7 +1008,7 @@ priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
     let gap = k.at(40.0)
     let room = std.num.max(whole.w - 96.0, 0.0)
     let n = std.num.min(std.num.clamp(((room + gap) / (k.at(520.0) + gap)).floor().to_i64(), 1, 3).to_u64(), all.len())
-    let columns = spread(all, n)
+    let columns: Vec<Vec<u64>> = if p.preview { [[0]] } else { spread(all, n) }
     let st = k.style(13.0, t.ink)
     let small = k.style(11.0, t.second)
     let row = k.at(25.0)

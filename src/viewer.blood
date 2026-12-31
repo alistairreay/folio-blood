@@ -414,7 +414,7 @@ pub fn View.tick(mut v: View, seen: f64) -> bool {
 
 // ---- what keys and buttons do
 
-priv fn View.go(mut v: View, by: i32) needs { folio.sys.Sys } { if by > 0 { v.item.next(v.types, v.now) } else { v.item.previous(v.types, v.now) } }
+fn View.go(mut v: View, by: i32) needs { folio.sys.Sys } { if by > 0 { v.item.next(v.types, v.now) } else { v.item.previous(v.types, v.now) } }
 
 /// By how much the view goes when it is scrolled with the arrow keys.
 priv fn View.scrolls(v: View) -> bool { if v.pages is .Some(p) { p.count() > 1 } else { (v.is_text() || v.is_picture()) && v.down.most > 1.0 } }

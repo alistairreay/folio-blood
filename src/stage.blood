@@ -50,7 +50,7 @@ pub fn View.draw(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
 
 // ---- the bar
 
-priv fn View.summary(v: View, w: folio.words.Words) -> str {
+fn View.summary(v: View, w: folio.words.Words) -> str {
     let kind = v.item.kind(v.types)
     match kind {
         .Broken => w.tr("Broken link"),
