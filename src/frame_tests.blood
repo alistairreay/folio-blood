@@ -215,3 +215,33 @@ test "a buffer that is brought up to date shows what is painted anew" {
         }
     }
 }
+
+/// How often the banner and the sidebar were drawn in 60 frames.
+priv fn Rig.drawn(mut r: Rig) -> (u32, u32) needs { folio.sys.Sys } {
+    let (frame, side) = (layer(0, FRAME), SIDE)
+    let (a, b) = (r.front.scene.layers[frame].version, r.front.scene.layers[side].version)
+    for _ in 0..60 { r.draw() }
+    (r.front.scene.layers[frame].version - a, r.front.scene.layers[side].version - b)
+}
+test "what moves by itself is drawn at each of its steps, and nothing else is" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let r = rig(20, .Columns, 900.0, 600.0, 1.0)
+        assert r.drawn() == (0, 0) && r.front.due(r.now) == 0
+        // Work that can't say how far it is: something slides along.
+        r.front.halves[0].busy = Busy { text: "Connecting to nas…" }
+        r.front.touch()
+        assert r.drawn() == (60, 1) && r.front.due(r.now + 16) == r.now + 16
+        r.front.halves[0].busy = Busy { text: "Copying 2 items…", progress: 0.5 }
+        r.front.touch()
+        assert r.drawn() == (1, 1) && r.front.due(r.now) == 0
+        // A drive on its way in: the ring turns 24 times in 900 ms.
+        r.front.halves[0].busy = Busy {}
+        r.front.side.rows = [folio.side.Row { sort: .Drive, title: "Devices", name: "STICK", path: "", icon: "drive", spins: true }]
+        r.front.touch()
+        let (_, turns) = r.drawn()
+        assert turns >= 25 && turns <= 27
+        let next = r.front.due(r.now)
+        assert next > r.now && next <= r.now + 38 && r.front.due(next) == next
+        r.clean()
+    }
+}
