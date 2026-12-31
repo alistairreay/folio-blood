@@ -271,6 +271,8 @@ test "what a finger drags is only moved" {
         assert b.high() == 120 && b.wide() <= 200 && (w.spot("b").1 + 5.0).to_i32() - b.y1 <= 28
         w.slide((0.0, 0.0))
         assert w.front.scene.layers[folio.front.HELD].box.x0 == 4 && w.front.scene.layers[folio.front.HELD].box.y0 == 4
+        // Pushed there it lies under the finger, but isn't what that is on.
+        assert w.front.scene.layers[folio.front.HELD].hits.is_empty() && w.front.under(10.0, 10.0) is .Bar(_, _, _)
         // The ring asks for as many frames as it has steps, and for none once it isn't there.
         w.slide(w.spot("c"))
         let since = w.desk.now

@@ -226,6 +226,8 @@ priv fn Lift.paint(l: Lift, mut to: folio.scene.Layer, mut k: folio.kit.Kit, sca
     k.loose = true
     if l.grid is .Some(g) { folio.tiles.draw(mut to, mut k, l.file, l.look, g, b.w, 0, 1) } else { folio.rows.draw(mut to, mut k, l.file, l.look, b.w, 0, 1) }
     k.loose = false
+    // It is only a picture: the finger is looked for under it.
+    to.hits.clear()
     k.ink.scale = scale
     to.round(mut k.ink.masks, own, k.corner(6.0) * scale, 0, line, t.accent)
     to.end()
