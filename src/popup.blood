@@ -200,12 +200,13 @@ priv fn place(x: f64, y: f64, w: f64, h: f64, whole: folio.scene.Box) -> folio.s
     folio.scene.box(std.num.clamp(x, 0.0, std.num.max(whole.w - w, 0.0)).floor(), std.num.clamp(y, 0.0, std.num.max(whole.h - h, 0.0)).floor(), w, h)
 }
 
-/// Opens a menu at a place. From the keyboard its first entry is highlighted at once.
-pub fn Popup.open(mut p: Popup, mut k: folio.kit.Kit, move entries: Vec<Entry>, x: f64, y: f64, whole: folio.scene.Box, first: bool, shift: bool) needs { folio.sys.Sys } {
+/// Opens a menu at a place, or `over` a button that begins there. `first` highlights its first entry
+/// at once.
+pub fn Popup.open(mut p: Popup, mut k: folio.kit.Kit, move entries: Vec<Entry>, x: f64, y: f64, whole: folio.scene.Box, first: bool, shift: bool, over: bool = false) needs { folio.sys.Sys } {
     let own = tidy(move entries)
     if own.is_empty() { return }
     let (w, h) = size_of(mut k, own)
-    let l = Level { entries: own, box: place(if k.words.mirrored { x - w } else { x }, y, w, h, whole), tall: h }
+    let l = Level { entries: own, box: place(if k.words.mirrored { x - w } else { x }, if over { y - h - 4.0 } else { y }, w, h, whole), tall: h }
     if first { l.step(1) }
     p.menu = .Some(Menu { levels: [l], waiting: shift })
     p.version += 1

@@ -18,6 +18,8 @@ pub struct Win {
     pub dirty: bool = true,
     held: Option<Held> = .None,
     title: str = "",
+    /// The half that had the keyboard when the title was made.
+    half: u64 = 0,
     /// What each half showed when it was last looked at.
     places: Vec<str> = ["", ""],
     closing: bool = false,
@@ -173,7 +175,15 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
             if !m.icon.is_empty() { rows[i].icon = m.icon.clone() }
         } } }
     }
-    for i in 0..a.wins.len() { a.wins[i].front.side.rows = rows.clone(); a.wins[i].front.touch(); a.wins[i].dirty = true }
+    for i in 0..a.wins.len() {
+        a.wins[i].front.side.rows = rows.clone()
+        // Rows that went from under the keyboard leave it on the last one.
+        a.wins[i].front.side.cursor = std.num.clamp(a.wins[i].front.side.cursor, 0, std.num.max(rows.len().to_i64() - 1, 0))
+        a.wins[i].front.touch()
+        a.wins[i].dirty = true
+        // Drives and languages have names that are in the title.
+        a.entitle(i)
+    }
 }
 
 // ---- drawing
@@ -301,8 +311,8 @@ priv fn App.button(mut a: App, i: u64, button: u32, down: bool) needs { folio.sy
     match button {
         folio.wayland.LEFT => if down { folio.hand.press(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y) } else { folio.hand.release(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk) },
         folio.wayland.RIGHT => if down { folio.hand.menu(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y) },
-        folio.wayland.BACK => if down { let n = a.wins[i].front.active; a.wins[i].front.halves[n].pane.back(mut a.desk) },
-        folio.wayland.FORWARD => if down { let n = a.wins[i].front.active; a.wins[i].front.halves[n].pane.forward(mut a.desk) },
+        folio.wayland.BACK => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, true) },
+        folio.wayland.FORWARD => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, false) },
         _ => {},
     }
 }
@@ -344,12 +354,11 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
 }
 priv fn collect(mut d: folio.desk.Desk, mut c: folio.pane.Column) { if c.folder.wanted.is_empty() { return }; let all = std.mem.replace(mut c.folder.wanted, []); for w in move all { d.wants.push(.Work(c.number, move w)) } }
 
-/// Folders come first in all panes or in none. Another Folio, such as a file chooser, may have
-/// changed that.
+/// A folder has one order in all panes, and folders come first in all or in none. Another Folio,
+/// such as a file chooser, may have changed that.
 pub fn App.same_order(mut a: App) needs { folio.sys.Sys } {
-    let on = a.desk.settings.folders_first()
     for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() {
-        if a.wins[i].front.halves[h].pane.here.folder.folders_first != on { a.wins[i].front.halves[h].pane.resort(mut a.desk); a.wins[i].dirty = true }
+        if a.wins[i].front.halves[h].pane.resort(mut a.desk) { a.wins[i].front.touch(); a.wins[i].dirty = true }
     } }
 }
 /// Takes note of what a pane's folders say, and of where it went.
@@ -362,6 +371,7 @@ priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
             .Closed(said) => a.wins[i].front.halves[h].pane.say(said),
         }
     }
+    if h == a.wins[i].front.active && h != a.wins[i].half { a.entitle(i) }
     let path = a.wins[i].front.halves[h].pane.path()
     if path == a.wins[i].places[h] { return }
     a.wins[i].places[h] = path.clone()
@@ -369,10 +379,17 @@ priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
     a.same_order()
     folio.hand.moved_on(mut a.wins[i].front, h)
     a.wins[i].front.touch()
-    if h == a.wins[i].front.active {
-        let title = a.desk.title(a.kit.words, path)
-        if title != a.wins[i].title { a.wins[i].title = title.clone(); a.wins[i].window.title(title) }
-    }
+    // A new folder was to be made in the one that was left.
+    let asks = if a.wins[i].front.pop.dialog is .Some(d) { d.subject is .NewFolder(_) && d.half == h.to_i64() } else { false }
+    if asks { a.wins[i].front.pop.close() }
+    if h == a.wins[i].front.active { a.entitle(i) }
+}
+/// A window is named after the folder in it, that of the half used last.
+priv fn App.entitle(mut a: App, i: u64) {
+    let h = a.wins[i].front.active
+    a.wins[i].half = h
+    let title = a.desk.title(a.kit.words, a.wins[i].front.halves[h].pane.path())
+    if title != a.wins[i].title { a.wins[i].title = title.clone(); a.wins[i].window.title(title) }
 }
 
 priv fn App.grant(mut a: App, mut j: folio.jobs.Jobs, move w: folio.desk.Want) needs { folio.sys.Sys, std.sys.Env, std.sys.Threads } {

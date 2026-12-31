@@ -56,17 +56,23 @@ pub struct Side {
 }
 pub fn Side.new() -> Side { Side {} }
 
-/// The row whose folder holds the one that is shown.
-pub fn Side.active(s: Side, path: str) -> i64 {
-    let best: i64 = -1
-    let len: u64 = 0
-    for i in 0..s.rows.len() {
-        let root = if s.rows[i].sort == .Plugin && !s.rows[i].root.is_empty() { s.rows[i].root.clone() } else { s.rows[i].path.clone() }
-        if root.is_empty() || root == "/" || !(path == root || path.starts_with("$root/")) { continue }
-        if root.len() > len { len = root.len(); best = i.to_i64() }
-    }
+/// The deepest place that holds the folder shown. A plugin's row stands for itself.
+priv fn Side.place(s: Side, path: str) -> str {
+    let best = ""
+    for r in s.rows { if r.sort != .Plugin && r.path != "/" && r.path.len() > best.len() && folio.text.inside(path, r.path) { best = r.path.clone() } }
     best
 }
+/// Whether a row is lit: it is that place, as several can be, or what is shown is in what it opens.
+priv fn Row.is_lit(r: Row, path: str, place: str) -> bool { if r.sort == .Plugin { !r.root.is_empty() && folio.text.inside(path, r.root) } else { !r.path.is_empty() && r.path == place } }
+/// The row to begin with when the keyboard comes: the last one that is lit, or else the first.
+pub fn Side.active(s: Side, path: str) -> i64 {
+    let place = s.place(path)
+    let at: i64 = 0
+    for i in 0..s.rows.len() { if s.rows[i].is_lit(path, place) { at = i.to_i64() } }
+    at
+}
+/// Whether there is a menu for a row.
+pub fn Row.has_menu(r: Row) -> bool { r.sort == .Home || r.sort == .Pin || r.sort == .Drive || r.sort == .View && r.icon == "recent" }
 
 pub struct Look { pub path: str, pub home: str, pub hover: (u32, u32), pub keyed: bool, pub now: i64 = 0 }
 
@@ -78,7 +84,7 @@ pub fn Side.draw(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, wi
     let label = folio.ink.Style { size: k.style(11.0, 0).size, color: t.second, spacing: 1.3 }
     let line = k.ink.line_height(label.size)
     let radius = k.corner(4.0) * l.scale
-    let active = s.active(look.path)
+    let place = s.place(look.path)
     s.spots = []
     // The heading of the first section goes home.
     let home = k.side(folio.scene.box(26.0, y, w - 14.0, line), whole)
@@ -111,7 +117,7 @@ pub fn Side.draw(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, wi
         }
         let high = if s.rows[i].detail.is_empty() { std.num.max(34.0, k.at(28.0)) } else { std.num.max(44.0, k.at(40.0)) }
         s.spots.push((y, high))
-        s.row(mut l, mut k, i, folio.scene.box(12.0, y, w, high), whole, active == i.to_i64(), look, radius)
+        s.row(mut l, mut k, i, folio.scene.box(12.0, y, w, high), whole, s.rows[i].is_lit(look.path, place), look, radius)
         y += high + 1.0
     }
     s.tall = y + 28.0

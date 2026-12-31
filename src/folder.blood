@@ -501,6 +501,7 @@ priv fn Folder.opened(mut f: Folder, tag: u64, move l: folio.listing.Listing) {
     let first = !f.parts[k].read
     f.parts[k].read = true
     if first || !f.parts[k].listing.same(l) { f.replace(k, move l) }
+    if !first { f.news.push(.Loaded) }
     if !f.loading { f.count_folders(false) }
 }
 

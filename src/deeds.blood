@@ -75,10 +75,10 @@ fn App.tell(mut a: App, pane: u64, said: folio.words.Said) {
     a.wins[i].front.touch()
     a.wins[i].dirty = true
 }
-/// Shows a folder in a pane, which begins there.
-fn App.go(mut a: App, pane: u64, path: str) needs { folio.sys.Sys } {
+/// Shows a folder in a pane. For a place of the sidebar the columns begin there.
+fn App.go(mut a: App, pane: u64, path: str, place: bool = false) needs { folio.sys.Sys } {
     let .Some((i, h)) = a.half_of(pane) else { return }
-    a.wins[i].front.halves[h].pane.begin_at(path)
+    if place { a.wins[i].front.halves[h].pane.begin_at(path) }
     a.wins[i].front.halves[h].pane.navigate(mut a.desk, path)
     a.wins[i].front.touch()
     a.wins[i].dirty = true
@@ -123,6 +123,7 @@ fn App.opened(mut a: App, pane: u64, path: str, why: folio.words.Said) needs { f
 }
 /// Opens something a plugin lists: a folder, another machine, or whatever its command does.
 fn App.open_item(mut a: App, pane: u64, path: str) needs { folio.sys.Sys, std.sys.Env } {
+    if a.mounter.is_busy(pane) { return }
     let .Some(found) = std.mem.take(mut a.plugins) else { return }
     let p = found
     let item = p.item(path)
@@ -181,12 +182,12 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         .Terminal(folder) => { let why = folio.apps.open_terminal(folder); if !why.is_empty() { a.say(pane, why) } },
         .Preview(_) | .Follow(_) => {},
         .Mount(url) => a.connect(pane, url, folio.mounter.label(url), false),
-        .Go(path) => a.go(pane, path),
+        .Go(path) => a.go(pane, path, true),
         .Pin(path) => { if a.places.is_pinned(path) { a.places.unpin(path) } else { a.places.pin(path) }; a.complain(pane) },
         .Unpin(path) => { a.places.unpin(path); a.complain(pane) },
         .Hide(path) => { a.places.hide(path, true); a.complain(pane) },
         .ShowInHome(path) => { a.places.hide(path, false); a.complain(pane) },
-        .MovePin(path, to) => { let _ = a.places.move_pin(path, to); a.complain(pane) },
+        .MovePin(path, to) => a.move_pin(i, pane, path, to),
         .MountDrive { volume, identity, key } => {
             a.bound.retain({ b => b.pane != pane })
             a.bound.push(Bound { pane, volume: volume.clone(), identity: identity.clone(), key: key.clone(), from: a.wins[i].front.halves[h].pane.path() })
@@ -214,13 +215,13 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
             let n = folio.ops.trash_count(a.history.home)
             if n > 0 { a.ask(i, pane, a.confirm(h, a.kit.tr("Empty the trash?"), a.kit.words.many("%Ln items will be deleted permanently. This can't be undone.", n), a.kit.tr("Empty Trash"), .Do(.EmptyTrash))) }
         },
-        .Menu { path, folder, x, y, shift } => { let all = a.file_menu(i, h, path, folder); a.show_menu(i, pane, move all, x, y, shift) },
-        .SideMenu { row, x, y, shift } => if row < a.wins[i].front.side.rows.len() { let r = a.wins[i].front.side.rows[row].clone(); a.show_menu(i, pane, a.side_menu(r), x, y, shift) },
-        .SortMenu { x, y } => a.show_menu(i, pane, a.sort_menu(i, h), x, y, false),
+        .Menu { path, folder, x, y, shift } => { let all = a.file_menu(i, h, path, folder); a.show_menu(i, pane, move all, x, y, false, shift) },
+        .SideMenu { row, x, y, shift } => if row < a.wins[i].front.side.rows.len() { let r = a.wins[i].front.side.rows[row].clone(); a.show_menu(i, pane, a.side_menu(r), x, y, true, shift) },
+        .SortMenu { x, y } => a.show_over(i, pane, folio.front.SORT, a.sort_menu(i, h), x, y),
         .FilterMenu { x, y } => {
             let out: Vec<folio.popup.Entry> = []
             for n in 0..a.wins[i].front.filters.len() { let e = item(a.wins[i].front.filters[n], .Filter(n)); e.on = n == a.wins[i].front.filter; out.push(e) }
-            a.show_menu(i, pane, move out, x, y, false)
+            a.show_over(i, pane, folio.front.FILTER, move out, x, y)
         },
         .Help => a.wins[i].front.pop.show_help(),
         .Split => {
@@ -236,6 +237,13 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         },
         .Unsplit => if a.wins[i].front.halves.len() > 1 { let gone = a.wins[i].front.unsplit(mut a.desk); a.leave(gone); folio.hand.to_files(mut a.wins[i].front, mut a.desk) },
     }
+}
+/// Moves a pin to another's place. The keyboard goes with it.
+fn App.move_pin(mut a: App, i: u64, pane: u64, path: str, to: str) needs { folio.sys.Sys } {
+    let at = a.wins[i].front.side.cursor
+    let keyed = at >= 0 && at.to_u64() < a.wins[i].front.side.rows.len() && a.wins[i].front.side.rows[at.to_u64()].sort == .Pin && a.wins[i].front.side.rows[at.to_u64()].path == path
+    if a.places.move_pin(path, to) && keyed { for n in 0..a.places.pinned.len() { if a.places.pinned[n].path == path { a.wins[i].front.side.cursor = (a.places.folders.len() + n).to_i64() } } }
+    a.complain(pane)
 }
 /// What stood in the way of a change to the sidebar.
 fn App.complain(mut a: App, pane: u64) { for f in std.mem.replace(mut a.places.failed, []) { a.say(pane, f) } }
@@ -295,11 +303,17 @@ fn App.pasted(mut a: App, i: u64, kind: str, text: str) needs { folio.sys.Sys } 
 // ---- menus and questions
 
 fn App.whole(a: App, i: u64) -> folio.scene.Box { folio.scene.box(0.0, 0.0, a.wins[i].wide.to_f64(), a.wins[i].high.to_f64()) }
-fn App.show_menu(mut a: App, i: u64, pane: u64, move all: Vec<folio.popup.Entry>, x: f64, y: f64, shift: bool) needs { folio.sys.Sys } {
-    let whole = a.whole(i)
+/// Opens a menu. Those of the sidebar begin with their first entry highlighted.
+fn App.show_menu(mut a: App, i: u64, pane: u64, move all: Vec<folio.popup.Entry>, x: f64, y: f64, first: bool, shift: bool) needs { folio.sys.Sys } {
     a.wins[i].front.about = pane
-    let first = a.wins[i].front.keyboard
-    a.wins[i].front.pop.open(mut a.kit, move all, x, y, whole, first, shift)
+    a.wins[i].front.opened = 0
+    a.wins[i].front.pop.open(mut a.kit, move all, x, y, a.whole(i), first, shift)
+}
+/// Opens the menu of a button under the sidebar, over it.
+fn App.show_over(mut a: App, i: u64, pane: u64, button: u32, move all: Vec<folio.popup.Entry>, x: f64, y: f64) needs { folio.sys.Sys } {
+    a.wins[i].front.about = pane
+    a.wins[i].front.opened = button
+    a.wins[i].front.pop.open(mut a.kit, move all, if a.kit.words.mirrored { x + a.kit.at(26.0) } else { x }, y, a.whole(i), false, false, true)
 }
 /// Puts a question, unless there is one already.
 pub fn App.ask(mut a: App, i: u64, pane: u64, move d: folio.popup.Dialog) {
@@ -314,7 +328,11 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
     let .Some((_, h)) = a.half_of(pane) else { return }
     match move c {
         .Nothing => {},
-        .Do(deed) => a.act(pane, move deed),
+        .Do(deed) => {
+            // Going to a drive from its menu takes the keyboard to the files.
+            if deed is .Go(_) || deed is .MountDrive { .. } { folio.hand.to_files(mut a.wins[i].front, mut a.desk) }
+            a.act(pane, move deed)
+        },
         .Open(path) => a.open_path(pane, path),
         .OpenWith { path, app } => { a.know(); let why = a.apps.open_with(path, app); a.opened(pane, path, why) },
         .OpenOther { path, mime } => a.ask(i, pane, a.ask_program(h, path, mime)),
@@ -366,7 +384,7 @@ fn App.answer(mut a: App, i: u64, pane: u64, id: u32) needs { folio.sys.Sys, std
         let now = if d.drive is .Some(v) { v.kind } else { 0 }
         a.wins[i].front.pop.dialog = .Some(d)
         let (x, y) = a.wins[i].front.system_spot()
-        a.show_menu(i, pane, a.system_menu(now), x, y, false)
+        a.show_menu(i, pane, a.system_menu(now), x, y, false, false)
         return
     }
     let yes = id == folio.popup.OK
@@ -498,7 +516,7 @@ fn App.tidings(mut a: App) needs { folio.sys.Sys, std.sys.Env } {
                 while at < a.bound.len() && (a.bound[at].volume != volume || a.bound[at].identity != identity || a.bound[at].key != key) { at += 1 }
                 let .Some(b) = a.bound.try_remove(at) else { continue }
                 let .Some((i, h)) = a.half_of(b.pane) else { continue }
-                if !root.is_empty() && a.wins[i].front.halves[h].pane.path() == b.from { a.go(b.pane, root) }
+                if !root.is_empty() && a.wins[i].front.halves[h].pane.path() == b.from { a.go(b.pane, root, true) }
             },
         }
     }
@@ -587,10 +605,9 @@ fn App.written(mut a: App, ticket: u64) {
 /// A server's folder is known, or that of an address on it.
 fn App.landed(mut a: App, pane: u64, to: folio.mounter.Landing) needs { folio.sys.Sys } {
     let .Some((i, h)) = a.half_of(pane) else { return }
+    a.wins[i].front.touch()
     a.wins[i].dirty = true
-    if to.select.is_empty() { a.go(pane, to.folder); return }
-    a.wins[i].front.halves[h].pane.begin_at(to.folder)
-    a.wins[i].front.halves[h].pane.show(mut a.desk, folio.text.join(to.folder, to.select))
+    if to.select.is_empty() { a.wins[i].front.halves[h].pane.navigate(mut a.desk, to.folder) } else { a.wins[i].front.halves[h].pane.show(mut a.desk, folio.text.join(to.folder, to.select)) }
 }
 priv const FAILED: str = "Couldn't clear Recents."
 /// The list of files used lately was cleared, or not.

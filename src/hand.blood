@@ -339,20 +339,15 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
             if w == .Here { if !h.adds { f.halves[i].pane.here.folder.select_none(); f.halves[i].pane.release() } }
             else { let folder = f.column(i, w).folder.path.clone(); if !folder.is_empty() { f.halves[i].pane.show_folder(mut d, folder) } }
         },
-        .Bar(i, what, n) if now == h.over => {
-            activate(mut f, i)
-            match what {
-                folio.bar.CRUMB => {
-                    let crumbs = d.crumbs(k.words, f.halves[i].pane.path())
-                    if n.to_u64() + 1 >= crumbs.len() { edit_path(mut f, d) } else { to_files(mut f, mut d); let to = crumbs[n.to_u64()].path.clone(); f.halves[i].pane.navigate(mut d, to) }
-                },
-                folio.bar.BACK => { to_files(mut f, mut d); f.halves[i].pane.back(mut d) },
-                folio.bar.FORWARD => { to_files(mut f, mut d); f.halves[i].pane.forward(mut d) },
-                folio.bar.CLOSE => d.wants.push(.Do(number(f), .Unsplit)),
-                folio.bar.PATH => {},
-                folio.bar.SEARCH => {},
-                _ => {},
-            }
+        .Bar(i, what, n) if now == h.over => match what {
+            folio.bar.CRUMB => {
+                let crumbs = d.crumbs(k.words, f.halves[i].pane.path())
+                if n.to_u64() + 1 >= crumbs.len() { activate(mut f, i); edit_path(mut f, d) } else { let to = crumbs[n.to_u64()].path.clone(); f.halves[i].pane.navigate(mut d, to) }
+            },
+            folio.bar.BACK if f.halves[i].pane.can_back() => { activate(mut f, i); to_files(mut f, mut d); f.halves[i].pane.back(mut d) },
+            folio.bar.FORWARD if f.halves[i].pane.can_forward() => { activate(mut f, i); to_files(mut f, mut d); f.halves[i].pane.forward(mut d) },
+            folio.bar.CLOSE => d.wants.push(.Do(number(f), .Unsplit)),
+            _ => {},
         },
         .Banner(i, what, n) if now == h.over => match what {
             folio.front.DISMISS => { f.halves[i].pane.say(folio.words.nothing()) },
@@ -392,15 +387,13 @@ pub fn set_mode(mut f: folio.front.Front, mut d: folio.desk.Desk, mode: folio.pa
 priv fn cycle(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } { let m = f.halves[f.active].pane.mode; set_mode(mut f, mut d, match m { .Columns => .List, .List => .Grid, .Grid => .Columns }) }
 
 priv const STEPS: [f64; 5] = [0.75, 1.0, 1.25, 1.5, 2.0]
-pub fn zoom(mut f: folio.front.Front, mut d: folio.desk.Desk, by: i64) needs { folio.sys.Sys } {
-    let now = f.halves[f.active].pane.zoom
+pub fn zoom(mut f: folio.front.Front, mut d: folio.desk.Desk, half: u64, by: i64) needs { folio.sys.Sys } {
+    let now = f.halves[half].pane.zoom
     let at: i64 = 1
     for i in 0..5u64 { if (STEPS[i] - now).abs() < 0.01 { at = i.to_i64() } }
-    set_zoom(mut f, mut d, if by == 0 { 1.0 } else { STEPS[std.num.clamp(at + by, 0, 4).to_u64()] })
-}
-priv fn set_zoom(mut f: folio.front.Front, mut d: folio.desk.Desk, to: f64) needs { folio.sys.Sys } {
-    f.halves[f.active].pane.zoom = to
-    if f.active == 0 { d.settings.set("General", "zoom", "$to") }
+    let to = if by == 0 { 1.0 } else { STEPS[std.num.clamp(at + by, 0, 4).to_u64()] }
+    f.halves[half].pane.zoom = to
+    if half == 0 { d.settings.set("General", "zoom", "$to") }
     f.touch()
 }
 
@@ -421,13 +414,18 @@ priv fn side_open(mut f: folio.front.Front, mut d: folio.desk.Desk, n: u64) need
     if !r.volume.is_empty() { d.wants.push(.Do(number(f), .MountDrive { volume: r.volume.clone(), identity: r.identity.clone(), key: r.key.clone() })) }
     else if r.sort == .Plugin && !r.id.is_empty() { f.halves[f.active].pane.open(mut d, r.path) }
     else { go(mut f, mut d, r.path.clone()) }
-    to_files(mut f, mut d)
 }
 /// Goes to a place from the sidebar: the columns begin there.
 pub fn go(mut f: folio.front.Front, mut d: folio.desk.Desk, path: str) needs { folio.sys.Sys } {
     f.halves[f.active].pane.begin_at(path)
     f.halves[f.active].pane.navigate(mut d, path)
     f.touch()
+}
+
+/// The buttons at a mouse's side go through the history of the pane under the pointer.
+pub fn thumb(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f64, y: f64, back: bool) needs { folio.sys.Sys } {
+    points(mut f, mut h)
+    for i in 0..f.halves.len() { if f.halves[i].box.has(x, y) { if back { f.halves[i].pane.back(mut d) } else { f.halves[i].pane.forward(mut d) } } }
 }
 
 /// The right button, or a finger that rests: the menu for what is there.
@@ -504,8 +502,12 @@ pub fn scroll(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: 
     h.anchor = .None
     let over = f.under(h.x, h.y)
     if h.ctrl {
+        // The files under the pointer grow or shrink, whichever half has the keyboard.
+        let half = f.halves.len()
+        for i in 0..f.halves.len() { if f.halves[i].box.has(h.x, h.y) && h.y >= f.halves[i].pane.view.y { half = i } }
+        if half == f.halves.len() { return }
         h.turned -= if clicks_y != 0 { clicks_y.to_f64() } else { y * 12.0 }
-        while h.turned.abs() >= 120.0 { let up = h.turned > 0.0; zoom(mut f, mut d, if up { 1 } else { 0 - 1 }); h.turned -= if up { 120.0 } else { 0.0 - 120.0 } }
+        while h.turned.abs() >= 120.0 { let up = h.turned > 0.0; zoom(mut f, mut d, half, if up { 1 } else { 0 - 1 }); h.turned -= if up { 120.0 } else { 0.0 - 120.0 } }
         return
     }
     let down = under_finger(f, over)
@@ -780,9 +782,9 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
             '1' => { set_mode(mut f, mut d, .Columns); return },
             '2' => { set_mode(mut f, mut d, .List); return },
             '3' => { set_mode(mut f, mut d, .Grid); return },
-            '=' | '+' | 0xffab => { zoom(mut f, mut d, 1); return },
-            '-' | 0xffad => { zoom(mut f, mut d, 0 - 1); return },
-            '0' => { zoom(mut f, mut d, 0); return },
+            '=' | '+' | 0xffab => { zoom(mut f, mut d, i, 1); return },
+            '-' | 0xffad => { zoom(mut f, mut d, i, 0 - 1); return },
+            '0' => { zoom(mut f, mut d, i, 0); return },
             'h' if !s.shift => { let on = !f.halves[i].pane.here.folder.hidden; f.halves[i].pane.set_hidden(mut d, on); f.touch(); return },
             's' => { step_sort(mut f, mut d, if s.shift { 0 - 1 } else { 1 }); return },
             'p' if !s.shift => { if !folio.folder.is_plugin_view(f.halves[i].pane.path()) { d.wants.push(.Do(me, .Pin(pinned(f)))) }; return },
@@ -820,7 +822,7 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
     if bare && s.text == '/' && f.halves[i].pane.path() != folio.folder.RECENT { f.focus = .Files; search(mut f, mut d); return }
     match f.focus {
         .Side => side_key(mut f, mut d, s, sym),
-        .Files => files_key(mut f, mut d, s, sym),
+        .Files => files_key(mut f, mut d, s, sym, h.x, h.y),
         _ => {},
     }
 }
@@ -836,7 +838,6 @@ pub fn step_sort(mut f: folio.front.Front, mut d: folio.desk.Desk, by: i64) need
     for i in 0..folio.listing.SORTS.len() { if folio.listing.SORTS[i].1 == now { at = i.to_i64() } }
     let next = folio.listing.SORTS[(at + by).rem_floor(folio.listing.SORTS.len().to_i64()).to_u64()].1
     f.halves[f.active].pane.set_sort(mut d, next)
-    for i in 0..f.halves.len() { if i != f.active { f.halves[i].pane.resort(mut d) } }
     say_order(mut f, d, folio.front.sort_icon(next), order_tip(next))
 }
 pub fn order_tip(s: folio.listing.Sort) -> str { match s { .Name => "Sorted by name", .Kind => "Sorted by kind", .Newest => "Newest first", .Oldest => "Oldest first", .Size => "Biggest first" } }
@@ -847,7 +848,7 @@ priv fn move_keyboard(mut f: folio.front.Front, mut d: folio.desk.Desk, step: i6
     let n = f.halves.len().to_i64() + 1
     let here = if f.focus == .Side { 0 } else { f.active.to_i64() + 1 }
     let next = (here + step).rem_floor(n)
-    if next == 0 { let row = f.side.active(f.halves[f.active].pane.path()); f.side.cursor = std.num.max(row, 0); f.focus = .Side; f.touch() }
+    if next == 0 { let row = f.side.active(f.halves[f.active].pane.path()); f.side.go(row, f.view_of_side); f.focus = .Side; f.touch() }
     else { activate(mut f, (next - 1).to_u64()); to_files(mut f, mut d) }
 }
 
@@ -855,7 +856,7 @@ priv fn side_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyb
     let at = f.side.cursor
     let view = f.view_of_side
     let some = at >= 0 && at.to_u64() < f.side.rows.len()
-    if some && (sym == folio.keys.RETURN && s.other || sym == folio.keys.MENU || sym == folio.keys.F10 && s.shift) {
+    if some && f.side.rows[at.to_u64()].has_menu() && (sym == folio.keys.RETURN && s.other || sym == folio.keys.MENU || sym == folio.keys.F10 && s.shift) {
         let (x, y) = f.side_spot(at.to_u64())
         d.wants.push(.Do(number(f), .SideMenu { row: at.to_u64(), x, y, shift: s.shift && sym == folio.keys.F10 }))
         return
@@ -863,9 +864,10 @@ priv fn side_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyb
     match sym {
         folio.keys.UP => f.side.go(at - 1, view),
         folio.keys.DOWN => f.side.go(at + 1, view),
-        folio.keys.RETURN => if some { side_open(mut f, mut d, at.to_u64()) },
-        folio.keys.RIGHT if !f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()) },
-        folio.keys.LEFT if f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()) },
+        // The keyboard goes along to the files; a click leaves it where it is.
+        folio.keys.RETURN => if some { side_open(mut f, mut d, at.to_u64()); to_files(mut f, mut d) },
+        folio.keys.RIGHT if !f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()); to_files(mut f, mut d) },
+        folio.keys.LEFT if f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()); to_files(mut f, mut d) },
         folio.keys.ESCAPE => to_files(mut f, mut d),
         folio.keys.DELETE => if some { let r = f.side.rows[at.to_u64()].clone(); if r.sort == .Pin { d.wants.push(.Do(number(f), .Unpin(r.path.clone()))) } else if r.forgettable { d.wants.push(.Do(number(f), .Forget { plugin: r.plugin.clone(), id: r.id.clone() })) } },
         _ => {},
@@ -873,15 +875,18 @@ priv fn side_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyb
     f.touch()
 }
 
-priv fn files_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, sym: u32) needs { folio.sys.Sys } {
+/// `px` and `py` are where the pointer is.
+priv fn files_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, sym: u32, px: f64, py: f64) needs { folio.sys.Sys } {
     let i = f.active
     let me = number(f)
     let folder = f.halves[i].pane.here.folder
     let path = f.halves[i].pane.path()
     let view = folio.folder.is_plugin_view(path)
-    let trash = path == d.trash || path.starts_with("${d.trash}/")
+    let trash = f.halves[i].pane.trashed
     let current = folder.current()
     let bare = !s.ctrl && !s.other && !s.logo
+    if !view && (sym == folio.keys.XF_COPY || sym == folio.keys.INSERT && s.ctrl && !s.shift && !s.other) { d.wants.push(.Do(me, .Copy(chosen(f)))); return }
+    if !view && (sym == folio.keys.XF_PASTE || sym == folio.keys.INSERT && s.shift && !s.ctrl && !s.other) { d.wants.push(.Do(me, .Paste(path))); return }
     if s.ctrl && !s.other && !s.logo {
         match sym {
             'a' if !s.shift => { f.halves[i].pane.here.folder.select_all(); f.halves[i].pane.version += 1; return },
@@ -894,7 +899,8 @@ priv fn files_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.key
         }
     }
     if sym == folio.keys.RETURN && s.other && !s.ctrl || sym == folio.keys.MENU || sym == folio.keys.F10 && s.shift {
-        let (x, y) = f.cursor_spot()
+        // With nothing under the cursor it opens at the pointer, if that has been here.
+        let (x, y) = if folder.cursor < 0 && (px > 0.0 || py > 0.0) { (px, py) } else { f.cursor_spot() }
         d.wants.push(.Do(me, .Menu { path: current, folder: path, x, y, shift: sym == folio.keys.F10 }))
         return
     }
