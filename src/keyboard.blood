@@ -26,7 +26,12 @@ priv const LAYOUTS: u64 = 10
 priv const SYMS_BY_LEVEL: u64 = 11
 priv const REPEATS: u64 = 12
 
-priv const DEAD_CIRCUMFLEX: u32 = 0xfe52
+/// Keys that wait for another: accents, and the one named Compose. What they make is in a large
+/// table, which is read when the first of them is pressed.
+priv const COMPOSE: [str; 7] = [
+    "xkb_compose_table_new_from_locale", "xkb_compose_state_new", "xkb_compose_state_feed", "xkb_compose_state_get_status",
+    "xkb_compose_state_get_one_sym", "xkb_compose_state_reset", "xkb_keysym_to_utf32",
+]
 
 pub struct Keyboard {
     priv f: Vec<u64> = [],
@@ -40,6 +45,9 @@ pub struct Keyboard {
     /// Repeats a second, and the wait before the first in ms.
     pub rate: i32 = 25,
     pub delay: i32 = 600,
+    priv compose: Vec<u64> = [],
+    priv composing: u64 = 0,
+    priv compose_tried: bool = false,
 }
 
 pub fn Keyboard.new() -> Keyboard { Keyboard {} }
@@ -77,9 +85,7 @@ pub fn Keyboard.press(mut k: Keyboard, key: u32) -> Option<Stroke> needs { folio
     let code = key.to_u64() + 8
     let sym = low(k.do(ONE_SYM, k.state, code))
     let text = low(k.do(UTF32, k.state, code))
-    // On German and French keyboards, among others, `^` waits for a letter to sit on. Here it is
-    // the power.
-    if sym == DEAD_CIRCUMFLEX { text = '^' }
+    k.together(mut sym, mut text)
     // These are always the same bits of the mask.
     let mods = k.mods[0] | k.mods[1]
     let ctrl = mods & 4 != 0
@@ -87,6 +93,40 @@ pub fn Keyboard.press(mut k: Keyboard, key: u32) -> Option<Stroke> needs { folio
     if ctrl || logo { sym = k.latin(code, sym) }
     let map = k.do(GET_KEYMAP, k.state)
     .Some(Stroke { sym, text, shift: mods & 1 != 0, ctrl, other: mods & 8 != 0, logo, repeats: low(k.do(REPEATS, map, code)) != 0 })
+}
+
+/// Puts keys together that make one character. Those on the way to it say nothing.
+priv fn Keyboard.together(mut k: Keyboard, mut sym: u32, mut text: u32) needs { folio.sys.Sys } {
+    if k.composing == 0 {
+        if (sym < 0xfe50 || sym > 0xfe93) && sym != 0xff20 || k.compose_tried { return }
+        k.compose_tried = true
+        let lib = folio.sys.Sys.library("libxkbcommon.so.0")
+        for n in COMPOSE { k.compose.push(folio.sys.Sys.function(lib, n)) }
+        for f in k.compose { if f == 0 { return } }
+        // The tables of all locales but a few are the same one.
+        let ctx = k.do(CONTEXT_NEW)
+        let table = folio.sys.Sys.with_name(k.compose[0], ctx, "en_US.UTF-8")
+        if table == 0 { return }
+        k.composing = folio.sys.Sys.call(k.compose[1], table)
+        if k.composing == 0 { return }
+    }
+    let _ = folio.sys.Sys.call(k.compose[2], k.composing, sym.to_u64())
+    match low(folio.sys.Sys.call(k.compose[3], k.composing)) {
+        1 => { text = 0; sym = 0 },
+        2 => {
+            sym = low(folio.sys.Sys.call(k.compose[4], k.composing))
+            text = low(folio.sys.Sys.call(k.compose[6], sym.to_u64()))
+            let _ = folio.sys.Sys.call(k.compose[5], k.composing)
+        },
+        3 => { text = 0; sym = 0; let _ = folio.sys.Sys.call(k.compose[5], k.composing) },
+        _ => {},
+    }
+}
+
+/// Shift, Control and Alt, as they are held.
+pub fn Keyboard.held(k: Keyboard) -> (bool, bool, bool) {
+    let m = k.mods[0] | k.mods[1]
+    (m & 1 != 0, m & 4 != 0, m & 8 != 0)
 }
 
 /// Reads the keymap, if that was not done yet.

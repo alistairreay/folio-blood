@@ -108,3 +108,6 @@ test "addresses" {
     assert path_of("file:///a%20b/%C3%BC%23") == "/a b/ü#" && path_of("file://localhost/a") == "/a" && path_of("file:/a") == "/a"
     assert path_of("file://other/a") == "" && path_of("http://x/a") == ""
 }
+
+/// A copy of a text's bytes.
+pub fn bytes_of(s: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_bytes(s); b }

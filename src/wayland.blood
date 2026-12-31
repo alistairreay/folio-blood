@@ -1,0 +1,1344 @@
+/// One window on a Wayland compositor, spoken to directly over its socket: no libwayland, no
+/// toolkit. Pixels go through shared memory, or stay with the graphics processor if it draws them.
+/// Each window has a connection of its own.
+namespace folio.wayland
+
+@derive(Copy, Eq)
+pub enum Shape { Arrow, Hand, Beam, Columns, Grab, Copy, Move, Refused, Busy, Top, Bottom, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight }
+
+pub const LEFT: u32 = 0
+pub const RIGHT: u32 = 1
+pub const MIDDLE: u32 = 2
+pub const BACK: u32 = 3
+pub const FORWARD: u32 = 4
+
+/// What may be done with what is dragged.
+pub const COPY: u32 = 1
+pub const MOVE: u32 = 2
+
+pub enum Event {
+    /// A new size for the window, in interface pixels; 0 leaves it to the program.
+    Configure { w: i32, h: i32 },
+    /// What is shown must be drawn again.
+    Redraw,
+    /// Device pixels per interface pixel.
+    Scale { scale: f64 },
+    Close,
+    /// The window came to the front, or no longer is.
+    Active { on: bool },
+    Motion { x: f64, y: f64 },
+    Leave,
+    /// `at` is the time in milliseconds that the device gave, here and below.
+    Button { button: u32, down: bool, at: u32 },
+    /// By how much to scroll. `clicks` are those of a wheel, in 120ths. `stop` says that fingers
+    /// left the touchpad.
+    Scroll { x: f64, y: f64, clicks_x: i32, clicks_y: i32, stop: bool, at: u32 },
+    TouchDown { id: i32, x: f64, y: f64, at: u32 },
+    TouchMove { id: i32, x: f64, y: f64, at: u32 },
+    TouchUp { id: i32, at: u32 },
+    TouchCancel,
+    /// `code` is only for telling keys apart.
+    Key { code: u32, stroke: folio.keyboard.Stroke },
+    KeyUp { code: u32 },
+    KeyboardLeave,
+    /// Shift, Control and Alt, as they are held now.
+    Held { shift: bool, ctrl: bool, alt: bool },
+    /// The clipboard has something else.
+    Clipboard,
+    /// What the clipboard held, of the kind that was asked for.
+    Pasted { kind: str, data: std.bytes.Bytes },
+    /// Something is dragged over the window; `DragLeave` ends it, or `Dropped` with what it was.
+    DragOver { x: f64, y: f64 },
+    DragLeave,
+    Dropped { x: f64, y: f64, kind: str, data: std.bytes.Bytes },
+    /// What was dragged from here has been taken, or not. `moved` if the files are to go.
+    DragDone { moved: bool },
+    /// What an input method writes: a text to put in, one that is not settled yet, and how many
+    /// bytes before and after the cursor go first.
+    Input { text: str, pending: str, before: u64, after: u64 },
+}
+
+/// What the environment says about displays. Empty where it says nothing.
+pub struct Session {
+    pub home: str,
+    pub runtime: str,
+    pub wayland: str,
+    /// The number of a connection to the compositor that this program was started with.
+    pub socket: str,
+    pub cursor_theme: str,
+    pub cursor_size: u32,
+}
+
+struct Buffer {
+    id: u32,
+    /// Its shared memory; 0 when it is the graphics processor's.
+    map: u64,
+    w: i32,
+    h: i32,
+    busy: bool = false,
+    shown: folio.scene.Shown = folio.scene.Shown.nothing(),
+    target: folio.gpu.Target = folio.gpu.Target {},
+}
+
+/// What the compositor says about buffers of the graphics processor.
+struct Offered {
+    /// The global's name and version; 0 when there is none.
+    global: u32 = 0,
+    version: u32 = 0,
+    manager: u32 = 0,
+    feedback: u32 = 0,
+    params: u32 = 0,
+    /// The buffer that was tried; 0 when the compositor refused it.
+    tried: u32 = 0,
+    device: u64 = 0,
+    /// Formats and their modifiers, by the numbers the compositor uses.
+    table: Vec<(u32, u64)> = [],
+    modifiers: Vec<u64> = [],
+}
+
+/// The ids of the objects in use; 0 for what the compositor does not offer.
+@derive(Copy)
+struct Ids {
+    registry: u32 = 0,
+    compositor: u32 = 0,
+    shm: u32 = 0,
+    wm: u32 = 0,
+    seat: u32 = 0,
+    surface: u32 = 0,
+    xdg: u32 = 0,
+    toplevel: u32 = 0,
+    pointer: u32 = 0,
+    keyboard: u32 = 0,
+    touch: u32 = 0,
+    viewporter: u32 = 0,
+    viewport: u32 = 0,
+    fraction_manager: u32 = 0,
+    fraction: u32 = 0,
+    shapes: u32 = 0,
+    shape: u32 = 0,
+    decorations: u32 = 0,
+    decoration: u32 = 0,
+    activation: u32 = 0,
+    token: u32 = 0,
+    importer: u32 = 0,
+    sync: u32 = 0,
+    frame: u32 = 0,
+    cursor: u32 = 0,
+    // The clipboard, and dragging.
+    boards: u32 = 0,
+    board: u32 = 0,
+    source: u32 = 0,
+    offer: u32 = 0,
+    dragged: u32 = 0,
+    dragging: u32 = 0,
+    icon: u32 = 0,
+    // Input methods.
+    inputs: u32 = 0,
+    input: u32 = 0,
+}
+
+/// Something another program offers: its kinds, and what may be done with it.
+struct Offer { id: u32, kinds: Vec<str> = [], actions: u32 = 0, action: u32 = 0 }
+
+/// One thing in several forms, for whoever pastes it or takes it.
+pub struct Parcel { pub forms: Vec<(str, str)> = [] }
+pub fn Parcel.nothing() -> Parcel { Parcel {} }
+
+/// What is still being written to another program, or read from it.
+struct Out { fd: i32, text: str, at: u64 = 0 }
+struct In { fd: i32, kind: str, data: std.bytes.Bytes, offer: u32, dropped: bool, x: f64 = 0.0, y: f64 = 0.0 }
+
+/// What scrolled since the pointer's last frame.
+@derive(Copy)
+struct Rolled { x: f64 = 0.0, y: f64 = 0.0, cx: i32 = 0, cy: i32 = 0, stop: bool = false, any: bool = false, at: u32 = 0 }
+
+/// What an input method said since it was last done.
+struct Typed { text: str = "", pending: str = "", before: u64 = 0, after: u64 = 0 }
+
+/// What the surface shows, and the buffers it takes turns with.
+struct Sheet { buffers: Vec<Buffer> = [], shown: folio.scene.Shown = folio.scene.Shown.nothing() }
+
+pub struct Window {
+    pub fd: i32,
+    /// Tells it from the program's other windows.
+    pub number: u32,
+    /// Memory at a known address: a msghdr, its iovec, its control data, then the bytes.
+    priv page: u64,
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv fds: Vec<i32> = [],
+    priv last_id: u32 = 1,
+    priv free: Vec<u32> = [],
+    priv ids: Ids = Ids {},
+    priv synced: bool = false,
+    /// Screens: the object, the scale, and the shorter side in device pixels.
+    priv outputs: Vec<(u32, i32, i32)> = [],
+    /// Those the window is on.
+    priv on_outputs: Vec<u32> = [],
+    priv sheet: Sheet = Sheet {},
+    priv pixels: Vec<u32> = [],
+    priv offered: Offered = Offered {},
+    /// The graphics processor draws this window.
+    pub hard: bool = false,
+    /// How many quarters the compositor turns the window, as on a screen that is built in
+    /// upside down. What the graphics processor draws is turned already, to save it that work.
+    priv quarters: i32 = 0,
+    /// The compositor was told that a buffer is turned.
+    priv turned: bool = false,
+    priv want: (i32, i32),
+    pub active: bool = false,
+    pub maximized: bool = false,
+    priv tiled: bool = false,
+    pub fullscreen: bool = false,
+    /// The compositor draws no title bar.
+    pub plain: bool = false,
+    pub mouse: (f64, f64),
+    priv under: bool = false,
+    /// For cursors: the theme's name and size, and the home directory.
+    priv cursor_theme: str,
+    priv cursor_size: u32,
+    priv home: str,
+    priv cursor_buffer: u32 = 0,
+    /// A frame was given and not yet shown.
+    pub waiting: bool = false,
+    /// When the compositor last asked for a frame, by its own clock and by ours, and the
+    /// milliseconds from one to the next.
+    priv frame_at: u32 = 0,
+    priv asked_at: i64 = 0,
+    priv beat: f64 = 16.667,
+    /// The size is settled, so that a frame can be drawn before it is due.
+    priv settled: bool = false,
+    /// The buffer with the frame after that, which the surface has but does not show yet; 0 for
+    /// none.
+    priv next: u32 = 0,
+    /// The compositor went away, or refused something.
+    pub broken: bool = false,
+    pub error: str = "",
+    pub events: Vec<Event> = [],
+    pub keys: folio.keyboard.Keyboard = folio.keyboard.Keyboard.new(),
+    priv serial: u32 = 0,
+    priv pointer_serial: u32 = 0,
+    priv shape: Option<Shape> = .None,
+    priv rolled: Rolled = Rolled {},
+    // Clipboard and dragging.
+    priv offers: Vec<Offer> = [],
+    priv copied: Parcel = Parcel.nothing(),
+    priv carried: Parcel = Parcel.nothing(),
+    priv drag_serial: u32 = 0,
+    priv drag_at: (f64, f64),
+    /// What the target of a drag from here does with it.
+    priv carried_as: u32 = 0,
+    priv icon_buffer: u32 = 0,
+    priv giving: Vec<Out> = [],
+    priv taking: Vec<In> = [],
+    // Input methods.
+    priv typed: Typed = Typed {},
+    priv input_on: bool = false,
+    priv input_serial: u32 = 0,
+    /// What lets another program come to the front, once the compositor has given it.
+    pub token: str = "",
+}
+
+priv const DATA: u64 = 4096
+priv const ROOM: u64 = 65536
+
+// ---- the wire
+
+priv fn Window.new_id(mut w: Window) -> u32 {
+    if w.free.try_pop() is .Some(id) { return id }
+    w.last_id += 1
+    w.last_id
+}
+
+priv fn Window.begin(mut w: Window, object: u32, opcode: u32) -> u64 {
+    let at = w.out.len()
+    w.out.push_u32_le(object)
+    w.out.push_u32_le(opcode)
+    at
+}
+priv fn Window.end(mut w: Window, at: u64) {
+    let len = (w.out.len() - at).to_u32()
+    w.out.put_u32_le(at + 4, len << 16 | w.out.byte(at + 4).to_u32())
+}
+priv fn Window.string(mut w: Window, s: str) {
+    w.out.push_u32_le(s.len().to_u32() + 1)
+    w.out.push_bytes(s)
+    w.out.push_byte(0)
+    while w.out.len() % 4 != 0 { w.out.push_byte(0) }
+}
+/// A request whose arguments are all numbers or ids.
+priv fn Window.call(mut w: Window, object: u32, opcode: u32, args: [u32]) {
+    let at = w.begin(object, opcode)
+    for a in args { w.out.push_u32_le(a) }
+    w.end(at)
+}
+/// A request with one text.
+priv fn Window.say(mut w: Window, object: u32, opcode: u32, text: str) {
+    let at = w.begin(object, opcode)
+    w.string(text)
+    w.end(at)
+}
+/// A request that makes something.
+priv fn Window.make(mut w: Window, object: u32, opcode: u32, args: [u32]) -> u32 {
+    let id = w.new_id()
+    let at = w.begin(object, opcode)
+    w.out.push_u32_le(id)
+    for a in args { w.out.push_u32_le(a) }
+    w.end(at)
+    id
+}
+priv fn signed(v: i32) -> u32 { (v.to_i64() & 0xffff_ffff).to_u32() }
+
+pub fn Window.flush(mut w: Window) needs { folio.sys.Sys } {
+    if folio.sys.send_all(w.fd, w.out.view_of()) < 0 { w.broken = true }
+    w.out.clear()
+}
+
+/// Writes the msghdr, with room for `control` bytes of descriptors, and its one iovec behind it.
+priv fn Window.message_head(w: Window, control: u64, bytes: u64) needs { folio.sys.Sys } {
+    folio.sys.Sys.copy_to(w.page, folio.sys.native([0, 0, w.page + 64, 1, w.page + 128, control, 0]).view_of())
+    folio.sys.Sys.copy_to(w.page + 64, folio.sys.native([w.page + DATA, bytes]).view_of())
+}
+
+/// Sends the request that starts at `at` along with a descriptor.
+priv fn Window.send_with(mut w: Window, at: u64, fd: i32) needs { folio.sys.Sys } {
+    let msg = w.out.view_of()[at..w.out.len()].to_vec()
+    w.out.truncate(at)
+    w.flush()
+    let word = folio.sys.WORD
+    w.message_head(word * 2 + 8, msg.len())
+    let control = folio.sys.native([word + 12]) // cmsg_len: the header and one descriptor
+    control.push_u32_le(1) // SOL_SOCKET
+    control.push_u32_le(1) // SCM_RIGHTS
+    control.push_u32_le(fd.to_u32())
+    control.push_u32_le(0)
+    folio.sys.Sys.copy_to(w.page + 128, control.view_of())
+    folio.sys.Sys.copy_to(w.page + DATA, msg)
+    if folio.sys.Sys.sendmsg(w.fd, w.page) != msg.len().to_i64() { w.broken = true }
+}
+
+/// Out of line, or each of its many uses would be large.
+@inline(never)
+priv fn Window.tell(mut w: Window, move e: Event) { w.events.push(move e) }
+
+/// Reads what has come and turns it into events.
+pub fn Window.receive(mut w: Window) needs { folio.sys.Sys } {
+    w.message_head(1024, ROOM)
+    let n = folio.sys.Sys.recvmsg(w.fd, w.page)
+    if n == -(folio.sys.EAGAIN) || n == -(folio.sys.EINTR) { return }
+    if n <= 0 { w.broken = true; return }
+    let c: [u8; 1152] = [0; 1152]
+    folio.sys.Sys.copy_from(mut c, w.page)
+    // A cmsghdr is its length, a word, then its level and its type.
+    let word = folio.sys.WORD
+    let used = std.num.min(folio.sys.native_at(c, word * 5), 1024)
+    let at: u64 = 0
+    while at + word + 8 <= used {
+        let len = folio.sys.native_at(c, 128 + at)
+        if len < word + 8 || len > used - at { break }
+        if get(c, 128 + at + word + 4) == 1 {
+            for i in 0..(len - word - 8) / 4 { w.fds.push(get(c, 128 + at + word + 8 + i * 4).to_i32()) }
+        }
+        at += (len + word - 1) / word * word
+    }
+    let inbox = std.mem.replace(mut w.inbox, std.bytes.Bytes.new())
+    let from = inbox.len()
+    inbox.resize(from + n.to_u64(), 0)
+    folio.sys.Sys.copy_from(mut inbox.slice_mut(from, from + n.to_u64()), w.page + DATA)
+    let d = inbox.view_of()
+    let at: u64 = 0
+    while at + 8 <= d.len() {
+        let size = (get(d, at + 4) >> 16).to_u64()
+        if size < 8 { w.broken = true; return }
+        if at + size > d.len() { break }
+        w.handle(get(d, at), get(d, at + 4) & 0xffff, d[at + 8..at + size])
+        at += size
+    }
+    w.inbox.push_bytes(d[at..d.len()])
+}
+
+priv fn get(d: [u8], at: u64) -> u32 { if at + 4 > d.len() { 0 } else { std.bytes.load_u32_le(d, at) } }
+priv fn get64(d: [u8], at: u64) -> u64 { get(d, at).to_u64() | get(d, at + 4).to_u64() << 32 }
+priv fn int(d: [u8], at: u64) -> i32 {
+    let v = get(d, at).to_i64()
+    (if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }).to_i32()
+}
+priv fn fixed(d: [u8], at: u64) -> f64 { int(d, at).to_f64() / 256.0 }
+/// A string argument at `at`, and where the next argument is.
+priv fn string_at(d: [u8], at: u64) -> (str, u64) {
+    let n = get(d, at).to_u64()
+    if n == 0 || at + 4 + n > d.len() { return ("", at + 4) }
+    (std.text.from_utf8_lossy(d[at + 4..at + 3 + n]), at + 4 + (n + 3) / 4 * 4)
+}
+
+// ---- the window
+
+/// What a window is to be.
+pub struct Wish {
+    pub number: u32,
+    pub title: str,
+    /// Its name among the desktop's applications.
+    pub app: str,
+    pub least: (i32, i32),
+    /// What lets it come to the front, and the window of another program it belongs to.
+    pub token: str,
+    pub parent: str,
+}
+
+/// Opens a window. `.None` without a compositor.
+pub fn Window.open(session: Session, wish: Wish) -> Option<Window> needs { folio.sys.Sys } {
+    let name = if session.wayland.is_empty() { "wayland-0" } else { session.wayland.clone() }
+    let fd: i32 = -1
+    if !session.socket.is_empty() {
+        fd = (folio.text.number(session.socket) ?? -1).to_i32()
+        folio.sys.set_blocking(fd, false)
+    } else { fd = folio.sys.connect(if name.starts_with("/") { name } else { "${session.runtime}/$name" }) }
+    if fd < 0 { return .None }
+    let page = folio.sys.pages(DATA + ROOM)
+    if page == 0 { return .None }
+    let w = Window { fd, number: wish.number, page, mouse: (0.0, 0.0), drag_at: (0.0, 0.0), want: (0, 0), cursor_theme: session.cursor_theme.clone(), cursor_size: session.cursor_size, home: session.home.clone() }
+    w.ids.registry = w.make(1, 1, [])
+    w.settle()
+    if w.broken || w.ids.compositor == 0 || w.ids.shm == 0 || w.ids.wm == 0 { return .None }
+    w.ids.surface = w.make(w.ids.compositor, 0, [])
+    // Nothing shows through, whatever size it gets: the compositor need not draw what lies behind.
+    let cover = w.make(w.ids.compositor, 1, [])
+    w.call(cover, 1, [0, 0, 0x7fff_ffff, 0x7fff_ffff])
+    w.call(w.ids.surface, 4, [cover])
+    w.call(cover, 0, [])
+    if w.ids.viewporter != 0 && w.ids.fraction_manager != 0 {
+        w.ids.viewport = w.make(w.ids.viewporter, 1, [w.ids.surface])
+        w.ids.fraction = w.make(w.ids.fraction_manager, 1, [w.ids.surface])
+    }
+    w.ids.xdg = w.make(w.ids.wm, 2, [w.ids.surface])
+    w.ids.toplevel = w.make(w.ids.xdg, 1, [])
+    w.title(wish.title)
+    w.say(w.ids.toplevel, 3, wish.app)
+    if w.ids.decorations != 0 {
+        w.ids.decoration = w.make(w.ids.decorations, 1, [w.ids.toplevel])
+        w.call(w.ids.decoration, 1, [2]) // the compositor draws the title bar, if any
+    } else { w.plain = true }
+    w.call(w.ids.toplevel, 8, [wish.least.0.to_u32(), wish.least.1.to_u32()])
+    if w.ids.importer != 0 && !wish.parent.is_empty() {
+        let id = w.new_id()
+        let at = w.begin(w.ids.importer, 1)
+        w.out.push_u32_le(id)
+        w.string(wish.parent)
+        w.end(at)
+        w.call(id, 1, [w.ids.surface])
+    }
+    if w.ids.seat != 0 && w.ids.boards != 0 { w.ids.board = w.make(w.ids.boards, 1, [w.ids.seat]) }
+    if w.ids.seat != 0 && w.ids.inputs != 0 { w.ids.input = w.make(w.ids.inputs, 1, [w.ids.seat]) }
+    w.come_forward(wish.token)
+    w.call(w.ids.surface, 6, [])
+    w.flush()
+    .Some(w)
+}
+
+/// Asks for the front, with a token from whoever has it.
+pub fn Window.come_forward(mut w: Window, token: str) {
+    if w.ids.activation == 0 || token.is_empty() { return }
+    let at = w.begin(w.ids.activation, 2)
+    w.string(token)
+    w.out.push_u32_le(w.ids.surface)
+    w.end(at)
+}
+
+/// Asks for a token for a program this one starts. It comes as `token` right away, or not at all.
+pub fn Window.ask_token(mut w: Window, app: str) -> str needs { folio.sys.Sys } {
+    w.token = ""
+    if w.ids.activation == 0 || w.ids.seat == 0 { return "" }
+    w.ids.token = w.make(w.ids.activation, 1, [])
+    w.call(w.ids.token, 0, [w.serial, w.ids.seat])
+    if !app.is_empty() { w.say(w.ids.token, 1, app) }
+    w.call(w.ids.token, 2, [w.ids.surface])
+    w.call(w.ids.token, 3, [])
+    w.settle()
+    if w.ids.token != 0 { w.call(w.ids.token, 4, []); w.ids.token = 0 }
+    std.mem.replace(mut w.token, "")
+}
+
+pub fn Window.title(mut w: Window, text: str) { w.say(w.ids.toplevel, 2, text) }
+
+/// Waits until the compositor has answered everything so far.
+priv fn Window.settle(mut w: Window) needs { folio.sys.Sys } {
+    w.synced = false
+    w.ids.sync = w.make(1, 0, [])
+    w.flush()
+    while !w.synced && !w.broken {
+        if !folio.sys.wait(w.fd, 5000) { w.broken = true }
+        w.receive()
+    }
+}
+
+priv fn Window.bind(mut w: Window, name: u32, interface: str, version: u32) -> u32 {
+    let id = w.new_id()
+    let at = w.begin(w.ids.registry, 0)
+    w.out.push_u32_le(name)
+    w.string(interface)
+    w.out.push_u32_le(version)
+    w.out.push_u32_le(id)
+    w.end(at)
+    id
+}
+
+priv fn Window.global(mut w: Window, name: u32, interface: str, version: u32) {
+    match interface {
+        "wl_compositor" => w.ids.compositor = w.bind(name, interface, std.num.min(version, 6)),
+        "wl_shm" => w.ids.shm = w.bind(name, interface, 1),
+        "wl_output" => {
+            let id = w.bind(name, interface, std.num.min(version, 2))
+            w.outputs.push((id, 1, 0))
+        },
+        "wl_seat" => if w.ids.seat == 0 { w.ids.seat = w.bind(name, interface, std.num.min(version, 8)) },
+        "wl_data_device_manager" => if version >= 3 { w.ids.boards = w.bind(name, interface, 3) },
+        "zxdg_importer_v2" => w.ids.importer = w.bind(name, interface, 1),
+        "zwp_text_input_manager_v3" => w.ids.inputs = w.bind(name, interface, 1),
+        "xdg_activation_v1" => w.ids.activation = w.bind(name, interface, 1),
+        "xdg_wm_base" => w.ids.wm = w.bind(name, interface, 1),
+        "zwp_linux_dmabuf_v1" => { w.offered.global = name; w.offered.version = version },
+        "wp_viewporter" => w.ids.viewporter = w.bind(name, interface, 1),
+        "wp_fractional_scale_manager_v1" => w.ids.fraction_manager = w.bind(name, interface, 1),
+        "wp_cursor_shape_manager_v1" => w.ids.shapes = w.bind(name, interface, 1),
+        "zxdg_decoration_manager_v1" => w.ids.decorations = w.bind(name, interface, 1),
+        _ => {},
+    }
+}
+
+priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { folio.sys.Sys } {
+    let i = w.ids
+    // An event for something this program has given back.
+    if object == 0 { return }
+    if object == 1 {
+        if op == 0 {
+            w.broken = true
+            w.error = string_at(d, 8).0
+        } else { w.free.push(get(d, 0)) }
+    } else if object == i.registry {
+        if op == 0 {
+            let s = string_at(d, 4)
+            w.global(get(d, 0), s.0, get(d, s.1))
+        }
+    } else if object == i.sync {
+        w.synced = true
+        w.ids.sync = 0
+    } else if object == i.frame {
+        w.ids.frame = 0
+        w.waiting = false
+        // One refresh is what most frames are apart; pauses and doubled ones say nothing.
+        let at = get(d, 0)
+        let gone = (at.to_i64() - w.frame_at.to_i64()).to_f64()
+        if gone >= 3.0 && gone < w.beat * 1.5 { w.beat += (gone - w.beat) * 0.1 }
+        w.frame_at = at
+        w.asked_at = folio.sys.now_ms()
+    } else if object == i.wm {
+        w.call(i.wm, 3, [get(d, 0)])
+    } else if object == i.toplevel {
+        if op == 0 {
+            let want = (int(d, 0), int(d, 4))
+            if want != w.want {
+                w.want = want
+                w.settled = false
+                w.forget_next()
+            }
+            let on = false
+            w.maximized = false
+            w.fullscreen = false
+            w.tiled = false
+            for n in 0..get(d, 8).to_u64() / 4 {
+                match get(d, 12 + n * 4) { 1 => w.maximized = true, 2 => w.fullscreen = true, 4 => on = true, 5 | 6 | 7 | 8 => w.tiled = true, _ => {} }
+            }
+            if on != w.active { w.active = on; w.tell(.Active { on }) }
+        } else if op == 1 { w.tell(.Close) }
+    } else if object == i.xdg {
+        w.call(i.xdg, 4, [get(d, 0)])
+        w.tell(.Configure { w: w.want.0, h: w.want.1 })
+    } else if object == i.decoration {
+        w.plain = get(d, 0) == 1
+        w.tell(.Redraw)
+    } else if object == i.fraction {
+        w.tell(.Scale { scale: get(d, 0).to_f64() / 120.0 })
+    } else if object == i.surface {
+        let screen = get(d, 0)
+        if op == 0 { w.on_outputs.push(screen) }
+        if op == 1 { w.on_outputs.retain { o => o != screen } }
+        if op == 3 {
+            // 4 and above are mirrored, too, which no screen is.
+            let quarters = if get(d, 0) < 4 { int(d, 0) } else { 0 }
+            if quarters != w.quarters {
+                w.quarters = quarters
+                if w.hard { w.sheet.shown = folio.scene.Shown.nothing(); w.tell(.Redraw) }
+            }
+        } else if op < 2 { w.whole_scale() }
+    } else if object == i.seat {
+        if op == 0 { w.capabilities(get(d, 0)) }
+    } else if object == i.pointer {
+        w.pointer_event(op, d)
+    } else if object == i.touch {
+        w.touch_event(op, d)
+    } else if object == i.keyboard {
+        w.keyboard_event(op, d)
+    } else if object == i.board {
+        w.board_event(op, d)
+    } else if object == i.source {
+        w.source_event(op, d)
+    } else if object == i.dragging {
+        w.drag_event(op, d)
+    } else if object == i.input {
+        w.input_event(op, d)
+    } else if object == i.token {
+        if op == 0 { w.token = string_at(d, 0).0 }
+    } else if object == w.offered.feedback {
+        w.offer_event(op, d)
+    } else if object == w.offered.params {
+        w.offered.tried = if op == 0 { get(d, 0) } else { 0 }
+    } else {
+        for n in 0..w.sheet.buffers.len() { if w.sheet.buffers[n].id == object { w.sheet.buffers[n].busy = false; return } }
+        for n in 0..w.outputs.len() {
+            if w.outputs[n].0 == object {
+                if op == 1 && get(d, 0) & 1 != 0 { w.outputs[n].2 = std.num.min(int(d, 4), int(d, 8)) }
+                if op == 3 { w.outputs[n].1 = int(d, 0); w.whole_scale() }
+                return
+            }
+        }
+        for n in 0..w.offers.len() {
+            if w.offers[n].id == object {
+                match op { 0 => { let (kind, _) = string_at(d, 0); w.offers[n].kinds.push(move kind) }, 1 => w.offers[n].actions = get(d, 0), 2 => w.offers[n].action = get(d, 0), _ => {} }
+                return
+            }
+        }
+    }
+}
+
+/// Without fractional scales: the scale of the finest screen the window is on.
+priv fn Window.whole_scale(mut w: Window) {
+    if w.ids.viewport != 0 { return }
+    let scale: i32 = 0
+    for o in w.outputs { if w.on_outputs.contains(o.0) { scale = std.num.max(scale, o.1) } }
+    if scale > 0 { w.tell(.Scale { scale: scale.to_f64() }) }
+}
+
+priv fn Window.take_fd(mut w: Window) -> i32 { w.fds.try_remove(0) ?? -1 }
+
+// ---- input
+
+priv fn Window.capabilities(mut w: Window, caps: u32) {
+    if caps & 1 != 0 && w.ids.pointer == 0 {
+        w.ids.pointer = w.make(w.ids.seat, 0, [])
+        if w.ids.shapes != 0 { w.ids.shape = w.make(w.ids.shapes, 1, [w.ids.pointer]) }
+    } else if caps & 1 == 0 && w.ids.pointer != 0 {
+        if w.ids.shape != 0 { w.call(w.ids.shape, 0, []) }
+        w.call(w.ids.pointer, 1, [])
+        w.ids.pointer = 0
+        w.ids.shape = 0
+    }
+    if caps & 2 != 0 && w.ids.keyboard == 0 {
+        w.ids.keyboard = w.make(w.ids.seat, 1, [])
+    } else if caps & 2 == 0 && w.ids.keyboard != 0 {
+        w.call(w.ids.keyboard, 0, [])
+        w.ids.keyboard = 0
+        w.tell(.KeyboardLeave)
+    }
+    if caps & 4 != 0 && w.ids.touch == 0 {
+        w.ids.touch = w.make(w.ids.seat, 2, [])
+    } else if caps & 4 == 0 && w.ids.touch != 0 {
+        w.call(w.ids.touch, 0, [])
+        w.ids.touch = 0
+        w.tell(.TouchCancel)
+    }
+}
+
+priv fn Window.touch_event(mut w: Window, op: u32, d: [u8]) {
+    match op {
+        0 => {
+            w.serial = get(d, 0)
+            w.tell(.TouchDown { id: int(d, 12), x: fixed(d, 16), y: fixed(d, 20), at: get(d, 4) })
+        },
+        1 => { w.serial = get(d, 0); w.tell(.TouchUp { id: int(d, 8), at: get(d, 4) }) },
+        2 => w.tell(.TouchMove { id: int(d, 4), x: fixed(d, 8), y: fixed(d, 12), at: get(d, 0) }),
+        4 => w.tell(.TouchCancel),
+        _ => {},
+    }
+}
+
+priv fn Window.pointer_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sys } {
+    match op {
+        0 => {
+            w.pointer_serial = get(d, 0)
+            w.shape = .None
+            w.under = true
+            w.moved(fixed(d, 8), fixed(d, 12))
+        },
+        1 => { w.under = false; w.tell(.Leave) },
+        2 => w.moved(fixed(d, 4), fixed(d, 8)),
+        3 => {
+            w.serial = get(d, 0)
+            let button = match get(d, 8) { 0x110 => LEFT, 0x111 => RIGHT, 0x112 => MIDDLE, 0x113 | 0x116 => BACK, 0x114 | 0x115 => FORWARD, _ => return }
+            w.tell(.Button { button, down: get(d, 12) == 1, at: get(d, 4) })
+        },
+        // A frame holds all that happened at once.
+        4 => {
+            w.rolled.any = true
+            w.rolled.at = get(d, 0)
+            if get(d, 4) == 0 { w.rolled.y += fixed(d, 8) } else { w.rolled.x += fixed(d, 8) }
+        },
+        5 => {
+            let r = w.rolled
+            w.rolled = Rolled {}
+            if r.any { w.tell(.Scroll { x: r.x, y: r.y, clicks_x: r.cx, clicks_y: r.cy, stop: r.stop, at: r.at }) }
+        },
+        7 => { w.rolled.any = true; w.rolled.stop = true; w.rolled.at = get(d, 0) },
+        8 => if get(d, 0) == 0 { w.rolled.cy += int(d, 4) * 120 } else { w.rolled.cx += int(d, 4) * 120 },
+        9 => if get(d, 0) == 0 { w.rolled.cy += int(d, 4) } else { w.rolled.cx += int(d, 4) },
+        _ => {},
+    }
+}
+
+priv fn Window.moved(mut w: Window, x: f64, y: f64) {
+    w.mouse = (x, y)
+    w.tell(.Motion { x, y })
+}
+
+/// What the edge of a window that has to draw its own frame is taken hold of by, at that place.
+pub fn edge(x: f64, y: f64, wide: f64, high: f64) -> Option<Shape> {
+    let near = 5.0
+    let left = x < near
+    let right = x >= wide - near
+    if y < near { return .Some(if left { .TopLeft } else if right { .TopRight } else { .Top }) }
+    if y >= high - near { return .Some(if left { .BottomLeft } else if right { .BottomRight } else { .Bottom }) }
+    if left { .Some(.Left) } else if right { .Some(.Right) } else { .None }
+}
+
+/// Lets the mouse that is pressed change the window's size.
+pub fn Window.start_resize(mut w: Window, by: Shape) {
+    let edge: u32 = match by { .Top => 1, .Bottom => 2, .Left => 4, .TopLeft => 5, .BottomLeft => 6, .Right => 8, .TopRight => 9, .BottomRight => 10, _ => 0 }
+    w.call(w.ids.toplevel, 6, [w.ids.seat, w.serial, edge])
+}
+
+/// Sets the mouse cursor's shape.
+pub fn Window.point(mut w: Window, shape: Shape) needs { folio.sys.Sys } {
+    if w.shape == .Some(shape) || w.ids.pointer == 0 || !w.under { return }
+    w.shape = .Some(shape)
+    if w.ids.shape != 0 {
+        let n: u32 = match shape { .Arrow => 1, .Hand => 4, .Busy => 5, .Beam => 9, .Copy => 11, .Move => 13, .Refused => 15, .Grab => 17, .Columns => 30, .Right => 18, .Top => 19, .TopRight => 20, .TopLeft => 21, .Bottom => 22, .BottomRight => 23, .BottomLeft => 24, .Left => 25 }
+        w.call(w.ids.shape, 1, [w.pointer_serial, n])
+        return
+    }
+    // A compositor without cursor shapes: the theme's own picture.
+    let names: [str; 3] = match shape {
+        .Arrow => ["default", "left_ptr", "arrow"],
+        .Hand => ["pointer", "hand2", "hand1"], .Beam => ["text", "xterm", "ibeam"], .Columns => ["col-resize", "sb_h_double_arrow", "ew-resize"],
+        .Grab => ["grabbing", "closedhand", "move"], .Copy => ["copy", "dnd-copy", "default"], .Move => ["move", "dnd-move", "default"],
+        .Refused => ["not-allowed", "crossed_circle", "forbidden"], .Busy => ["progress", "left_ptr_watch", "watch"],
+        .Top => ["n-resize", "top_side", "ns-resize"], .Bottom => ["s-resize", "bottom_side", "ns-resize"],
+        .Left => ["w-resize", "left_side", "ew-resize"], .Right => ["e-resize", "right_side", "ew-resize"],
+        .TopLeft => ["nw-resize", "top_left_corner", "nwse-resize"], .TopRight => ["ne-resize", "top_right_corner", "nesw-resize"],
+        .BottomLeft => ["sw-resize", "bottom_left_corner", "nesw-resize"], .BottomRight => ["se-resize", "bottom_right_corner", "nwse-resize"],
+    }
+    let scale: i32 = 1
+    for o in w.outputs { scale = std.num.max(scale, o.1) }
+    // Without a theme there is no cursor to choose, and the last one stays.
+    let .Some(p) = folio.cursors.find(w.cursor_theme, w.home, names, w.cursor_size * scale.to_u32()) else { return }
+    if p.w % scale != 0 || p.h % scale != 0 { scale = 1 }
+    let b = w.still(p.w, p.h, p.pixels)
+    if b == 0 { return }
+    if w.ids.cursor == 0 { w.ids.cursor = w.make(w.ids.compositor, 0, []) }
+    w.call(w.ids.cursor, 8, [scale.to_u32()])
+    w.call(w.ids.cursor, 1, [b, 0, 0])
+    w.call(w.ids.cursor, 2, [0, 0, 512, 512])
+    w.call(w.ids.pointer, 0, [w.pointer_serial, w.ids.cursor, signed(p.x / scale), signed(p.y / scale)])
+    w.call(w.ids.cursor, 6, [])
+    // The compositor keeps the pixels for as long as it shows them.
+    if w.cursor_buffer != 0 { w.call(w.cursor_buffer, 0, []) }
+    w.cursor_buffer = b
+}
+
+priv fn Window.keyboard_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sys } {
+    match op {
+        0 => { let fd = w.take_fd(); w.keys.keymap(fd, get(d, 4)) },
+        1 => w.serial = get(d, 0),
+        2 => w.tell(.KeyboardLeave),
+        3 => {
+            w.serial = get(d, 0)
+            let code = get(d, 8)
+            if get(d, 12) == 0 { w.tell(.KeyUp { code }) }
+            else if w.keys.press(code) is .Some(stroke) { w.tell(.Key { code, stroke }) }
+        },
+        4 => {
+            w.keys.modifiers([get(d, 4), get(d, 8), get(d, 12), get(d, 16)])
+            let (shift, ctrl, alt) = w.keys.held()
+            w.tell(.Held { shift, ctrl, alt })
+        },
+        5 => { w.keys.rate = int(d, 0); w.keys.delay = int(d, 4) },
+        _ => {},
+    }
+}
+
+// ---- clipboard and dragging
+
+priv fn Window.board_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sys } {
+    match op {
+        0 => w.offers.push(Offer { id: get(d, 0) }),
+        1 => {
+            w.drag_serial = get(d, 0)
+            w.ids.dragged = get(d, 16)
+            w.drag_at = (fixed(d, 8), fixed(d, 12))
+            w.tell(.DragOver { x: w.drag_at.0, y: w.drag_at.1 })
+        },
+        2 => { w.ids.dragged = 0; w.drop_offers(); w.tell(.DragLeave) },
+        3 => {
+            w.drag_at = (fixed(d, 4), fixed(d, 8))
+            w.tell(.DragOver { x: w.drag_at.0, y: w.drag_at.1 })
+        },
+        4 => {
+            let kind = w.dragged_as("text/uri-list")
+            if kind.is_empty() || !w.fetch(w.ids.dragged, kind, true) { w.ids.dragged = 0; w.drop_offers(); w.tell(.DragLeave) }
+        },
+        5 => { w.ids.offer = get(d, 0); w.drop_offers(); w.tell(.Clipboard) },
+        _ => {},
+    }
+}
+
+/// Gives back the offers that are over.
+priv fn Window.drop_offers(mut w: Window) {
+    let i: u64 = 0
+    while i < w.offers.len() {
+        let id = w.offers[i].id
+        if id != w.ids.offer && id != w.ids.dragged {
+            w.call(id, 2, [])
+            let _ = w.offers.try_remove(i)
+        } else { i += 1 }
+    }
+}
+
+priv fn Window.has(w: Window, offer: u32, kind: str) -> bool {
+    for o in w.offers { if o.id == offer && offer != 0 { for k in o.kinds { if k == kind { return true } } } }
+    false
+}
+priv fn Window.dragged_as(w: Window, kind: str) -> str { if w.has(w.ids.dragged, kind) { kind.clone() } else { "" } }
+
+/// Whether files are what is dragged over the window.
+pub fn Window.files_dragged(w: Window) -> bool { w.has(w.ids.dragged, "text/uri-list") }
+/// Whether they come from this very window.
+pub fn Window.own_drag(w: Window) -> bool { w.ids.dragging != 0 }
+/// What was dragged from here, in one of its forms.
+pub fn Window.carried_form(w: Window, kind: str) -> str { for (k, text) in w.carried.forms { if k == kind { return text.clone() } }; "" }
+/// What the source of a drag allows.
+pub fn Window.drag_allows(w: Window) -> u32 { for o in w.offers { if o.id == w.ids.dragged && o.id != 0 { return o.actions } }; 0 }
+
+/// Says whether what is dragged could be dropped where it is, and what would be done with it:
+/// COPY, MOVE, or 0.
+pub fn Window.accept_drag(mut w: Window, action: u32) {
+    if w.ids.dragged == 0 { return }
+    let at = w.begin(w.ids.dragged, 0)
+    w.out.push_u32_le(w.drag_serial)
+    if action != 0 { w.string("text/uri-list") } else { w.out.push_u32_le(0) }
+    w.end(at)
+    w.call(w.ids.dragged, 4, [if action == 0 { 0 } else { COPY | MOVE }, action])
+}
+
+/// Begins to drag something. `icon` is what hangs at the pointer: its size, its pixels, and where
+/// it is held.
+pub fn Window.start_drag(mut w: Window, move what: Parcel, actions: u32, size: (i32, i32), pixels: Vec<u32>, hold: (i32, i32), scale: f64) needs { folio.sys.Sys } {
+    if w.ids.board == 0 { return }
+    if w.ids.dragging != 0 { w.call(w.ids.dragging, 1, []) }
+    w.ids.dragging = w.make(w.ids.boards, 0, [])
+    for (kind, _) in what.forms { w.say(w.ids.dragging, 0, kind) }
+    w.call(w.ids.dragging, 2, [actions])
+    w.carried = move what
+    w.carried_as = 0
+    if w.ids.icon != 0 { w.call(w.ids.icon, 0, []) }
+    w.ids.icon = 0
+    let b = w.still(size.0, size.1, pixels)
+    if b != 0 { w.ids.icon = w.make(w.ids.compositor, 0, []) }
+    w.call(w.ids.board, 0, [w.ids.dragging, w.ids.surface, w.ids.icon, w.serial])
+    if b != 0 {
+        if w.ids.viewport != 0 {
+            let view = w.make(w.ids.viewporter, 1, [w.ids.icon])
+            w.call(view, 2, [signed((size.0.to_f64() / scale + 0.5).to_i32()), signed((size.1.to_f64() / scale + 0.5).to_i32())])
+        } else { w.call(w.ids.icon, 8, [scale.to_u32()]) }
+        w.call(w.ids.icon, 1, [b, 0, 0])
+        w.call(w.ids.icon, 10, [signed(0 - hold.0), signed(0 - hold.1)])
+        w.call(w.ids.icon, 2, [0, 0, signed(size.0), signed(size.1)])
+        w.call(w.ids.icon, 6, [])
+        if w.icon_buffer != 0 { w.call(w.icon_buffer, 0, []) }
+        w.icon_buffer = b
+    }
+}
+
+priv fn Window.drag_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sys } {
+    match op {
+        1 => { let kind = string_at(d, 0).0; let text = w.carried_form(kind); w.give(text) },
+        5 => w.carried_as = get(d, 0),
+        2 | 4 => {
+            w.call(w.ids.dragging, 1, [])
+            w.ids.dragging = 0
+            if w.ids.icon != 0 { w.call(w.ids.icon, 0, []); w.ids.icon = 0 }
+            w.tell(.DragDone { moved: op == 4 && w.carried_as == MOVE })
+        },
+        _ => {},
+    }
+}
+
+/// Writes a text to the program that wants it, as fast as that reads.
+priv fn Window.give(mut w: Window, text: str) needs { folio.sys.Sys } {
+    let fd = w.take_fd()
+    if fd < 0 { return }
+    folio.sys.set_blocking(fd, false)
+    w.giving.push(Out { fd, text: text.clone() })
+    w.give_on()
+}
+priv fn Window.give_on(mut w: Window) needs { folio.sys.Sys } {
+    let i: u64 = 0
+    while i < w.giving.len() {
+        let done = false
+        while !done {
+            let d: [u8] = w.giving[i].text
+            if w.giving[i].at >= d.len() { done = true; break }
+            let n = folio.sys.Sys.write(w.giving[i].fd, d[w.giving[i].at..std.num.min(d.len(), w.giving[i].at + 65536)])
+            if n == -folio.sys.EAGAIN { break }
+            if n <= 0 { done = true } else { w.giving[i].at += n.to_u64() }
+        }
+        if !done { i += 1; continue }
+        let _ = folio.sys.Sys.close(w.giving[i].fd)
+        let _ = w.giving.try_remove(i)
+    }
+}
+
+/// Descriptors to wait for beside `fd`, with what for.
+pub fn Window.pipes(w: Window) -> Vec<(i32, i16)> {
+    let out: Vec<(i32, i16)> = []
+    for g in w.giving { out.push((g.fd, folio.sys.POLLOUT)) }
+    for t in w.taking { out.push((t.fd, folio.sys.POLLIN)) }
+    out
+}
+/// Goes on with them.
+pub fn Window.pump(mut w: Window) needs { folio.sys.Sys } { w.give_on(); w.take_on() }
+
+priv fn Window.source_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sys } {
+    if op == 1 {
+        let kind = string_at(d, 0).0
+        let text = ""
+        for (k, t) in w.copied.forms { if k == kind { text = t.clone() } }
+        w.give(text)
+    } else if op == 2 {
+        w.call(w.ids.source, 1, [])
+        w.ids.source = 0
+        w.copied = Parcel {}
+        w.tell(.Clipboard)
+    }
+}
+
+/// Puts something on the clipboard.
+pub fn Window.put_on_clipboard(mut w: Window, move what: Parcel) {
+    if w.ids.board == 0 { return }
+    if w.ids.source != 0 { w.call(w.ids.source, 1, []) }
+    w.ids.source = w.make(w.ids.boards, 0, [])
+    for (kind, _) in what.forms { w.say(w.ids.source, 0, kind) }
+    w.copied = move what
+    w.call(w.ids.board, 1, [w.ids.source, w.serial])
+    w.tell(.Clipboard)
+}
+
+/// The first of these kinds that the clipboard has, or an empty string.
+pub fn Window.clipboard_as(w: Window, kinds: [str]) -> str {
+    for kind in kinds {
+        if w.ids.source != 0 { for (k, _) in w.copied.forms { if k == kind { return kind.clone() } } }
+        else if w.has(w.ids.offer, kind) { return kind.clone() }
+    }
+    ""
+}
+
+/// Asks for what is on the clipboard; it comes as `Pasted`.
+pub fn Window.paste(mut w: Window, kind: str) needs { folio.sys.Sys } {
+    if w.ids.source != 0 {
+        for (k, text) in w.copied.forms { if k == kind { w.tell(.Pasted { kind: kind.clone(), data: folio.text.bytes_of(text) }); return } }
+        return
+    }
+    if w.ids.offer != 0 { let _ = w.fetch(w.ids.offer, kind, false) }
+}
+
+priv fn Window.fetch(mut w: Window, offer: u32, kind: str, dropped: bool) -> bool needs { folio.sys.Sys } {
+    let ends = folio.sys.pipe(folio.sys.O_NONBLOCK)
+    if ends.first < 0 { return false }
+    let at = w.begin(offer, 1)
+    w.string(kind)
+    w.end(at)
+    // Whoever writes may wait for us; this end must not be the one that says it can't.
+    folio.sys.set_blocking(ends.second, true)
+    w.send_with(at, ends.second)
+    let _ = folio.sys.Sys.close(ends.second)
+    w.taking.push(In { fd: ends.first, kind: kind.clone(), data: std.bytes.Bytes.new(), offer, dropped, x: w.drag_at.0, y: w.drag_at.1 })
+    true
+}
+priv const LARGEST: u64 = 33554432
+
+priv fn Window.take_on(mut w: Window) needs { folio.sys.Sys } {
+    let part: Vec<u8> = Vec.filled(65536, 0)
+    let i: u64 = 0
+    while i < w.taking.len() {
+        let done = false
+        while !done {
+            let n = folio.sys.Sys.read(w.taking[i].fd, mut part.view_of_mut())
+            if n == -folio.sys.EAGAIN { break }
+            if n == -folio.sys.EINTR { continue }
+            if n <= 0 || w.taking[i].data.len() > LARGEST { done = true } else { w.taking[i].data.push_bytes(part[0..n.to_u64()]) }
+        }
+        if !done { i += 1; continue }
+        let .Some(t) = w.taking.try_remove(i) else { break }
+        let _ = folio.sys.Sys.close(t.fd)
+        if !t.dropped { w.tell(.Pasted { kind: t.kind, data: t.data }); continue }
+        // The other side may forget about it now, or remove what was moved.
+        w.call(t.offer, 3, [])
+        w.ids.dragged = 0
+        w.drop_offers()
+        w.tell(.Dropped { x: t.x, y: t.y, kind: t.kind, data: t.data })
+    }
+}
+
+// ---- input methods, and keyboards on the screen
+
+/// Says that a field takes text at that place, or that none does.
+pub fn Window.take_input(mut w: Window, on: bool, area: (i32, i32, i32, i32)) {
+    if w.ids.input == 0 || !on && !w.input_on { return }
+    if on {
+        if !w.input_on { w.call(w.ids.input, 1, []) }
+        w.call(w.ids.input, 5, [0, 0])
+        w.call(w.ids.input, 6, [signed(area.0), signed(area.1), signed(area.2), signed(area.3)])
+    } else { w.call(w.ids.input, 2, []) }
+    w.input_on = on
+    w.call(w.ids.input, 7, [])
+}
+
+priv fn Window.input_event(mut w: Window, op: u32, d: [u8]) {
+    match op {
+        // Another window had it: what was enabled there is not here.
+        0 => if w.input_on { w.input_on = false; w.tell(.Redraw) },
+        2 => w.typed.pending = string_at(d, 0).0,
+        3 => w.typed.text = string_at(d, 0).0,
+        4 => { w.typed.before = get(d, 0).to_u64(); w.typed.after = get(d, 4).to_u64() },
+        5 => {
+            let t = std.mem.replace(mut w.typed, Typed {})
+            w.tell(.Input { text: t.text, pending: t.pending, before: t.before, after: t.after })
+        },
+        _ => {},
+    }
+}
+
+// ---- the window's place
+
+/// Whether the window has a size of its own, not one the screen dictates.
+pub fn Window.floating(w: Window) -> bool { !w.maximized && !w.tiled && !w.fullscreen }
+pub fn Window.start_move(mut w: Window) { w.call(w.ids.toplevel, 5, [w.ids.seat, w.serial]) }
+pub fn Window.minimize(mut w: Window) { w.call(w.ids.toplevel, 13, []) }
+pub fn Window.toggle_maximized(mut w: Window) { w.call(w.ids.toplevel, if w.maximized { 10 } else { 9 }, []) }
+pub fn Window.toggle_fullscreen(mut w: Window) { if w.fullscreen { w.call(w.ids.toplevel, 12, []) } else { w.call(w.ids.toplevel, 11, [0]) } }
+/// The compositor's menu for the window, at a place in it.
+pub fn Window.menu(mut w: Window, x: f64, y: f64) { w.call(w.ids.toplevel, 4, [w.ids.seat, w.serial, signed(x.to_i32()), signed(y.to_i32())]) }
+
+// ---- pixels of the graphics processor
+
+/// Has the graphics processor draw the window from now on. `gpu` is opened for the first window
+/// that wants it. Answers why not when that can't be: the software goes on then.
+pub fn Window.use_gpu(mut w: Window, mut gpu: Option<folio.gpu.Gpu>) -> str needs { folio.sys.Sys, folio.gpu.Gl } {
+    // Version 4 says which device to use.
+    if w.offered.version < 4 { return "the compositor does not take its buffers" }
+    if w.offered.manager == 0 { w.offered.manager = w.bind(w.offered.global, "zwp_linux_dmabuf_v1", 4) }
+    let fresh = gpu.is_none()
+    if fresh {
+        w.offered.feedback = w.make(w.offered.manager, 2, [])
+        w.settle()
+        if w.offered.feedback != 0 { w.call(w.offered.feedback, 0, []) }
+        w.offered.feedback = 0
+        w.offered.table = []
+        if w.broken || w.offered.modifiers.is_empty() { return "the compositor does not say which buffers it takes" }
+        let fd = folio.gpu.render_node(w.offered.device)
+        if fd < 0 { return "the graphics device can't be opened" }
+        match folio.gpu.open(fd, w.offered.modifiers) {
+            .Err(why) => return why,
+            .Ok(g) => gpu = .Some(g),
+        }
+    }
+    let .Some(g) = std.mem.replace(mut gpu, .None) else { return "" }
+    // A buffer the compositor can't take would cost the window, so one is tried first.
+    let .Some(t) = g.target(64, 64) else { if fresh { g.close() } else { gpu = .Some(g) }; return "the driver has no memory the compositor can read" }
+    w.offered.params = w.describe(t)
+    w.call(w.offered.params, 2, [64, 64, folio.gpu.FORMAT, 0])
+    w.settle()
+    w.call(w.offered.params, 0, [])
+    w.offered.params = 0
+    g.drop(t)
+    if w.offered.tried == 0 { if fresh { g.close() } else { gpu = .Some(g) }; return "the compositor refuses the driver's buffers" }
+    w.call(w.offered.tried, 0, [])
+    w.hard = true
+    gpu = .Some(g)
+    ""
+}
+
+/// zwp_linux_dmabuf_feedback_v1.
+priv fn Window.offer_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sys } {
+    if op == 1 {
+        let fd = w.take_fd()
+        let bytes = get(d, 0).to_u64()
+        let at = folio.sys.view(fd, bytes)
+        let _ = folio.sys.Sys.close(fd)
+        if at == 0 { return }
+        let copy = std.bytes.Bytes.new()
+        copy.resize(bytes, 0)
+        folio.sys.Sys.copy_from(mut copy.slice_mut(0, bytes), at)
+        folio.sys.Sys.munmap(at, bytes)
+        w.offered.table = []
+        for n in 0..bytes / 16 { w.offered.table.push((get(copy.view_of(), n * 16), get64(copy.view_of(), n * 16 + 8))) }
+    } else if op == 2 && d.len() >= 12 {
+        w.offered.device = get64(d, 4)
+    } else if op == 5 {
+        for n in 0..get(d, 0).to_u64() / 2 {
+            let i = d[4 + n * 2].to_u64() | d[5 + n * 2].to_u64() << 8
+            if i >= w.offered.table.len() { continue }
+            let (format, modifier) = w.offered.table[i]
+            if format == folio.gpu.FORMAT && !w.offered.modifiers.contains(modifier) { w.offered.modifiers.push(modifier) }
+        }
+    }
+}
+
+/// Tells the compositor what memory a buffer is made of, and closes the descriptors. Answers the
+/// zwp_linux_buffer_params_v1 that knows it.
+priv fn Window.describe(mut w: Window, t: folio.gpu.Target) -> u32 needs { folio.sys.Sys } {
+    let params = w.make(w.offered.manager, 1, [])
+    for n in 0..t.planes.len() {
+        let p = t.planes[n]
+        let at = w.begin(params, 1)
+        for v in [n.to_u32(), p.offset, p.stride, (t.modifier >> 32).to_u32(), (t.modifier & 0xffff_ffff).to_u32()] { w.out.push_u32_le(v) }
+        w.end(at)
+        w.send_with(at, p.fd)
+    }
+    folio.gpu.shut(t.planes)
+    params
+}
+
+/// A buffer for the graphics processor to draw into; its id is 0 when there is no memory.
+priv fn Window.gpu_buffer(mut w: Window, mut g: folio.gpu.Gpu, wide: i32, high: i32) -> Buffer needs { folio.sys.Sys, folio.gpu.Gl } {
+    let b = Buffer { id: 0, map: 0, w: wide, h: high }
+    let .Some(t) = g.target(wide, high) else { return b }
+    let params = w.describe(t)
+    t.planes = []
+    b.target = t
+    b.id = w.new_id()
+    w.call(params, 3, [b.id, wide.to_u32(), high.to_u32(), folio.gpu.FORMAT, 0])
+    w.call(params, 0, [])
+    b
+}
+
+// ---- pixels
+
+/// Shared memory the compositor knows as a buffer: its number and its descriptor, which the caller
+/// closes. The format is 0 for ARGB, 1 for XRGB. The number is 0 when there is no memory.
+priv fn Window.memory(mut w: Window, wide: i32, high: i32, format: u32) -> (u32, i32) needs { folio.sys.Sys } {
+    let bytes = wide.to_u32() * high.to_u32() * 4
+    let fd = folio.sys.shared(bytes.to_u64())
+    if fd < 0 { return (0, fd) }
+    let pool = w.new_id()
+    let at = w.begin(w.ids.shm, 0)
+    w.out.push_u32_le(pool)
+    w.out.push_u32_le(bytes)
+    w.end(at)
+    w.send_with(at, fd)
+    let id = w.make(pool, 0, [0, wide.to_u32(), high.to_u32(), wide.to_u32() * 4, format])
+    w.call(pool, 1, [])
+    (id, fd)
+}
+
+/// A buffer with a picture that never changes, or 0.
+priv fn Window.still(mut w: Window, wide: i32, high: i32, pixels: Vec<u32>) -> u32 needs { folio.sys.Sys } {
+    if wide <= 0 || high <= 0 { return 0 }
+    let (id, fd) = w.memory(wide, high, 0)
+    if id == 0 { return 0 }
+    folio.sys.Sys.pwrite(fd, pixels.view_of(), 0)
+    let _ = folio.sys.Sys.close(fd)
+    id
+}
+
+priv fn Window.drop(mut w: Window, b: Buffer, gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+    w.call(b.id, 0, [])
+    if b.map != 0 { folio.sys.Sys.munmap(b.map, (b.w * b.h).to_u64() * 4) } else if gpu is .Some(g) { g.drop(b.target) }
+}
+
+/// A buffer of that size that the compositor is done with. Those of another size go, and so do
+/// those of the other kind.
+priv fn Window.pick(mut w: Window, mut sheet: Sheet, wide: i32, high: i32, hard: bool, gpu: Option<folio.gpu.Gpu>) -> Option<u64> needs { folio.sys.Sys, folio.gpu.Gl } {
+    let n: u64 = 0
+    let found: Option<u64> = .None
+    while n < sheet.buffers.len() {
+        if sheet.buffers[n].busy { n += 1; continue }
+        if sheet.buffers[n].w == wide && sheet.buffers[n].h == high && (sheet.buffers[n].map == 0) == hard { found = .Some(n); n += 1; continue }
+        if sheet.buffers.try_remove(n) is .Some(old) { w.drop(old, gpu) }
+    }
+    found
+}
+
+/// Draws a scene in software. False when the surface already shows that.
+priv fn Window.paint(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, ink: folio.ink.Ink, gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    let damage = s.changes(sheet.shown, false).areas
+    if damage.is_empty() { return false }
+    let at = w.pick(mut sheet, s.w, s.h, false, gpu)
+    if at.is_none() {
+        let (id, fd) = w.memory(s.w, s.h, 1)
+        if id == 0 { return false }
+        let map = folio.sys.share(fd, (s.w * s.h).to_u64() * 4)
+        let _ = folio.sys.Sys.close(fd)
+        if map == 0 { return false }
+        sheet.buffers.push(Buffer { id, map, w: s.w, h: s.h })
+        at = .Some(sheet.buffers.len() - 1)
+    }
+    let .Some(n) = at else { return false }
+    let map = sheet.buffers[n].map
+    let row = s.w.to_u64() * 4
+    let todo = s.changes(sheet.buffers[n].shown, true)
+    for m in todo.shifts { shift(map, row, m) }
+    for a in todo.areas {
+        // In strips, so that the pixels fit the processor's cache.
+        let y = a.y0
+        while y < a.y1 {
+            let strip = folio.scene.Area { x0: a.x0, y0: y, x1: a.x1, y1: std.num.min(y + STRIP, a.y1) }
+            folio.soft.paint(s, ink, strip, mut w.pixels)
+            let each = a.wide().to_u64()
+            let to = map + y.to_u64() * row + a.x0.to_u64() * 4
+            if a.wide() == s.w { folio.sys.Sys.copy_words(to, w.pixels.view_of()) } else {
+                for k in 0..strip.high().to_u64() { folio.sys.Sys.copy_words(to + k * row, w.pixels.view_of()[k * each..(k + 1) * each]) }
+            }
+            y = strip.y1
+        }
+    }
+    s.note(mut sheet.buffers[n].shown)
+    w.attach(mut sheet, n, s, wide, high, damage)
+    true
+}
+priv const STRIP: i32 = 32
+
+/// Moves rows of pixels that stay the same within a buffer.
+priv fn shift(map: u64, row: u64, m: folio.scene.Shift) needs { folio.sys.Sys } {
+    let from = std.num.max(m.box.y0, m.box.y0 - m.by)
+    let rows = (m.box.high() - (if m.by < 0 { 0 - m.by } else { m.by })).to_u64()
+    let source = map + from.to_u64() * row + m.box.x0.to_u64() * 4
+    let target = map + (from + m.by).to_u64() * row + m.box.x0.to_u64() * 4
+    let bytes = m.box.wide().to_u64() * 4
+    if bytes == row { folio.sys.Sys.shift(target, source, rows * row); return }
+    for k in 0..rows {
+        let r = if m.by > 0 { rows - 1 - k } else { k }
+        folio.sys.Sys.shift(target + r * row, source + r * row, bytes)
+    }
+}
+
+/// Gives the surface a buffer that was drawn.
+priv fn Window.attach(mut w: Window, mut sheet: Sheet, n: u64, s: folio.scene.Scene, wide: i32, high: i32, damage: Vec<folio.scene.Area>) {
+    s.note(mut sheet.shown)
+    sheet.buffers[n].busy = true
+    if w.waiting { w.next = sheet.buffers[n].id }
+    w.call(w.ids.surface, 1, [sheet.buffers[n].id, 0, 0])
+    for a in damage { w.call(w.ids.surface, 9, [signed(a.x0), signed(a.y0), signed(a.x1 - a.x0), signed(a.y1 - a.y0)]) }
+    if w.ids.viewport != 0 { w.call(w.ids.viewport, 2, [signed(wide), signed(high)]) } else { w.call(w.ids.surface, 8, [s.scale.to_u32()]) }
+}
+
+/// Whether a frame can be drawn. While one waits to be shown, the next can be drawn: then that is
+/// ready as soon as the compositor asks, and a slow machine does not miss every other picture of
+/// the screen. Not while the size changes, which would make that a waste.
+pub fn Window.room(w: Window) -> bool { !w.waiting || w.settled && w.next == 0 }
+
+/// When a frame that is drawn now will be seen, in milliseconds by this program's clock. What moves
+/// is drawn where it is then, so that it moves evenly however long the drawing takes.
+pub fn Window.seen_at(w: Window) -> f64 needs { folio.sys.Sys } {
+    let now = folio.sys.now_ms().to_f64()
+    if w.asked_at == 0 { return now }
+    let at = w.asked_at.to_f64() + w.beat * (if w.waiting { 2.0 } else { 1.0 })
+    // After a pause the last frame says nothing any more.
+    if at < now { now + w.beat } else { at }
+}
+
+/// Shows the frame that was drawn ahead, if it is its turn. The compositor hears of it before the
+/// frame after that is drawn.
+pub fn Window.show_next(mut w: Window) needs { folio.sys.Sys } {
+    if w.next != 0 && !w.waiting { w.next = 0; w.commit(); w.flush() }
+}
+
+/// The frame that was drawn ahead does not fit any more. What the surface has of it is replaced by
+/// the next one.
+priv fn Window.forget_next(mut w: Window) {
+    if w.next == 0 { return }
+    for n in 0..w.sheet.buffers.len() { if w.sheet.buffers[n].id == w.next { w.sheet.buffers[n].busy = false } }
+    w.next = 0
+    w.sheet.shown = folio.scene.Shown.nothing()
+    w.tell(.Redraw)
+}
+
+/// Has the compositor show what the surface was given, and say when the next frame is due.
+priv fn Window.commit(mut w: Window) {
+    w.ids.frame = w.make(w.ids.surface, 3, [])
+    w.waiting = true
+    w.settled = true
+    w.call(w.ids.surface, 6, [])
+}
+
+/// Shows a scene, if it differs from what is shown. `wide` by `high` is the window's size in
+/// interface pixels. While the last one waits to be shown, this one becomes the next.
+pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) needs { folio.sys.Sys, folio.gpu.Gl } {
+    let sheet = std.mem.replace(mut w.sheet, Sheet {})
+    let new = false
+    if w.hard { new = w.paint_hard(mut sheet, s, mut ink, mut gpu, wide, high) }
+    if !w.hard {
+        new = w.paint(mut sheet, s, ink, gpu, wide, high)
+        if new && w.turned { w.call(w.ids.surface, 7, [0]); w.turned = false }
+    }
+    w.sheet = move sheet
+    if new && !w.waiting { w.commit() }
+}
+
+/// The same with the graphics processor. When that has no memory left, the software goes on.
+priv fn Window.paint_hard(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    let late = if gpu is .Some(g) { g.late } else { false }
+    let damage = s.changes(sheet.shown, false).areas
+    if late && damage.is_empty() { damage.push(s.whole()) }
+    if damage.is_empty() { return false }
+    let q = w.quarters
+    let (bw, bh) = if q & 1 == 0 { (s.w, s.h) } else { (s.h, s.w) }
+    let at = w.pick(mut sheet, bw, bh, true, gpu)
+    let .Some(g) = std.mem.replace(mut gpu, .None) else { w.hard = false; return false }
+    if at.is_none() {
+        let b = w.gpu_buffer(mut g, bw, bh)
+        if b.id == 0 { w.hard = false; gpu = .Some(g); return false }
+        sheet.buffers.push(b)
+        at = .Some(sheet.buffers.len() - 1)
+    }
+    let .Some(n) = at else { return false }
+    g.paint(s, mut ink, w.number, sheet.buffers[n].target, q)
+    gpu = .Some(g)
+    for i in 0..damage.len() { damage[i] = folio.gpu.turned(damage[i], s.w, s.h, q) }
+    w.attach(mut sheet, n, s, wide, high, damage)
+    w.call(w.ids.surface, 7, [q.to_u32()])
+    w.turned = q != 0
+    true
+}
+
+/// Gives back the memory that only the next frame needs: the buffers nobody shows.
+pub fn Window.rest(mut w: Window, gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+    let sheet = std.mem.replace(mut w.sheet, Sheet {})
+    let _ = w.pick(mut sheet, 0, 0, w.hard, gpu)
+    w.sheet = move sheet
+    w.pixels = []
+    w.inbox = std.bytes.Bytes.new()
+    w.out = std.bytes.Bytes.new()
+}
+
+/// Closes the window, and lets the compositor know at once.
+pub fn Window.close(mut w: Window, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+    if gpu is .Some(_) {
+        let .Some(g) = std.mem.replace(mut gpu, .None) else { return }
+        g.forget(w.number)
+        for b in w.sheet.buffers { if b.map == 0 { g.drop(b.target) } }
+        gpu = .Some(g)
+    }
+    for b in w.sheet.buffers { if b.map != 0 { folio.sys.Sys.munmap(b.map, (b.w * b.h).to_u64() * 4) } }
+    for g in w.giving { let _ = folio.sys.Sys.close(g.fd) }
+    for t in w.taking { let _ = folio.sys.Sys.close(t.fd) }
+    let _ = folio.sys.Sys.close(w.fd)
+    folio.sys.Sys.munmap(w.page, DATA + ROOM)
+}

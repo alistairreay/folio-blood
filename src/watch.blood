@@ -1,0 +1,43 @@
+/// Follows files that may come, go, or be replaced along with the directories they are in, such as
+/// Omarchy's current theme.
+namespace folio.watch
+
+// Written, attributes changed, moved, made, deleted; itself moved or deleted.
+priv const ANYTHING: u32 = 0xfce
+priv const QUIET: i64 = 80
+
+pub struct Watch {
+    pub fd: i32 = -1,
+    /// When to read the files again; 0 for not.
+    pub due: i64 = 0,
+}
+pub fn Watch.new() -> Watch { Watch {} }
+
+/// Watches the last `few` of the names on each path: the file, and directories that may be
+/// replaced. Where none of them exists yet, what is there of the way to them. Everything is watched
+/// anew each time, since what the names lead to may be something else now. Read the files after
+/// this, not before, so that no change falls in between.
+pub fn Watch.aim(mut w: Watch, paths: [str], few: u64) needs { folio.sys.Sys } {
+    let old = w.fd
+    w.fd = folio.sys.inotify()
+    if old >= 0 { let _ = folio.sys.Sys.close(old) }
+    if w.fd < 0 { return }
+    for path in paths {
+        let end = path.len()
+        let found = false
+        let n: u64 = 0
+        while end > 0 && (n < few || !found) {
+            if folio.sys.watch(w.fd, path[0..end].clone(), ANYTHING) >= 0 { found = true }
+            n += 1
+            while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+            if end > 0 { end -= 1 }
+        }
+    }
+}
+
+/// Call when `fd` is readable. A theme switch replaces several files, or the whole directory, or
+/// the symlink to it; what counts is when that has been quiet for a moment.
+pub fn Watch.notice(mut w: Watch, now: i64) needs { folio.sys.Sys } {
+    let b: [u8; 4096] = [0; 4096]
+    while folio.sys.Sys.read(w.fd, mut b) > 0 { w.due = now + QUIET }
+}
