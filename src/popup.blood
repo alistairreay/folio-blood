@@ -662,7 +662,7 @@ priv fn Popup.shift(mut p: Popup, mut s: folio.scene.Scene, first: u64, k: folio
     let high = b.high().to_f64() / scale
     let tall = std.num.max(high * high / (high + c.most), 24.0)
     let y = b.y0 + ((high - tall) * c.at / c.most * scale).to_i32()
-    let x = b.x1 - (8.0 * scale).to_i32()
+    let x = if k.words.mirrored { b.x0 + (4.0 * scale).to_i32() } else { b.x1 - (8.0 * scale).to_i32() }
     let l = b.y0
     s.layers[first + BAR].begin(scale)
     s.layers[first + BAR].ground = 0
@@ -746,7 +746,7 @@ priv fn Popup.draw_dialog(mut p: Popup, mut s: folio.scene.Scene, first: u64, mu
     let place = folio.scene.box(27.0, 27.0, inner, line)
 
     let y = 27.0
-    let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.title, head)
+    let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.title, head, false, 1000, 1.0, k.near())
     y += after_title
     if d.drive is .Some(v) {
         let h = std.num.max(2.0 * line + 2.0, button)
@@ -772,7 +772,7 @@ priv fn Popup.draw_dialog(mut p: Popup, mut s: folio.scene.Scene, first: u64, mu
         let _ = k.ink.label(mut s.layers[n], k.side(folio.scene.box(left, if both { y + ((h - 2.0 * line - 2.0) / 2.0).floor() + line + 2.0 } else { y }, right - left, if both { line } else { h }), area), v.title, k.style(13.0, if both { t.second } else { t.bright }), k.near())
         y += h + gap
     }
-    if !d.message.is_empty() { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.message, st); y += message + gap }
+    if !d.message.is_empty() { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.message, st, false, 1000, 1.0, k.near()); y += message + gap }
     if !d.aside.is_empty() { let _ = k.ink.label(mut s.layers[n], folio.scene.box(27.0, y, inner, line), d.aside, k.style(13.0, t.second), k.near()); y += line + gap }
     for i in 0..d.inputs.len() {
         let own = folio.scene.box(27.0, y, inner, field)
@@ -809,11 +809,11 @@ priv fn Popup.draw_dialog(mut p: Popup, mut s: folio.scene.Scene, first: u64, mu
         let edge = if on { 0 } else if keyed { t.accent } else { folio.theme.over(t.ground, t.ink, 0.4) }
         s.layers[n].round(mut k.ink.masks, s.layers[n].area(own), k.corner(3.0) * scale, if on { t.accent } else { t.ground }, if on { 0 } else { s.layers[n].hair() }, edge)
         if on { s.layers[n].lift(); k.icon(mut s.layers[n], .Check, own, k.at(14.0), t.accent_ink, 2.0) }
-        let _ = k.ink.paragraph(mut s.layers[n], if k.words.mirrored { 27.0 } else { 27.0 + size + 10.0 }, y + (if checked > size { 0.0 } else { ((size - line) / 2.0).floor() }), inner - size - 10.0, text, k.style(13.0, if keyed { t.bright } else { t.ink }))
+        let _ = k.ink.paragraph(mut s.layers[n], if k.words.mirrored { 27.0 } else { 27.0 + size + 10.0 }, y + (if checked > size { 0.0 } else { ((size - line) / 2.0).floor() }), inner - size - 10.0, text, k.style(13.0, if keyed { t.bright } else { t.ink }), false, 1000, 1.0, k.near())
         s.layers[n].hit(s.layers[n].area(folio.scene.box(27.0, y, inner, checked)), CHECK)
         y += checked + gap
     }
-    if trouble > 0.0 { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.problem, k.style(13.0, t.red)); y += trouble + gap }
+    if trouble > 0.0 { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.problem, k.style(13.0, t.red), false, 1000, 1.0, k.near()); y += trouble + gap }
     for i in 0..places.len() {
         let c = places[i]
         let own = k.side(folio.scene.box(27.0 + inner - used + c.x, y + c.y, c.w, c.h), area)

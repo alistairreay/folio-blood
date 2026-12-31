@@ -202,6 +202,8 @@ test "a window has something to show, whatever it was opened for" {
             let f = folio.front.Front.new(mut s.app.desk)
             s.app.show_in(mut f, path, within)
             assert f.halves[0].pane.path() == shown
+            // The way to it is in sight, too; only the sidebar begins the columns at a place.
+            assert f.halves[0].pane.start_at.is_empty()
         }
         s.done()
     }

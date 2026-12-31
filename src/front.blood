@@ -600,13 +600,13 @@ priv fn Front.draw_note(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
         if columns {
             let left = 14.0 + (20.0 * f.halves[i].pane.zoom * k.theme.text + 0.5).floor() + 12.0
             let own = k.side(folio.scene.box(b.x + left, b.y + 8.0, b.w - left - 14.0, k.ink.line_height(st.size)), b)
-            if k.words.mirrored || k.ink.width(s, st) <= own.w { let _ = k.ink.label(mut f.scene.layers[n], own, s, st, k.near()) }
-            else { let _ = k.ink.paragraph(mut f.scene.layers[n], own.x, own.y, own.w, s, st) }
+            if k.ink.width(s, st) <= own.w { let _ = k.ink.label(mut f.scene.layers[n], own, s, st, k.near()) }
+            else { let _ = k.ink.paragraph(mut f.scene.layers[n], own.x, own.y, own.w, s, st, false, 1000, 1.0, k.near()) }
         } else {
             let line = k.ink.line_height(st.size)
             let y = b.y + ((b.h - k.ink.paragraph_height(b.w, s, st)) / 2.0).floor()
             if k.ink.width(s, st) <= b.w { let _ = k.ink.label(mut f.scene.layers[n], folio.scene.box(b.x, y, b.w, line), s, st, .Center) }
-            else { let _ = k.ink.paragraph(mut f.scene.layers[n], b.x, y, b.w, s, st) }
+            else { let _ = k.ink.paragraph(mut f.scene.layers[n], b.x, y, b.w, s, st, false, 1000, 1.0, .Center) }
         }
     }
     f.scene.layers[n].end()
@@ -672,7 +672,7 @@ priv fn Front.draw_pill(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
     f.scene.layers[n].round(mut k.ink.masks, f.scene.layers[n].area(own), (if t.radius > 0.0 { std.num.min(h / 2.0, k.at(16.0)) } else { 0.0 }) * scale, t.tip, f.scene.layers[n].hair(), folio.theme.over(t.tip, t.ink, 0.16))
     f.scene.layers[n].lift()
     k.icon(mut f.scene.layers[n], icon, k.side(folio.scene.box(own.x + 16.0, own.y, size, h), own), size, t.tip_ink)
-    let _ = k.ink.paragraph(mut f.scene.layers[n], k.side(folio.scene.box(own.x + 16.0 + size + 10.0, own.y, words, h), own).x, own.y + ((h - high) / 2.0).floor(), words, text, st, false, 2)
+    let _ = k.ink.paragraph(mut f.scene.layers[n], k.side(folio.scene.box(own.x + 16.0 + size + 10.0, own.y, words, h), own).x, own.y + ((h - high) / 2.0).floor(), words, text, st, false, 2, 1.0, k.near())
     f.scene.layers[n].end()
     if age > SAID { f.scene.layers[n].fade = (256 - (age - SAID) * 256 / GOING).to_u32() }
 }
