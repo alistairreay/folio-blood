@@ -1,0 +1,211 @@
+# What of the original is here
+
+This goes through [Folio](https://github.com/omacom/folio) feature by feature, as of its commit
+`e01caf3`: its README, the help (`HelpOverlay.qml`), every QML file and class, and `docs/`. For each it says
+where this port has it, and how anyone knows that it works.
+
+**State**
+
+- **works**: it does what the original does, and that was checked in the way the last column names.
+- **works, but**: the same, with a difference that is named.
+- **written**: the code is there, and was only checked against a stand-in, or not at all.
+- **differs**: it is otherwise on purpose; see [below](#differs-on-purpose).
+- **missing**: it isn't there.
+
+**How it was checked**
+
+- *test* names a test that `blood test` runs, on real files or on a window's own event handling.
+- *scene* names a scene of `tools/check`: the built program in a headless Sway, played with keys and pointer,
+  after which the files are looked at.
+- *beside* means that the original (built with Qt 6.12.1, drawing in software) and this port were given the same
+  folder and the same keys and clicks in the same session, and their two pictures compared. "The same" there
+  means that they show the same things in the same places. The edges of letters and icons differ by shades.
+
+None of this was done on a real GPU, a real touch screen, Hyprland or an ARM device: see
+[what nobody has seen](#what-nobody-has-seen).
+
+## Windows and views
+
+| Feature | In the original | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| Columns, with the folders above, the one inside the selected folder, and the details | `FolderColumns.qml` | `pane`, `lists`, `beside` | works | tests "columns begin at a place and grow from there", "clicks in the columns beside the folder go there"; beside |
+| A place picked in the sidebar is the first column; the way to it is there to scroll back | `FolderColumns.startAt` | `pane.begin_at` | works | test "columns begin at a place and grow from there" |
+| Empty space beside the last column: a click does nothing, two go in | `FolderColumns.qml` | `hand` | works | test "beside the last column nothing happens, but for the second of two clicks" |
+| List that opens folders in place, as a tree | `FolderList.qml` | `folder`, `rows` | works | test "a list opens folders in place"; beside |
+| Date, then size, step aside in a narrow window | `FileRow.qml` | `rows` | works | beside, with a preview open |
+| Grid with pictures, pages and drawn stand-ins; discs, badges, waves | `FolderGrid.qml`, `FileTile.qml` | `tiles` | works, but | beside. An empty text file shows a stand-in page, not an empty one. Long names break at any letter, not after a space or a hyphen. In languages read from the right the badge of a kind stays on the left |
+| Views on Ctrl+1/2/3 and a button, remembered | `ViewButtons.qml`, `Main.qml` | `hand`, `settings` | works | test "settings are read and written as the original does"; beside, started with each |
+| Tiles and rows in steps: Ctrl+=, Ctrl+-, Ctrl+0, Ctrl+scroll | `FolderPane.qml` | `pane`, `hand` | works | test "files grow and shrink in steps"; beside |
+| Sorting by name, kind, newest, oldest, size; folders first; one order for each folder in all windows | `SortMenu.qml`, `foldermodel` | `listing`, `folder`, `settings` | works | tests "a folder is read, told apart and sorted", "Ctrl+S goes through the orders and says which"; beside |
+| Names sort as the language's alphabet does | `foldermodel.cpp` (ICU) | `order` | works, but | test "names sort as in a dictionary". Chinese isn't sorted by pinyin, and the sidebar's home folders sort by number and code point |
+| Hidden files on Ctrl+H | `FolderPane.qml` | `folder` | works | beside |
+| Several windows in one process, Ctrl+N; Ctrl+W closes a half | `windows.cpp` | `app` | works | scenes clipboard, dragging |
+| A window split in two, Ctrl+Alt+N; each half with its own folder, history, size and keys | `Main.qml` | `front`, `hand` | works | test "each half has keys, history and size of its own"; beside |
+| Size on opening, least size; dialogs 875×600 | `Main.qml` | `app` | works | beside; the dialog's size by reading |
+| Contents hidden until the size is settled, then faded in | `Main.qml` | | differs | |
+| Lists follow what changes on disk | `pathwatch.cpp` | `watch`, `app` | works | test "a folder keeps its place while files come and go"; tried live |
+| The terminal key of Omarchy opens where the window is | `Main.qml` | `deeds` | works | the folder of both processes was compared |
+| The first launch, without any settings | `Main.qml` | `settings` | works | beside |
+
+## Moving, selecting, finding
+
+| Feature | In the original | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| Arrows, Home, End, Page Up and Down; with Shift a range, with Ctrl without selecting, Ctrl+Space | `Selecting.qml` | `hand`, `folder` | works | tests "arrow keys select, and with Ctrl only go there", "a grid is walked in both directions", "pages are as long as the list is high", "without a cursor only the keys that lead on make one"; beside |
+| Clicks with Shift, Ctrl and Alt; empty space lets go | `Selecting.qml` | `hand` | works | tests "clicks select, and two open", "clicks and arrow keys select as they do elsewhere" |
+| A rectangle drawn over files, in list, grid and columns | `Band.qml` | `hand` | works | test "a frame selects what it touches"; beside |
+| Into a folder and back, up, home; history; the pointer's thumb buttons | `backend.cpp`, `FolderPane.qml` | `history`, `hand` | works | test "going back leaves the cursor on the folder one was in"; the thumb button beside |
+| Going up lands on the folder one was in; what was made, pasted or renamed is selected | `FolderPane.qml` | `pane` | works | tests "going back leaves the cursor on the folder one was in", "what was renamed or read again keeps the cursor and what is selected"; beside |
+| Path bar: crumbs, typing a path, Tab completes, what doesn't exist is said | `PathBar.qml` | `bar`, `field` | works | tests "a path can be typed", "the crumbs go up, the last one takes a path"; beside |
+| Letters narrow the folder | `PathBar.narrowBy` | `pane` | works | test "letters narrow the folder"; beside |
+| `/` searches below, `ext:jpg,png` by ending; waits for the last letter; spinner | `PathBar.qml`, `foldermodel` | `listing`, `pane` | works | tests "a search finds names in every folder below", "a search waits for the last letter"; beside |
+| Tab and Shift+Tab: sidebar, halves, details, a dialog's bar | `Main.moveKeyboard` | `hand` | works | scene details; beside |
+| Help on `?`, in as many columns as fit | `HelpOverlay.qml` | `popup` | works | test "groups are spread over columns as evenly as they can be"; beside, in English and German |
+| Names of buttons after a moment | `FolioToolTip.qml` | `tips` | works | test "a button says what it is for after a moment"; beside |
+| Hover only after the pointer, frame of the cursor only after keys | `inputmode.cpp` | `hand` | works | beside |
+| Scrolling: touchpad, wheel that glides, flicks that coast | `kineticscroll.cpp` | `scroll` | works | tests "a flick goes on as fast as the fingers were", "a wheel glides, and notches add up", "speeds come from the last moments, across the end of the device's clock too"; how it feels, nobody knows |
+| Fingers | Qt's defaults | `hand` | differs | tests with made-up touches: "a finger throws a list as fast as it was, …" |
+
+## Sidebar
+
+| Feature | In the original | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| Every folder in home, with icons for the known ones; hide and show again; rename; trash | `places.cpp`, `PlaceMenu.qml` | `places`, `menus` | works | test "home lists its folders by name, but for those that are hidden"; beside |
+| Pins: Ctrl+P, by dropping, reordered, renamed along; taken over from GTK once | `places.cpp` | `places`, `side` | works | tests "pins are kept in Folio's own file, after GTK's were taken over", "pins move, and follow their folders"; scene dragging; beside |
+| Recents, of its own, begun with the desktop's; cleared from its menu | `backend`, `RecentMenu.qml` | `recent` | works, but | test "files used lately are taken over once, kept in order, and forgotten when cleared"; beside, when empty. Entries whose file is gone stay in the file, and aren't shown |
+| Trash, with Empty Trash above it | `FolderPane.qml` | `trash` | works | scene trash; beside |
+| Drives: mounted and not, free space, mount, unmount, eject | `places.cpp`, `DriveMenu.qml` | `drives`, `disks` | written | tests against a UDisks made for them: "drives are let go of step by step, and never the wrong one", "file systems are mounted only if they are the ones picked"; no real drive |
+| Formatting drives and burning images, and all that keeps the wrong disk safe | `disks.cpp`, `FormatDialog.qml` | `disks`, `drives` | written | tests against a UDisks made for them: "formatting erases only the disk that was picked", "the computer's own disks are never erased", "an image is written whole, and the disk let go of"; no real drive |
+| Other machines and phones through GVfs; passwords, unknown keys | `mounter.cpp`, `MountPrompt.qml` | `mounter` | written | tests against a GVfs made for them: "an address is mounted unless it is already, and questions go to the window"; the message without GVfs beside. No real server |
+| Sections, marks and views of plugins | `plugins.cpp`, `Sidebar.qml` | `plugins`, `side` | works | tests "plugins fill their sections, marks and views", "a section can show what was opened last" |
+| Keyboard in the sidebar; menus on Alt+Return | `Sidebar.qml` | `hand` | works | test "a click in the sidebar leaves the keyboard where it is, a key takes it to the files"; beside |
+
+## Working with files
+
+| Feature | In the original | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| Copy, cut, paste, also with other programs and after the window closed | `fileops.cpp` | `ops`, `desk`, `deeds` | works | test "the clipboard's formats"; scene clipboard |
+| Copy the path as text | `fileops.cpp` | `deeds` | works | beside: the key, and the text pasted |
+| Nothing is overwritten: Replace, Skip, Keep Both, Merge, for one or all | `ClashDialog.qml` | `transfer`, `popup` | works | tests "each clash is asked about before anything is copied", "replacing sends the old one to the trash", "a rename replaces nothing"; scene clashes; beside |
+| Moving between drives, keeping times, permissions, links | `fileops.cpp` | `transfer` | works | tests "a move to another drive keeps times, and links as links", "a copy is what its original is" |
+| Rename, with the name marked up to its ending; new folder; duplicate | `RenameDialog.qml` | `popup`, `ops` | works | scene names_and_undo; beside |
+| Trash and restore, by the desktop's rules, on every drive | `fileops.cpp` | `trash` | works | tests "trashed items know where and when they were", "restoring overwrites nothing, and emptying leaves what is on its way"; scene trash; beside |
+| Delete for good after a question; Shift turns Trash into Delete | `ConfirmDialog.qml`, `FolioMenu.qml` | `popup`, `ops` | works | tests "deleting for good goes nowhere near the trash, nor through links", "Shift turns Trash into Delete, but not the Shift that opened the menu"; scene trash; beside |
+| Undo and redo, refused if things changed since | `fileops.cpp` | `ops` | works, but | eight tests, from "undo and redo take back renaming, moving and trashing" on; scene names_and_undo. Undo also compares when a file was made |
+| Work off the window's thread; one after the other; said after a second, with how far it is; the queue; Escape and Shift+Escape | `FolderPane.qml` | `ops`, `deeds`, `front` | works | tests "copies and moves wait their turn", "a stop is for the work under way only"; beside, with one, two and five waiting, and stopped |
+| Goes on when its window is closed | `fileops.deleteWhenDone` | `app` | works | scene working_when_closed |
+| Problems said in the window | `FolderPane.qml` | `front` | works, but | beside. Lists of names are joined with ", "; reasons for a failed trashing are the system's words, in English; problems while unpacking are told at the end |
+| Compress and extract, any clash asked | `fileops.cpp` (bsdtar) | `archive` | works | tests "items are packed beside themselves", "archives are unpacked beside themselves", "an archive that can't be unpacked leaves nothing", "what is unpacked asks before it takes a name"; scene archives |
+| Make Executable | `FileMenu.qml` | `ops` | works | test "files can be made to run, and nothing else" |
+| Dragging within a window, to another, to and from other programs; Ctrl and Shift; a hint | `FileDrag.qml`, `FolderDrop.qml`, `ItemDrop.qml` | `drag`, `drops` | works | seven tests in `drag`; scene dragging; hint and pin box beside. With programs of others only by reading |
+| Folders spring open under held files | `SpringOpen.qml` | `drag` | works | test "a folder springs open under files that stay"; scene dragging |
+
+## Menus, programs, dialogs
+
+| Feature | In the original | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| Menu for files, folders, several, empty space, the trash | `FileMenu.qml` | `menus` | works | test "the menu for a file opens once the right button is up, …"; beside for each |
+| Open With, the default marked, Other Application… with typing | `OpenWithDialog.qml`, `fileops` | `apps`, `popup` | works | tests "apps for a type, all apps, the editor's name, opening and choosing", "programs are found by typing, and Return takes the one that is marked"; beside |
+| Open Terminal Here | `backend.cpp` | `apps` | works | beside, with a stand-in for `xdg-terminal-exec`: the same folder and arguments |
+| Share, with what plugins add | `FileMenu.qml` | `menus`, `plugins` | works | test "menus have the actions for what is selected" |
+| Menus and dialogs from the keyboard; Tab stays inside | `FolioMenu.qml`, `FolioDialog.qml` | `popup` | works | tests "arrows go round in a menu, past lines and what is off", "a question starts on its answer, but on Cancel before it erases"; beside |
+| Text fields: marking, words, clipboard, undo | Qt's `TextField` | `field` | works | test "a field is edited with the usual keys"; beside |
+| **Menu of a text field on the right button** (Undo, Redo, Cut, Copy, Paste, Delete, Select All) | Qt's `TextField`, in `PlainField.qml` | | **missing** | beside: the original opens one in the rename dialog and the path bar, nothing happens here. The keys do all of it |
+
+## Details and previews
+
+| Feature | In the original | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| Details beside the columns: picture, kind, size, dates, permissions, where a link goes, free space | `PreviewPane.qml` | `details`, `beside` | works | tests "a file tells what it is", "what is said of the selected file", "permissions are written as ls does"; beside for text, picture, film, archive |
+| Opens with: picks the program for a type | `PreviewPane.qml` | `beside`, `apps` | works | scene details; beside |
+| The button: Open with …, Extract, Restore | `PreviewPane.qml` | `beside` | works | beside for all three |
+| Sharp pictures, those beside read ahead | `PreviewPane.qml` | `details`, `thumbs` | works | tests "sharp pictures are kept until the file changes", "what is said of the selected file" |
+| What plugins say about a file | `plugins.cpp` | `plugins` | works | test "plugins are asked once about a file, and again when it may have changed" |
+| Preview on Space, in a process of its own, which steps along with the window | `previewer.cpp` | `follow`, `preview`, `previewing` | works | tests "the preview and its pane go together", "arrows wait for Folio's step"; scene previews; beside |
+| Pictures: fitted, zoomed, dragged, double click; ones that move | `PreviewWindow.qml` | `viewer`, `animation` | works, but | tests "pictures fit the window, and are zoomed and dragged", "pictures move"; beside. XBM, XPM, PGM and PBM aren't read |
+| Drawings (SVG) | Qt SVG | `thumbs`, `cairo` | works, but | beside. Those with text or filters need librsvg, else an icon stands in |
+| Films and sound: K, Shift+arrows, bar, title and artist | `MediaPreview.qml` | `media` | works, but | tests "films and sound play, pause, jump and end", "films and sound are played by keys and the pointer"; sound beside, films only here, since Qt can't show them in software. Needs FFmpeg 6 to 9; ALSA's default output only; HDR isn't adapted |
+| PDFs: pages, zoom, text to mark and copy | `PdfPreview.qml` | `pdf`, `pages` | works, but | tests "pages are drawn and their text is selected", "pages are as wide as fits, and one is turned at a time"; seen here only, the original here had no Qt PDF. Needs poppler-glib |
+| Text and Markdown, to mark and copy | `PreviewWindow.qml` | `paper`, `markdown` | works, but | tests "text is selected with the pointer, and copied", "Markdown has its lists, links and tables"; scene preview_alone; beside. HTML in Markdown is shown without its tags, pictures as their description; space between blocks differs a little |
+| Names in archives; what a folder holds; the largest thumbnail for all else | `PreviewWindow.qml` | `preview`, `viewer` | works | tests "archives tell their names", "each type has its view"; beside |
+| `folio preview` with its options; its help | `main.cpp` | `previewing` | works | test "the options of a preview"; scene preview_alone; beside |
+| Which package to install when something is missing | `PreviewWindow.qml` | `viewer` | differs | other libraries, so other words |
+| Thumbnails in the shared cache; thumbnailers; failures remembered; nothing made before it is seen | `thumbnails.cpp` | `thumbs` | works | six tests in `thumbs`; beside |
+| Types by name and content | `QMimeDatabase` | `mime` | works | test "types by name, content and both, as Qt tells them" |
+
+## For other programs
+
+| Feature | In the original | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| Open and save dialogs through xdg-desktop-portal: files, several, folders, names, filters, Replace? | `chooser.cpp`, `ChooserBar.qml` | `chooser`, `dialogs`, `asking`, `foot` | works | five tests in `chooser`, two in `asking`; scene dialogs, which calls it as the portal does; beside: open, filters, save, replace. The portal itself wasn't in between |
+| The dialog knows the window that asked | `foreignparent.cpp` | `chooser`, `wayland` | written | test "the asking window is known by its handle". X11 windows are ignored, as in the original |
+| A program's own choices in a dialog | not supported | not supported | the same | |
+| `org.freedesktop.FileManager1`: shows files and folders | `filemanager1.cpp` | `notify`, `app` | works, but | test "others have folders and files shown"; scene shown_for_others. It doesn't answer Introspect |
+| Notifications, whose click goes to their window | `notifications.cpp` | `notify` | works | test "a click reaches who sent the notification, once", against a stand-in |
+| Command line: a path, a URI, `chooser`, `preview`, `--help` | `main.cpp` | `main` | works | test "the command line is understood as the original does". Qt's own options, such as `-platform`, aren't known. More here: `--version`, `--renderer`, `--bench` |
+| Desktop files, portal and D-Bus services, icon | `share/`, `CMakeLists.txt` | `share/`, `pkgbuild/` | works | the same files byte for byte; the package's contents were looked at |
+
+## Plugins
+
+| Feature | In the original | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| Everything in `docs/plugins.md`: manifests, sections, marks, views, actions, targets, details, polling, translations | `plugins.cpp` | `manifest`, `plugins` | works | five tests in `manifest`, ten in `plugins`. `docs/plugins.md` is the original's, word for word |
+| What isn't run: files that others may change, links out of the folder, floods, commands that hang | `plugins.cpp` | `manifest`, `plugins`, `child` | works | tests "only a plugin's own files and the system's are run or drawn", "a command that floods is held to little memory", "a command runs in its plugin's folder, and ends whole" |
+| Dropbox, LocalSend, Tailscale, Transcode | `plugins/` | `share/folio/plugins` | written | the same files byte for byte; test "the plugins that come with Folio work", with stand-ins for the programs they call |
+
+## Looks and languages
+
+| Feature | In the original | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| Omarchy's colours, light and dark, followed live | `theme.cpp` | `theme`, `looks` | works | test "colours come from Omarchy's file"; beside with two themes; changed while running |
+| Text size and font, followed live | `theme.cpp` | `theme`, `looks`, `ink` | works | test "the size of text comes from the shell's settings"; beside at 12 and 18; changed while running. The fonts of the last start are used at first, and checked after the first frame |
+| Round corners as Hyprland has them | `theme.cpp` | `looks` | works | beside, with a stand-in that answers as Hyprland does: menus and dialogs. The original can't round pictures in software, so those were seen here only |
+| 50 catalogs of languages: texts, plurals, dates, numbers, digits; followed live | `translator.cpp`, `src/i18n` | `words`, `share/folio/i18n`, `formats` | works | the same catalogs byte for byte; tests in `words`; beside in Arabic, Persian, German and Japanese; changed while running. Of 406 sentences, 13 are never said here: the field's menu, and Qt's own errors and missing packages |
+| From the right to the left | `LayoutMirroring` | all that draws | works, but | test "read from the right, columns go on to the left"; beside in Arabic: list, columns, grid, menu. See the grid's badges above |
+| Scripts, ligatures, emoji, fonts that vary | Qt, HarfBuzz | `shaping`, `ligatures`, `ink` | works | beside with Arabic, Devanagari and Japanese names |
+| Screens with 1.5 pixels to the unit | Qt | `wayland`, `ink` | works | changed while running, in Sway |
+| **Names of controls for screen readers** | `Accessible` in seven QML files | | **missing** | by reading: nothing speaks AT-SPI here |
+| X11 | through Qt | | differs | Wayland only |
+
+## Differs on purpose
+
+- **Fingers.** In the original a tap opens the menu, and a swipe doesn't scroll a list. Here a tap opens or marks, a
+  swipe scrolls, and a finger that rests opens the menu; moving on from there drags.
+- **The first frame** is the finished window. The original keeps it empty for up to 150 ms and fades it in.
+- **A changed folder** is read again 250 ms after the first change, however many follow.
+- **Names in a drive's own trash** get their number at the end: `name.ext.2`.
+- **Two tmpfs mounts** are two drives, so files are copied between them.
+- **Locks** on settings are `flock` locks.
+- **What draws** can be chosen; see the README.
+
+### Safer than the original
+
+- Emptying the trash follows no links that a drive has in place of its trash folders or in them.
+- Deleting for good, and emptying, don't go into other drives mounted inside a folder.
+- Copying a folder into a second mount of itself stops, and doesn't go on for ever.
+- Restoring from a drive's trash ignores notes that lead out of that drive.
+- Links whose target isn't text stay as they are when they are moved.
+- Items called `@x` or `-C…` can be compressed; `bsdtar` took such names for orders.
+- Names as long as names can be can go to the trash and be duplicated.
+- Folders with names that aren't UTF-8 in them can be deleted.
+- Settings that couldn't be read whole are never written over.
+
+### Limits it shares with the original
+
+- A program that is killed during a copy leaves a part of the file under its final name.
+- FIFOs and devices are read like files when they are copied.
+- Names that aren't UTF-8 can't be worked with.
+- Ctrl pressed in the middle of a drag only counts if the compositor says so.
+
+## What nobody has seen
+
+Until someone tries it there, this is not known to work:
+
+- a third iPad, or any ARM device. The program for ARMv7 passed the tests in an emulated Cortex-A9, but for four
+  that the emulator can't run, and drew the same picture there, pixel by pixel, as on x86-64;
+- aarch64: only built and tested once GitHub does it;
+- a real GPU: OpenGL ES was Mesa's imitation;
+- fingers on a real screen;
+- Hyprland, its round corners, its rules for windows;
+- the real xdg-desktop-portal, UDisks, GVfs, Tailscale, Dropbox and LocalSend;
+- how fast any of it is on slow machines.
