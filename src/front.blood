@@ -432,6 +432,8 @@ priv fn Front.draw_side(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
     let area = f.scene.layers[foot].area(whole)
     for y in 0..steps { f.scene.layers[foot].fill(folio.scene.Area { x0: 0, y0: y, x1: area.x1, y1: y + 1 }, folio.theme.fade(k.theme.ground, (y + 1).to_f64() / steps.to_f64())) }
     f.scene.layers[foot].fill(folio.scene.Area { x0: 0, y0: steps, x1: area.x1, y1: area.y1 }, k.theme.ground)
+    // Between its buttons the drawer is still in the way of what is under it.
+    if f.form != .Wide { f.scene.layers[foot].hit(folio.scene.Area { x0: 0, y0: steps, x1: area.x1, y1: area.y1 }, 0) }
     f.scene.layers[foot].part()
     let size = k.tall(26.0)
     let n = some.len().to_f64()
@@ -974,7 +976,7 @@ priv fn Front.in_list(f: Front, i: u64, w: Which, x: f64, y: f64) -> Over {
 }
 /// Where in the window a button is that `under` answered.
 pub fn Front.box_of(f: Front, over: Over) -> folio.scene.Box {
-    let (n, what, which): (u64, u32, u32) = match over { .Side(a, b) => (f.side_layer(), a, b), .Foot(a) => (f.foot_layer(), a, 0), .Bar(i, a, b) => (layer(i, FRAME), a, b), .Banner(i, a, b) => (layer(i, FRAME), a, b), _ => return nowhere() }
+    let (n, what, which): (u64, u32, u32) = match over { .Side(a, b) => (f.side_layer(), a, b), .Foot(a) => (f.foot_layer(), a, 0), .Bar(i, a, b) => (layer(i, FRAME), a, b), .Banner(i, a, b) => (layer(i, FRAME), a, b), .Complete(n) => (COMPLETE, 1, n), _ => return nowhere() }
     let l = f.scene.layers[n]
     for h in l.hits {
         if h.what != what || h.which != which { continue }

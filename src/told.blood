@@ -35,7 +35,7 @@ pub fn front(f: folio.front.Front, k: folio.kit.Kit) -> Vec<folio.access.Thing> 
     // On a phone the places are all there is.
     if f.places { pop(f.pop, w, f.scene, folio.front.TOP, mut out); return out }
     let l = f.scene.layers[f.foot_layer()]
-    if l.shown { for h in l.hits { out.push(button("foot_${h.what}", folio.tips.words(f, w, .Foot(h.what)), place(l, h), shut)) } }
+    if l.shown { for h in l.hits { if h.what != 0 { out.push(button("foot_${h.what}", folio.tips.words(f, w, .Foot(h.what)), place(l, h), shut)) } } }
     for i in 0..f.halves.len() {
         let l = f.scene.layers[folio.front.layer(i, folio.front.FRAME)]
         if l.shown { for h in l.hits { bar(f, w, i, h, place(l, h), shut, free, mut out) } }
