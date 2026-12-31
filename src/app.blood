@@ -79,6 +79,8 @@ pub struct App {
     pub mounter: folio.mounter.Mounter = folio.mounter.Mounter.new(),
     pub notes: folio.notify.Desktop = folio.notify.Desktop.new(),
     pub plugins: Option<folio.plugins.Plugins> = .None,
+    /// Files that are dragged over one of the windows.
+    pub drag: folio.drag.Drag = folio.drag.Drag.new(),
 }
 
 pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, move places: folio.places.Places) -> App needs { folio.sys.Sys, std.sys.Env } {
@@ -184,15 +186,18 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     a.wins[i].dirty = moves
     a.wins[i].front.arrange(mut a.kit, mut a.desk, a.wins[i].wide.to_f64(), a.wins[i].high.to_f64(), a.wins[i].scale)
     a.wins[i].front.draw(mut a.kit, mut a.desk)
+    // What files are held over may have moved, or be something else.
+    if a.drag.window == a.wins[i].id { a.aim(i) }
     a.wins[i].show(mut a.kit.ink, mut a.gpu)
     if !a.kit.missing.is_empty() { let more = std.mem.replace(mut a.kit.missing, []); for m in move more { a.pictures.push(move m) } }
 }
 
 // ---- what happens to a window
 
-pub fn App.receive(mut a: App, i: u64) needs { folio.sys.Sys } {
+pub fn App.receive(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     a.wins[i].window.receive()
-    for e in std.mem.replace(mut a.wins[i].window.events, []) { a.event(i, e) }
+    for e in std.mem.replace(mut a.wins[i].window.events, []) { if !a.dragged(i, e) { a.event(i, e) } }
+    a.carry(i)
 }
 
 priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.Sys } {
@@ -236,6 +241,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
 /// What lies on top of a window takes what happens to it. Answers whether it did.
 priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { folio.sys.Sys } {
     if !a.wins[i].front.pop.is_open() { return false }
+    if a.wins[i].hand.rests() && (e is .TouchMove { .. } || e is .TouchUp { .. } || e is .TouchCancel) { return false }
     let whole = a.whole(i)
     let (x, y) = a.wins[i].window.mouse
     match e {
@@ -438,6 +444,7 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
     if a.fresh != 0 {
         if now >= a.fresh { a.fresh = 0; a.kit.fresh += 1; for i in 0..a.wins.len() { a.wins[i].dirty = true } } else { due = folio.front.soon(due, a.fresh) }
     }
+    due = folio.front.soon(due, a.tend_drag())
     for i in 0..a.wins.len() {
         if a.wins[i].held is .Some(h) {
             let at = h.at
@@ -461,6 +468,9 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
             due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.inside, now))
             for t in 0..a.wins[i].front.halves[h].pane.trail.len() { due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.trail[t], now)) }
         }
+        let (tip, changed) = folio.tips.tend(mut a.wins[i].front, a.kit.words, now)
+        if changed { a.wins[i].dirty = true }
+        due = folio.front.soon(due, tip)
         let own = a.wins[i].due(now)
         if own != 0 && own <= now { a.wins[i].dirty = true; own = now + 16 }
         due = folio.front.soon(due, own)

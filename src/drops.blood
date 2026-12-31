@@ -1,0 +1,101 @@
+/// Files that are dragged out of a window, over one, and dropped there.
+namespace folio.app
+
+/// Takes what happens to files that are dragged. Answers whether the event was about them.
+fn App.dragged(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { folio.sys.Sys } {
+    match e {
+        .DragOver { x, y } => {
+            if a.drag.window != a.wins[i].id { a.end_drag(); a.drag.window = a.wins[i].id }
+            a.drag.x = x
+            a.drag.y = y
+            a.aim(i)
+        },
+        .DragFiles { list } => if a.drag.window == a.wins[i].id { a.drag.files = folio.ops.parse_uri_list(list); a.drag.place = .Nowhere; a.drag.folder = ""; a.aim(i) },
+        .DragLeave => if a.drag.window == a.wins[i].id { a.end_drag() },
+        .Dropped => a.land(i),
+        .Held { shift, ctrl, .. } => {
+            a.drag.shift = shift
+            a.drag.ctrl = ctrl
+            if a.dragged_over() is .Some(n) { a.promise(n) }
+            return false
+        },
+        _ => return false,
+    }
+    true
+}
+/// The window that files are over.
+fn App.dragged_over(a: App) -> Option<u64> { if a.drag.window != 0 { for i in 0..a.wins.len() { if a.wins[i].id == a.drag.window { return .Some(i) } } }; .None }
+
+/// Looks what is under the files, and shows it.
+fn App.aim(mut a: App, i: u64) needs { folio.sys.Sys } {
+    if a.drag.look(a.wins[i].front, a.desk, a.kit.words, a.history.home) { a.promise(i) }
+}
+/// Shows what a drop would do, and tells it the files' program.
+fn App.promise(mut a: App, i: u64) needs { folio.sys.Sys } {
+    a.drag.show(mut a.wins[i].front)
+    a.wins[i].dirty = true
+    let half = folio.drag.half_at(a.wins[i].front, a.drag.place)
+    // What has to wait may never be done, and so nobody hears that files are gone.
+    let moves = folio.drag.is_trash(a.wins[i].front, a.drag.place) || !a.drag.folder.is_empty() && a.drag.action() == .Moves && a.is_idle(a.wins[i].front.halves[half].pane.id)
+    let told: u32 = if a.drag.takes { folio.drag.told(moves, a.wins[i].window.drag_allows()) } else { 0 }
+    if told != a.drag.told { a.drag.told = told; a.wins[i].window.accept_drag(told) }
+}
+/// Whether a pane's files can be worked on right away.
+priv fn App.is_idle(a: App, pane: u64) -> bool { for w in a.works { if w.pane == pane { return w.ops.at_rest() } }; true }
+
+/// The files went elsewhere.
+fn App.end_drag(mut a: App) {
+    let over = a.dragged_over()
+    a.drag.end()
+    if over is .Some(i) { a.drag.show(mut a.wins[i].front); a.wins[i].dirty = true }
+}
+
+/// The files were let go of.
+priv fn App.land(mut a: App, i: u64) needs { folio.sys.Sys } {
+    if a.drag.window != a.wins[i].id { a.wins[i].window.end_drop(false, false); return }
+    let files = a.drag.files.clone()
+    let (place, folder, takes, mode) = (a.drag.place, a.drag.folder.clone(), a.drag.takes, a.drag.mode())
+    let trash = folio.drag.is_trash(a.wins[i].front, place)
+    let half = folio.drag.half_at(a.wins[i].front, place)
+    let pane = a.wins[i].front.halves[half].pane.id
+    a.end_drag()
+    let done: Option<folio.ops.DropAction> = .None
+    if takes {
+        if place == .Pin { for p in files { a.places.pin(p) }; a.complain(pane); done = .Some(.Copies) }
+        else {
+            let w = a.work(pane)
+            if trash { a.works[w].ops.trash(mut a.history, files); done = .Some(.Moves) } else { done = a.works[w].ops.drop(mut a.history, files, folder, mode) }
+        }
+    }
+    a.wins[i].window.end_drop(done.is_some(), done == .Some(.Moves))
+}
+
+/// Opens the folder that files were held over for long enough. Answers when to come back, or 0.
+fn App.tend_drag(mut a: App) -> i64 needs { folio.sys.Sys } {
+    let .Some(i) = a.dragged_over() else { return 0 }
+    match a.drag.tick(a.desk.now) {
+        .Nothing => {},
+        .Blinks => { a.drag.show(mut a.wins[i].front); a.wins[i].dirty = true },
+        .Opens => {
+            a.wins[i].dirty = true
+            match a.drag.place {
+                .Item(h, _, _) => a.wins[i].front.halves[h].pane.open(mut a.desk, a.drag.folder),
+                .Side(n) => folio.hand.side_open(mut a.wins[i].front, mut a.desk, n),
+                _ => {},
+            }
+        },
+    }
+    a.drag.due(a.desk.now)
+}
+
+/// Has the window carry what the hand has taken up. The compositor has the pointer from then on.
+fn App.carry(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
+    let .Some((h, w, row)) = a.wins[i].hand.taken() else { return }
+    let files = folio.hand.carried(a.wins[i].front, h, w, row)
+    folio.hand.cancel(mut a.wins[i].front, mut a.wins[i].hand)
+    if files.is_empty() { return }
+    let p = folio.drag.picture(mut a.kit, mut a.gpu, a.wins[i].front, a.desk, h, w, row)
+    // Only to be copied: a program that would move them by itself might not know how to undo it.
+    let what = folio.wayland.Parcel { forms: [("text/uri-list", folio.ops.uri_list(files))] }
+    a.wins[i].window.start_drag(move what, folio.wayland.COPY, p.size, p.pixels, p.hold, a.wins[i].front.scene.scale)
+}

@@ -38,6 +38,9 @@ priv fn is_symbol(kind: folio.mime.Kind) -> bool { match kind { .Archive | .Spre
 /// Whether a file's text can be shown as a page.
 pub fn reads_as_text(kind: folio.mime.Kind, mime: str) -> bool { kind == .Text || kind == .Code || mime.starts_with("text/") }
 
+/// Where the picture is in the cell of a tile.
+pub fn art(g: folio.pane.Grid, cell: folio.scene.Box) -> folio.scene.Box { folio.scene.box(cell.x + ((g.wide - 128.0 * g.zoom) / 2.0).floor(), cell.y + 18.0, 128.0 * g.zoom, 92.0 * g.zoom) }
+
 /// Draws the lines `from` to `end` of a grid of tiles.
 pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, look: folio.rows.Look, g: folio.pane.Grid, wide: f64, base: u64, from: u64, end: u64) needs { folio.sys.Sys } {
     let t = k.theme.clone()
@@ -46,8 +49,6 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
     let whole = folio.scene.box(0.0, 0.0, wide, 1.0e6)
     let small = k.style(12.0, 0)
     let line = k.ink.line_height(small.size)
-    let art_w = 128.0 * z
-    let art_h = 92.0 * z
     for i in from * n..std.num.min(end * n, f.count()) {
         let at = i.to_i64()
         let r = f.row(i)
@@ -57,7 +58,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
             cut: !look.cut.is_empty() && look.cut.contains(f.path_of(i)),
         }
         l.part()
-        let b = folio.scene.box(cell.x + ((g.wide - art_w) / 2.0).floor(), cell.y + 18.0, art_w, art_h)
+        let b = art(g, cell)
         if r.kind == folio.listing.FOLDER { folder(mut l, mut k, b, z, mood) }
         else if f.item(i) is .Some(item) {
             let color = if mood.on { t.accent } else if mood.hover { if t.bright == t.ink { folio.theme.over(t.ink, t.accent, 0.35) } else { t.bright } } else { t.ink }
@@ -69,7 +70,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
         // The name on one line or two, then its size and date.
         let x = cell.x + 14.0
         let w = cell.w - 28.0
-        let y = b.y + art_h + 12.0
+        let y = b.y + b.h + 12.0
         let st = folio.ink.Style { size: small.size, color: if mood.cut { t.second } else if mood.on { t.accent } else { t.ink } }
         let name = f.name(i)
         let used: f64 = 1.0

@@ -96,7 +96,7 @@ priv const LATE_NAMES: str = "eglGetPlatformDisplayEXT eglCreateImageKHR eglDest
 priv const GBM_NAMES: str = "gbm_create_device gbm_device_destroy gbm_bo_create gbm_bo_destroy gbm_bo_get_fd gbm_bo_get_stride gbm_bo_get_modifier"
 /// Only where the library has them.
 priv const GBM_MORE: str = "gbm_bo_create_with_modifiers2 gbm_bo_create_with_modifiers gbm_bo_get_plane_count gbm_bo_get_stride_for_plane gbm_bo_get_offset gbm_bo_get_fd_for_plane"
-priv const GL_NAMES: str = "glCreateShader glShaderSource glCompileShader glGetShaderiv glCreateProgram glAttachShader glBindAttribLocation glLinkProgram glGetProgramiv glUseProgram glGetUniformLocation glUniform2fv glUniform4fv glGenTextures glBindTexture glTexParameteri glTexImage2D glTexSubImage2D glPixelStorei glGenBuffers glBindBuffer glBufferData glVertexAttribPointer glEnableVertexAttribArray glDrawElements glDeleteTextures glDeleteBuffers glScissor glBufferSubData glGenFramebuffers glBindFramebuffer glFramebufferRenderbuffer glCheckFramebufferStatus glGenRenderbuffers glBindRenderbuffer glDeleteRenderbuffers glDeleteFramebuffers glViewport glEnable glDisable glBlendFunc glFlush glFinish glGetString glRenderbufferStorage glReadPixels glClear glClearColor glGetError"
+priv const GL_NAMES: str = "glCreateShader glShaderSource glCompileShader glGetShaderiv glCreateProgram glAttachShader glBindAttribLocation glLinkProgram glGetProgramiv glUseProgram glGetUniformLocation glUniform2fv glUniform4fv glGenTextures glBindTexture glTexParameteri glTexImage2D glTexSubImage2D glPixelStorei glGenBuffers glBindBuffer glBufferData glVertexAttribPointer glEnableVertexAttribArray glDrawElements glDeleteTextures glDeleteBuffers glScissor glBufferSubData glGenFramebuffers glBindFramebuffer glFramebufferRenderbuffer glFramebufferTexture2D glCheckFramebufferStatus glGenRenderbuffers glBindRenderbuffer glDeleteRenderbuffers glDeleteFramebuffers glViewport glEnable glDisable glBlendFunc glFlush glFinish glGetString glRenderbufferStorage glReadPixels glClear glClearColor glGetError"
 
 /// One piece of memory of a buffer, as the compositor wants to hear of it.
 @derive(Copy)
@@ -609,6 +609,19 @@ pub fn Gpu.pixels(g: Gpu, t: Target, w: i32, h: i32) -> std.bytes.Bytes needs { 
     let _ = g.do("glBindFramebuffer", FRAMEBUFFER, t.frame.to_u64())
     let _ = Gl.read_c(g.fp("glReadPixels"), 0, 0, w, h, RGBA, BYTE, mut out.slice_mut(0, bytes))
     out
+}
+
+/// Fetches a picture that only the driver has any more, for when it is drawn without that.
+pub fn Gpu.recall(g: Gpu, n: u32, mut all: folio.pictures.Pictures) needs { folio.sys.Sys, Gl } {
+    let i = n.to_u64()
+    if i >= g.pictures.len() || g.pictures[i].texture == 0 || g.pictures[i].shared || !all.list[i].pixels.is_empty() { return }
+    let t = Target {}
+    let _ = Gl.name_c(g.fp("glGenFramebuffers"), 1, mut t.frame)
+    let _ = g.do("glBindFramebuffer", FRAMEBUFFER, t.frame.to_u64())
+    let _ = g.do("glFramebufferTexture2D", FRAMEBUFFER, 0x8CE0, TEXTURE.to_u64(), g.pictures[i].texture.to_u64())
+    let bytes = g.pixels(t, all.list[i].w, all.list[i].h)
+    let _ = Gl.name_c(g.fp("glDeleteFramebuffers"), 1, mut t.frame)
+    for k in 0..bytes.len() / 4 { all.list[i].pixels.push(std.bytes.load_u32_le(bytes.view_of(), k * 4)) }
 }
 
 /// One part of a colour, from 0 to 1.

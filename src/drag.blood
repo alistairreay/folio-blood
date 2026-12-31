@@ -1,0 +1,220 @@
+/// Files that are dragged: where in a window they would go, how that is shown, when a folder springs
+/// open under them, and what hangs at the pointer when they come from one of our windows.
+namespace folio.drag
+
+/// What takes files: a folder in a list, the folder a list shows, one on the way to it, a row of the
+/// sidebar, and the box there that pins them.
+@derive(Copy, Eq)
+pub enum Place { Nowhere, Item(u64, folio.front.Which, i64), List(u64, folio.front.Which), Crumb(u64, u32), Side(u64), Pin }
+
+/// There is one pointer, so there is one of these for all windows.
+pub struct Drag {
+    /// The number of the window the files are over, or 0.
+    pub window: u32 = 0,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    /// Which they are. Their program needs a moment to say so.
+    pub files: Vec<str> = [],
+    /// Where they are, and whether they can go there. The folder is empty for the trash and for pins.
+    pub place: Place = .Nowhere,
+    pub folder: str = "",
+    pub takes: bool = false,
+    /// Over the sidebar, wherever on it.
+    pub aside: bool = false,
+    /// What a drop would do without keys. It is worked out once for each folder.
+    pub unkeyed: folio.ops.DropAction = .Copies,
+    /// Since when they are over a folder that opens, or 0, and whether its light is on.
+    pub since: i64 = 0,
+    pub lit: bool = true,
+    /// What their program was told would be done with them.
+    pub told: u32 = 0,
+    // The keys that choose what a drop does, whichever window was told last.
+    pub ctrl: bool = false,
+    pub shift: bool = false,
+}
+pub fn Drag.new() -> Drag { Drag {} }
+
+/// The drag is over, or somewhere else. The keys are still held.
+pub fn Drag.end(mut d: Drag) { d = Drag { ctrl: d.ctrl, shift: d.shift } }
+pub fn Drag.mode(d: Drag) -> folio.ops.Mode { folio.ops.drop_mode(d.ctrl, d.shift) }
+/// What a drop here would do, for folders.
+pub fn Drag.action(d: Drag) -> folio.ops.DropAction { match d.mode() { .Copy => .Copies, .Move => .Moves, _ => d.unkeyed } }
+
+// ---- where
+
+/// What takes files where a window has `over`.
+priv fn find(f: folio.front.Front, over: folio.front.Over, x: f64, y: f64) -> Place {
+    match over {
+        // Nothing is chosen there while the pane has a question.
+        .Side(_, _) if f.pop.is_open() => .Nowhere,
+        .Side(folio.side.PIN_HERE, _) => .Pin,
+        .Side(what, n) if what != 0 && what != folio.side.HOME => .Side(n.to_u64()),
+        // The last one is the folder that is shown.
+        .Bar(i, folio.bar.CRUMB, n) if n + 1 < f.halves[i].bar.crumbs => .Crumb(i, n),
+        .File(i, w, _, _) | .Empty(i, w) | .Slider(i, w) => in_list(f, i, w, x, y),
+        _ => .Nowhere,
+    }
+}
+/// A folder takes what is dropped anywhere in its row or its tile's cell; the rest is the list's.
+priv fn in_list(f: folio.front.Front, i: u64, w: folio.front.Which, x: f64, y: f64) -> Place {
+    let c = f.column(i, w)
+    if !c.box.has(x, y) || c.folder.path.is_empty() { return .Nowhere }
+    let row = f.row_at(i, w, x - c.box.x, y - c.box.y + c.scroll.at, true)
+    if row >= 0 && c.folder.is_dir(row.to_u64()) { .Item(i, w, row) } else { .List(i, w) }
+}
+/// The folder of a place; none for the trash, which takes files in its own way.
+pub fn folder_at(f: folio.front.Front, d: folio.desk.Desk, w: folio.words.Words, p: Place) -> str {
+    match p {
+        .Item(i, w, row) => f.column(i, w).folder.path_of(row.to_u64()),
+        .List(i, w) => f.column(i, w).folder.path.clone(),
+        .Crumb(i, n) => { let all = d.crumbs(w, f.halves[i].pane.path()); if n.to_u64() < all.len() { all[n.to_u64()].path.clone() } else { "" } },
+        .Side(n) => f.side.rows[n].takes.clone(),
+        _ => "",
+    }
+}
+/// The half whose pane does the work, and says what it would be.
+pub fn half_at(f: folio.front.Front, p: Place) -> u64 { match p { .Item(i, _, _) => i, .List(i, _) => i, .Crumb(i, _) => i, _ => f.active } }
+pub fn is_trash(f: folio.front.Front, p: Place) -> bool { if p is .Side(n) { f.side.rows[n].trash } else { false } }
+
+/// Looks what the files are over now, at the place that was heard last: a list may have moved, or be
+/// another one. Answers whether that is something else than before.
+pub fn Drag.look(mut d: Drag, f: folio.front.Front, desk: folio.desk.Desk, w: folio.words.Words, home: folio.ops.Home) -> bool needs { folio.sys.Sys } {
+    let over = f.under(d.x, d.y)
+    let place = find(f, over, d.x, d.y)
+    let folder = folder_at(f, desk, w, place)
+    let aside = match over { .Side(_, _) => true, .Foot(_) => true, _ => false }
+    if place == d.place && folder == d.folder && aside == d.aside { return false }
+    // A folder that only moved goes on with what it had begun, and isn't opened again.
+    let same = d.takes && folder == d.folder && springs(place) && springs(d.place)
+    if folder != d.folder || place == .Nowhere || d.place == .Nowhere || folder.is_empty() {
+        d.takes = !d.files.is_empty() && (if folder.is_empty() { place == .Pin || is_trash(f, place) } else { folio.ops.can_drop(home, d.files, folder) })
+        if d.takes && !folder.is_empty() { d.unkeyed = folio.ops.drop_action(d.files, folder, .Drop) }
+    }
+    if !same { d.since = if d.takes && !folder.is_empty() && springs(place) { desk.now } else { 0 }; d.lit = true }
+    d.place = place
+    d.folder = folder
+    d.aside = aside
+    true
+}
+/// A folder on the way to the one shown is a place to drop something, not one to look into.
+priv fn springs(p: Place) -> bool { match p { .Item(_, _, _) => true, .Side(_) => true, _ => false } }
+
+/// What the files' program is told would be done with them. One that lets them only be moved hears
+/// of that; when they are dropped and weren't moved, it hears that nothing was done.
+pub fn told(moves: bool, allowed: u32) -> u32 {
+    if allowed == folio.wayland.MOVE || moves && allowed & folio.wayland.MOVE != 0 { folio.wayland.MOVE } else { folio.wayland.COPY }
+}
+
+/// Lights up what would take the files, and says what a drop would do. Without a drag over the
+/// window it clears all that.
+pub fn Drag.show(d: Drag, mut f: folio.front.Front) {
+    let at: Place = if d.takes && d.lit { d.place } else { .Nowhere }
+    let hint = if d.takes && !d.folder.is_empty() { folio.ops.drop_hint(d.action(), d.folder) } else { folio.words.nothing() }
+    let half = half_at(f, d.place)
+    for i in 0..f.halves.len() {
+        f.halves[i].pane.here.drop = -1
+        f.halves[i].pane.inside.drop = -1
+        for t in 0..f.halves[i].pane.trail.len() { f.halves[i].pane.trail[t].drop = -1 }
+        f.halves[i].drop_in = .None
+        f.halves[i].hint = if i == half { hint.clone() } else { folio.words.nothing() }
+        let crumb: i64 = if at is .Crumb(h, n) { if h == i { n.to_i64() } else { -1 } } else { -1 }
+        if crumb != f.halves[i].crumb_drop { f.halves[i].crumb_drop = crumb; f.touch() }
+    }
+    match at {
+        .Item(i, .Here, row) => f.halves[i].pane.here.drop = row,
+        .Item(i, .Inside, row) => f.halves[i].pane.inside.drop = row,
+        .Item(i, .Trail(t), row) => f.halves[i].pane.trail[t].drop = row,
+        .List(i, w) => f.halves[i].drop_in = .Some(w),
+        _ => {},
+    }
+    let row: i64 = if at is .Side(n) { n.to_i64() } else { -1 }
+    if f.side.drop != row || f.side.drop_pin != (at == .Pin) || f.side.dragging != d.aside {
+        f.side.drop = row
+        f.side.drop_pin = at == .Pin
+        f.side.dragging = d.aside
+        f.touch()
+    }
+}
+
+// ---- springing open
+
+/// A folder's light goes out twice before it opens, to say that it is about to.
+priv const RESTS: i64 = 700
+priv const BLINK: i64 = 75
+priv const OPENS: i64 = RESTS + 4 * BLINK
+priv fn is_lit(age: i64) -> bool { age < RESTS || age >= OPENS || (age - RESTS) / BLINK % 2 == 1 }
+
+@derive(Copy, Eq)
+pub enum News { Nothing, Blinks, Opens }
+/// Goes on with the folder under the files.
+pub fn Drag.tick(mut d: Drag, now: i64) -> News {
+    if d.since == 0 { return .Nothing }
+    let age = now - d.since
+    if age >= OPENS { d.since = 0; d.lit = true; return .Opens }
+    if is_lit(age) == d.lit { return .Nothing }
+    d.lit = !d.lit
+    .Blinks
+}
+/// When `tick` is due, or 0.
+pub fn Drag.due(d: Drag, now: i64) -> i64 {
+    if d.since == 0 { return 0 }
+    let age = now - d.since
+    d.since + (if age < RESTS { RESTS } else { RESTS + ((age - RESTS) / BLINK + 1) * BLINK })
+}
+
+// ---- what hangs at the pointer
+
+/// In the screen's pixels, but for where it is held.
+pub struct Picture { pub size: (i32, i32), pub pixels: Vec<u32>, pub hold: (i32, i32) }
+
+/// A list's whole row, held at its beginning, or a tile's picture, held in the middle.
+pub fn picture(mut k: folio.kit.Kit, mut gpu: Option<folio.gpu.Gpu>, f: folio.front.Front, d: folio.desk.Desk, i: u64, w: folio.front.Which, row: i64) -> Picture needs { folio.sys.Sys, folio.gpu.Gl } {
+    let c = f.column(i, w)
+    let g = f.halves[i].pane.grid
+    let grid = f.halves[i].pane.mode == .Grid
+    let wide = c.box.w
+    let line = (row / g.columns).to_u64()
+    let look = f.look_of(k, d, i, w, row)
+    let whole = folio.scene.box(0.0, 0.0, wide, g.high)
+    let own = if grid { folio.tiles.art(g, k.side(folio.scene.box((row % g.columns).to_f64() * g.wide, 0.0, g.wide, g.high), whole)) } else { whole }
+    let s = folio.scene.Scene.new(1)
+    s.scale = f.scene.scale
+    let area = s.layers[0].area(own)
+    // Drawn on black and on white: how much that differs is how much shows through.
+    let on: Vec<Vec<u32>> = []
+    let ground = k.theme.ground
+    for page in [0xff000000u32, 0xffffffffu32] {
+        k.theme.ground = page
+        s.page = page
+        s.layers[0].begin(s.scale)
+        area = s.layers[0].area(own)
+        s.layers[0].box = area
+        if grid { folio.tiles.draw(mut s.layers[0], mut k, c.folder, look, g, wide, line, line, line + 1) }
+        else { folio.rows.draw(mut s.layers[0], mut k, c.folder, look, wide, line, line, line + 1) }
+        let fetched = fetch(s.layers[0], mut k.ink.pictures, mut gpu)
+        let out: Vec<u32> = []
+        folio.soft.paint(s, k.ink, area, mut out)
+        for n in fetched { k.ink.pictures.list[n.to_u64()].pixels = [] }
+        on.push(move out)
+    }
+    k.theme.ground = ground
+    let pixels: Vec<u32> = Vec.with_capacity(on[0].len())
+    for n in 0..on[0].len() { pixels.push(between(on[0][n], on[1][n])) }
+    let hold: (f64, f64) = if grid { (own.w / 2.0, own.h / 2.0) } else if k.words.mirrored { (own.w, 0.0) } else { (0.0, 0.0) }
+    Picture { size: (area.wide(), area.high()), pixels: move pixels, hold: ((hold.0 + 0.5).to_i32(), (hold.1 + 0.5).to_i32()) }
+}
+/// Gets back the pixels of those pictures in a layer that only the graphics processor has.
+priv fn fetch(l: folio.scene.Layer, mut all: folio.pictures.Pictures, mut gpu: Option<folio.gpu.Gpu>) -> Vec<u32> needs { folio.sys.Sys, folio.gpu.Gl } {
+    let out: Vec<u32> = []
+    let .Some(g) = std.mem.replace(mut gpu, .None) else { return out }
+    for t in l.shots { if all.list[t.picture.to_u64()].pixels.is_empty() { g.recall(t.picture, mut all); out.push(t.picture) } }
+    gpu = .Some(g)
+    out
+}
+/// The pixel that looks like `black` on black and like `white` on white, multiplied by its alpha.
+priv fn between(black: u32, white: u32) -> u32 {
+    let through: u32 = 0
+    for shift in [0u32, 8u32, 16u32] { through = std.num.max(through, std.num.max(white >> shift & 255, black >> shift & 255) - (black >> shift & 255)) }
+    let alpha = 255 - through
+    alpha << 24 | std.num.min(black >> 16 & 255, alpha) << 16 | std.num.min(black >> 8 & 255, alpha) << 8 | std.num.min(black & 255, alpha)
+}

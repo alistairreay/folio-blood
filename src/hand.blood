@@ -8,6 +8,8 @@ enum Doing {
     Nothing,
     /// It may become a click, or something else when it moves.
     Waiting,
+    /// A finger has rested, and the menu is there. It can still drag the file away.
+    Resting,
     /// Draws a frame around files.
     Band,
     Slider,
@@ -17,7 +19,7 @@ enum Doing {
     Marking,
     /// Moves a pin.
     Pin,
-    /// Files are dragged; the window's drag goes on without it.
+    /// Files are to be dragged. The window begins with that, and goes on without the hand.
     Carrying,
 }
 
@@ -54,8 +56,6 @@ pub struct Hand {
     anchor: Option<(f64, f64)> = .None,
     /// Turned with Control and not used yet, in 120ths.
     turned: f64 = 0.0,
-    /// The files that are to be dragged, for the window to begin with.
-    pub carries: Vec<str> = [],
 }
 pub fn Hand.new() -> Hand { Hand {} }
 
@@ -110,12 +110,7 @@ priv fn drag(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
     match h.doing {
         .Waiting => match h.over {
             .Empty(i, w) if far >= 6.0 && begins_band(f, i, w) => { h.doing = .Band; band(mut f, h, i, w) },
-            .File(i, w, row, _) if far >= FAR => {
-                let folder = f.column(i, w).folder
-                if row.to_u64() >= folder.count() || folder.item(row.to_u64()).is_some() { return }
-                h.carries = if folder.is_selected(row) && folder.selected > 1 { folder.selection() } else { [folder.path_of(row.to_u64())] }
-                h.doing = .Carrying
-            },
+            .File(_, _, _, _) if far >= FAR => h.doing = .Carrying,
             .Side(folio.side.ROW, n) if far >= FAR => {
                 let pins: u64 = 0
                 for r in f.side.rows { if r.sort == .Pin { pins += 1 } }
@@ -134,6 +129,17 @@ priv fn drag(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
         },
         _ => {},
     }
+}
+/// The row whose file is to be dragged, for the window to begin with.
+pub fn Hand.taken(h: Hand) -> Option<(u64, folio.front.Which, i64)> { if h.doing == .Carrying { if h.over is .File(i, w, row, _) { return .Some((i, w, row)) } }; .None }
+/// Whether that finger has opened a menu, and is still there.
+pub fn Hand.rests(h: Hand) -> bool { h.doing == .Resting }
+/// What goes along with a row that is dragged: everything that is selected, if it is.
+pub fn carried(f: folio.front.Front, i: u64, w: folio.front.Which, row: i64) -> Vec<str> {
+    let folder = f.column(i, w).folder
+    // What a plugin lists is no file.
+    if row.to_u64() >= folder.count() || folder.item(row.to_u64()).is_some() { return [] }
+    if folder.is_selected(row) && folder.selected > 1 { folder.selection() } else { [folder.path_of(row.to_u64())] }
 }
 priv fn begins_band(f: folio.front.Front, i: u64, w: folio.front.Which) -> bool { w == .Here || w == .Inside }
 
@@ -278,7 +284,7 @@ pub fn release(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut 
     }
     look(mut f, h.x, h.y)
 }
-/// Files are on their way to somewhere, or a gesture was taken over.
+/// A gesture was taken over, or files are on their way.
 pub fn cancel(mut f: folio.front.Front, mut h: Hand) {
     if h.over is .Slider(i, w) { hold(mut f, i, w, false) }
     for i in 0..f.halves.len() { f.halves[i].band = .None }
@@ -404,7 +410,7 @@ priv fn side_click(mut f: folio.front.Front, mut d: folio.desk.Desk, what: u32, 
     }
 }
 /// Goes to the place of a row of the sidebar.
-priv fn side_open(mut f: folio.front.Front, mut d: folio.desk.Desk, n: u64) needs { folio.sys.Sys } {
+pub fn side_open(mut f: folio.front.Front, mut d: folio.desk.Desk, n: u64) needs { folio.sys.Sys } {
     let r = f.side.rows[n].clone()
     if !r.volume.is_empty() { d.wants.push(.Do(number(f), .MountDrive { volume: r.volume.clone(), identity: r.identity.clone(), key: r.key.clone() })) }
     else if r.sort == .Plugin && !r.id.is_empty() { f.halves[f.active].pane.open(mut d, r.path) }
@@ -527,6 +533,10 @@ pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, m
     if id != h.finger || h.doing == .Nothing { return }
     let (dx, dy) = (x - h.x, y - h.y)
     if h.doing == .Rolling { h.x = x; h.y = y; roll(mut f, h.rolls, if h.rolls is .Across(_) { 0.0 - dx } else { 0.0 - dy }, at, d.now); return }
+    if h.doing == .Resting {
+        if (x - h.x0).abs() + (y - h.y0).abs() >= FAR && h.over is .File(_, _, _, _) { f.pop.close(); h.doing = .Carrying }
+        return
+    }
     if h.doing == .Waiting {
         if (x - h.x0).abs() + (y - h.y0).abs() < 8.0 { return }
         let sideways = (x - h.x0).abs() > (y - h.y0).abs()
@@ -560,7 +570,7 @@ pub fn tick(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, seen:
         if f.halves[i].pane.inside.scroll.tick(seen) { on = true; f.halves[i].pane.inside.bar_until = d.now + SHOWS }
         for t in 0..f.halves[i].pane.trail.len() { if f.halves[i].pane.trail[t].scroll.tick(seen) { on = true; f.halves[i].pane.trail[t].bar_until = d.now + SHOWS } }
     }
-    if h.doing == .Waiting && h.finger >= 0 && d.now - h.since >= REST { h.doing = .Nothing; h.finger = -1; menu(mut f, mut h, mut d, h.x, h.y) }
+    if h.doing == .Waiting && h.finger >= 0 && d.now - h.since >= REST { h.doing = .Resting; menu(mut f, mut h, mut d, h.x, h.y) }
     on
 }
 /// When `tick` is due though nothing moves, or 0; and scroll bars that have shown long enough go.
