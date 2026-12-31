@@ -102,9 +102,9 @@ priv fn Letters.count(mut l: Letters) {
 }
 
 /// The place between characters that is closest to a point: how many come before it. Nothing when
-/// no text is near.
-pub fn Letters.at(l: Letters, x: f64, y: f64) -> Option<u64> {
-    let best = 16.0 * 16.0
+/// no text is as near as `near` points.
+pub fn Letters.at(l: Letters, x: f64, y: f64, near: f64 = 16.0) -> Option<u64> {
+    let best = near * near
     let out: Option<u64> = .None
     for i in 0..l.boxes.len() {
         let b = l.boxes[i]

@@ -19,14 +19,13 @@ priv fn slot(half: u64, n: u64) -> u64 { layer(half, n * SLOT) }
 priv fn leave(mut layers: Vec<folio.scene.Layer>, at: u64) { for n in at..at + SLOT { layers[n].empty() } }
 
 /// Draws what is to be seen of a list and isn't there yet, and moves everything where it belongs.
-/// `fresh` says that its layers belonged to another one.
-priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, mut c: folio.pane.Column, g: folio.pane.Grid, mode: folio.pane.Mode, view: folio.scene.Box, move look: folio.rows.Look, epoch: u64, fresh: bool, scale: f64) needs { folio.sys.Sys } {
-    let line = mode == .Columns
+/// `fresh` says that its layers belonged to another one, `line` that one parts it from the next.
+priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, mut c: folio.pane.Column, g: folio.pane.Grid, mode: folio.pane.Mode, view: folio.scene.Box, move look: folio.rows.Look, epoch: u64, fresh: bool, line: bool, scale: f64) needs { folio.sys.Sys } {
     if fresh { c.blocks = Vec.filled(BLOCKS, folio.pane.Block {}); c.ground = 0; c.bar_drawn = 0 }
     look.tree = mode == .List && c.folder.expandable()
     look.drop = c.drop
 
-    let whole = stir(stir(epoch, (c.box.w * scale).to_u64()), (c.box.h * scale).to_u64()) | 1
+    let whole = stir(stir(epoch, (c.box.w * scale).to_u64()), (c.box.h * scale).to_u64() * 2 + (if line { 1 } else { 0 })) | 1
     if c.ground != whole { c.ground = whole; ground(mut layers[at + GROUND], k, c.box, line, scale) }
     let beside: f64 = if line { 1.0 } else { 0.0 }
     let clip = folio.scene.box(c.box.x - (if k.words.mirrored { beside } else { 0.0f64 }), c.box.y, c.box.w + beside, c.box.h)

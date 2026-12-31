@@ -26,7 +26,7 @@ highest in brackets.
 | A frame has contents | The same, until the first picture with half or more of the contrast of the finished window | Which frame that is, is looked up once with `grim`, and the number is used for every start. In a program that fades in it can be one frame off |
 | Stands still | Until the last frame before half a second without any | Something that blinks or spins never stands still |
 | Files not in memory | Contents again, after Linux was asked to forget the files the program maps | Files that are read and not mapped, or that others have in use, stay. Only a restart is a true first start |
-| Memory written by it | What it made itself and nobody can share or drop, with what was swapped out | The best number to compare: it is the same whatever else runs. Files are missing |
+| Memory written by it | What it made itself and nobody can share or drop, with what was swapped out | The best number to compare: it is the same whatever else runs. Files and the window's own pictures are missing |
 | All that only it uses | The same, and the parts of files in memory that no other program has open. What would be free again if the program ended | Depends on what else runs: with a second Qt program open, a Qt program seems to need a third of it. And Linux can drop files when memory is short |
 | With its share of the rest | The same, and of what several use an equal part each | Depends on what else runs, too. On a desktop whose shell uses Qt a Qt program looks smaller than on one without |
 | Files in memory | How much of the program, its libraries, fonts and caches is in memory, shared or not | Read ahead by Linux, so more than was needed |
@@ -39,8 +39,9 @@ highest in brackets.
 | Program, stripped | Size of the executable without symbols | What is built into one program, another has in libraries: read both lines together |
 | Libraries only it uses | Those in memory at the end that no other measured program has, without the C and C++ libraries | Libraries that are opened only for a PDF or a film are missing, and so are files that belong to the package: pictures, translations, QML |
 
-The memory for the window's own pictures is shared with the compositor, so half of it is in the third
-number only. With a graphics driver it is in none, nor is anything else the driver keeps for the program.
+The memory for the window's own pictures is shared with the compositor: half of it is in the third number,
+and all of it in the second when the compositor isn't looking at it at that moment. With a graphics driver it
+is in none, nor is much else that the driver keeps for the program.
 The line "drawn by" tells which of the two it was. Drivers that only imitate a graphics processor
 (llvmpipe) show as "by the processor". Programs tidy up when they have nothing to do, so memory is read
 two to three seconds after the window stands still; what it was before is in "most at any time".
@@ -49,8 +50,9 @@ two to three seconds after the window stands still; what it was before is in "mo
 
 - **Same view, same text size, same window size.** Look at the pictures of `--shots DIR`. Both programs
   read `[font] base-size` from `~/.config/omarchy/shell.toml`.
-- **What one of them doesn't do yet costs nothing.** In the column view the original shows a preview of the
-  chosen file. As long as another program leaves that place empty, use the list view for all of them.
+- **What one of them doesn't do yet costs nothing.** In the column view the original shows the chosen
+  file beside the list, and the folders above. As long as another program leaves that place empty, use the
+  list view: press Ctrl+2 once and close the window. Both programs keep the view in `~/.config/folio/folio.conf`.
 - **The original waits on purpose.** Its first frames are empty: it shows its contents when the
   compositor has settled the window's size, or after 150 ms, and fades them in for 100 ms. Hyprland
   settles the size soon, sway doesn't change it. So neither "first frame" nor "contents" alone tells how

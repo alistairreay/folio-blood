@@ -91,6 +91,11 @@ pub struct App {
     pub mounter: folio.mounter.Mounter = folio.mounter.Mounter.new(),
     pub notes: folio.notify.Desktop = folio.notify.Desktop.new(),
     pub plugins: Option<folio.plugins.Plugins> = .None,
+    // Files that are looked at closely: what is being read about them, large pictures that are being
+    // made, and the previews of the panes.
+    readings: Vec<Reading> = [],
+    large: Vec<(u64, str)> = [],
+    pub previews: folio.follow.Previews,
     /// Files that are dragged over one of the windows.
     pub drag: folio.drag.Drag = folio.drag.Drag.new(),
     pub service: Service = .None,
@@ -107,7 +112,7 @@ pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, mo
     desk.machines = folio.mounter.root()
     let home = folio.ops.Home { trash: folio.ops.home_trash(desk.data) }
     desk.trashes = .Some(home.clone())
-    let a = App { desk, looks, session: session.clone(), places, drives: folio.drives.Drives.new(session.home), eyes: folio.sys.inotify(), history: folio.ops.History.new(home), apps: folio.apps.Apps.new("en") }
+    let a = App { desk, looks, session: session.clone(), places, drives: folio.drives.Drives.new(session.home), eyes: folio.sys.inotify(), history: folio.ops.History.new(home), apps: folio.apps.Apps.new("en"), previews: folio.follow.Previews.new() }
     a.kit.home = session.home.clone()
     a
 }
@@ -167,7 +172,6 @@ fn App.show_in(mut a: App, mut f: folio.front.Front, path: str, within: bool) ne
         return
     }
     if folio.text.name_of(path).starts_with(".") { f.halves[0].pane.set_hidden(mut a.desk, true) }
-    f.halves[0].pane.begin_at(folio.text.parent_of(path))
     f.halves[0].pane.show(mut a.desk, path)
 }
 
@@ -309,7 +313,7 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
     match e {
         .Motion { x, y } => {
             folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand)
-            a.wins[i].front.top_motion(mut a.kit, x, y, whole)
+            a.wins[i].front.top_motion(mut a.kit, x, y, a.desk.now)
             a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
         },
         .Button { button, down, x, y } => {
@@ -335,7 +339,7 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             // A finger scrolls what is too long, and else points.
             if a.wins[i].front.pop.menu.is_none() { a.wins[i].front.pop.wheel(a.wins[i].touched - y, 0, at, 0.0) }
             a.wins[i].touched = y
-            a.wins[i].front.top_motion(mut a.kit, x, y, whole)
+            a.wins[i].front.top_motion(mut a.kit, x, y, a.desk.now)
         },
         .TouchUp { id, at } => if id == a.wins[i].finger {
             a.wins[i].finger = -1
@@ -398,6 +402,7 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
                 for t in 0..a.wins[i].front.halves[h].pane.trail.len() { collect(mut a.desk, mut a.wins[i].front.halves[h].pane.trail[t]) }
             }
         }
+        a.look_closely(mut j)
         a.settle(mut j)
         a.settle_dialogs()
         if a.desk.wants.is_empty() { break }
@@ -475,12 +480,20 @@ pub fn App.deliver(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys } {
         match move answer {
             .Pictured(key, image) => {
                 a.making -= 1
+                if a.large.find_index({ l => l.0 == ticket }) is .Some(n) {
+                    let _ = a.large.try_remove(n)
+                    // One that was stopped is not one that can't be had.
+                    if !a.is_wanted(key) && image.is_empty() { a.kit.unasked(key); continue }
+                }
+                for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() { if a.wins[i].front.halves[h].details.came(key) { a.wins[i].dirty = true } } }
                 if !image.is_empty() && a.fresh == 0 { a.fresh = a.desk.now + SOON }
                 a.kit.pictured(key, move image)
             },
             .Drove(answer) => { a.drives.done(move answer); a.written(ticket) },
             .Filed(answer) => { a.far.retain({ t => t != ticket }); a.filed(ticket, move answer) },
             .Plugged(answer) => if std.mem.take(mut a.plugins) is .Some(p) { let p = p; p.done(move answer); a.plugins = .Some(p) },
+            .Described(f) => a.read_of(ticket, move f),
+            .Named(names) => a.names_of(ticket, names),
             .Forgot(ok) => a.forgot(ok),
             .Landed(pane, to) => a.landed(pane, to),
             answer => {
@@ -524,7 +537,8 @@ priv fn App.make_pictures(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.
         let .Some(m) = a.pictures.try_remove(next) else { break }
         a.making += 1
         let page: Option<folio.jobs.Paper> = if m.page { .Some(folio.jobs.Paper { ground: a.kit.theme.lighter, ink: a.kit.theme.ink, font: a.looks.font.clone() }) } else { .None }
-        let _ = j.ask(.Picture(folio.jobs.Portrait { key: m.key.clone(), path: m.path.clone(), mime: m.mime.clone(), size: m.size, most: m.most, page }))
+        let ticket = j.ask(.Picture(folio.jobs.Portrait { key: m.key.clone(), path: m.path.clone(), mime: m.mime.clone(), size: m.size, most: m.most, page, sharp: m.sharp }))
+        if m.sharp { a.large.push((ticket, m.key.clone())) }
     }
 }
 
@@ -567,6 +581,9 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
                 a.wins[i].front.touch()
                 a.wins[i].dirty = true
             }
+            let was = a.wins[i].front.halves[h].details.version
+            due = folio.front.soon(due, a.wins[i].front.halves[h].details.tick(now))
+            if a.wins[i].front.halves[h].details.version != was { a.wins[i].dirty = true }
             due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.here, now))
             due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.inside, now))
             for t in 0..a.wins[i].front.halves[h].pane.trail.len() { due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.trail[t], now)) }
@@ -574,6 +591,8 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
         let (tip, changed) = folio.tips.tend(mut a.wins[i].front, a.kit.words, now)
         if changed { a.wins[i].dirty = true }
         due = folio.front.soon(due, tip)
+        let opens = a.wins[i].front.pop.tend(mut a.kit, a.whole(i), now)
+        if opens == now { a.wins[i].dirty = true } else { due = folio.front.soon(due, opens) }
         let own = a.wins[i].due(now)
         if own != 0 && own <= now { a.wins[i].dirty = true; own = now + 16 }
         due = folio.front.soon(due, own)

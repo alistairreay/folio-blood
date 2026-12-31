@@ -73,6 +73,9 @@ pub struct Band { pub which: Which, pub x0: f64, pub y0: f64, pub x1: f64, pub y
 /// Work that takes a while, as the banner shows it.
 pub struct Busy { pub text: str = "", pub progress: f64 = -1.0, pub files: bool = false, pub queue: Vec<str> = [] }
 
+@derive(Copy, Eq)
+pub struct Stand { pub version: u64 = 0, pub column: u64 = 0, pub row: i64 = -1 }
+
 /// Half a window, or a whole one that isn't split: a pane and its bar.
 pub struct Half {
     pub pane: folio.pane.Pane,
@@ -93,6 +96,11 @@ pub struct Half {
     drawn: u64 = 0,
     /// What `moves` said when it was drawn.
     moved: i64 = 0,
+    /// What is told of the selected file beside it, where the cursor was when that was looked at last,
+    /// and how much room the drive has whose top folder is shown or selected, or -1.
+    pub details: folio.details.Details = folio.details.Details.new(),
+    pub stood: Stand = Stand {},
+    pub free: i64 = -1,
     head: f64 = 0.0,
     bar_high: f64 = 0.0,
 }
@@ -254,13 +262,11 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
     pop.draw(mut f.scene, TOP, mut k, whole, own, f.epoch)
     f.pop = pop
 }
-pub fn Front.top_motion(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box) needs { folio.sys.Sys } { f.pop_x = x; f.pop.motion(f.scene, TOP, mut k, x, y, whole) }
+pub fn Front.top_motion(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, now: i64) needs { folio.sys.Sys } { f.pop_x = x; f.pop.motion(f.scene, TOP, mut k, x, y, now) }
 pub fn Front.top_press(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box, now: i64, shift: bool) -> bool needs { folio.sys.Sys } {
     f.keyboard = false
     f.pop_x = x
-    // Another click on the button that opened a menu only closes it.
-    let own = f.pop.menu.is_some() && f.opened != 0 && f.under(x, y) == Over.Foot(f.opened)
-    f.pop.press(f.scene, TOP, mut k, x, y, whole, now, shift) || own
+    f.pop.press(f.scene, TOP, mut k, x, y, whole, now, shift)
 }
 pub fn Front.top_release(mut f: Front, x: f64, y: f64) { f.pop.release(f.scene, TOP, x, y) }
 /// Where text is typed, if a field takes any.
@@ -350,6 +356,8 @@ priv fn Front.draw_side(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
         if what == HELP {
             let t = k.theme.clone()
             let ring = own.middle(k.at(15.0), k.at(15.0))
+            ring.x = ring.x.floor()
+            ring.y = ring.y.floor()
             f.scene.layers[FOOT].round(mut k.ink.masks, f.scene.layers[FOOT].area(ring), ring.w / 2.0 * scale, 0, f.scene.layers[FOOT].hair(), if hover { t.ink } else { folio.theme.over(t.ground, t.second, 0.4) })
             let _ = k.ink.label(mut f.scene.layers[FOOT], ring, "?", k.style(9.0, if hover { t.ink } else { folio.theme.over(t.ground, t.second, 0.6) }), .Center)
         } else { folio.controls.icon_button(mut f.scene.layers[FOOT], mut k, own, icon, 13.0, folio.controls.State { hover, quiet: true, on }) }
@@ -393,13 +401,15 @@ priv fn Front.draw_half(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.De
         let grid = f.halves[i].pane.grid
         let mode = f.halves[i].pane.mode
         let epoch = f.epoch
+        let line = mode == .Columns
         match w {
-            .Trail(t) => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.trail[t], grid, mode, view, own, epoch, fresh, scale),
-            .Here => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.here, grid, mode, view, own, epoch, fresh, scale),
-            .Inside => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.inside, grid, mode, view, own, epoch, fresh, scale),
+            .Trail(t) => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.trail[t], grid, mode, view, own, epoch, fresh, line, scale),
+            .Here => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.here, grid, mode, view, own, epoch, fresh, line, scale),
+            .Inside => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.inside, grid, mode, view, own, epoch, fresh, false, scale),
         }
     }
     for s in 0..LISTS { if !used[s] { f.halves[i].slots[s] = 0; leave(mut f.scene.layers, slot(i, s)) } }
+    f.draw_details(mut k, i, scale)
     f.draw_note(mut k, d, i, scale)
     f.draw_band(mut k, i, scale)
     f.draw_pill(mut k, d, i, scale)
@@ -438,7 +448,8 @@ priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk,
     // The left one's bar goes over the sidebar too.
     let bar = if i == 0 { k.side(folio.scene.box(0.0, 0.0, k.at(190.0) + 1.0 + b.w, top), whole) } else { folio.scene.box(b.x, 0.0, b.w, top) }
     f.scene.layers[n].fill(f.scene.layers[n].area(bar), t.ground)
-    f.scene.layers[n].fill(f.scene.layers[n].area(folio.scene.box(bar.x, top - 1.0, bar.w, 1.0)), line)
+    // Two lines lie on each other here: the bar's own and the window's.
+    f.scene.layers[n].fill(f.scene.layers[n].area(folio.scene.box(bar.x, top - 1.0, bar.w, 1.0)), folio.theme.over(line, t.ink, 0.12))
     // Parts of their own, so that none reaches over the files.
     f.scene.layers[n].part()
     if i == 0 { f.scene.layers[n].fill(f.scene.layers[n].area(k.side(folio.scene.box(k.at(190.0), top, 1.0, f.high - top - f.foot), whole)), line) }
@@ -539,6 +550,21 @@ priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk,
     }
     f.scene.layers[n].end()
 }
+
+/// The selected file's details, in the room that is left beside the columns.
+priv fn Front.draw_details(mut f: Front, mut k: folio.kit.Kit, i: u64, scale: f64) needs { folio.sys.Sys } {
+    let over: u32 = match f.over { .Details(h, what, _) if h == i && !f.keyboard => what, _ => 0 }
+    let keyed = f.keyboard && f.focus == .Details && f.active == i && !f.pop.is_open()
+    let n = layer(i, DETAILS)
+    let (at, view, free) = (f.halves[i].pane.details, f.halves[i].pane.view, f.halves[i].free)
+    f.halves[i].details.draw(mut f.scene.layers[n], mut k, at, view, f.epoch, over, keyed, free, f.chooser, scale)
+}
+/// Whether the keyboard can go to a half's details: only while there is a program to pick there.
+pub fn Front.details_take_keys(f: Front, i: u64) -> bool { !f.chooser && f.halves[i].pane.details.w > 0.0 && f.halves[i].details.item.is_some() && f.halves[i].details.can_pick() }
+/// The files have the keyboard again when what had it is gone.
+pub fn Front.leave_details(mut f: Front) { if f.focus == .Details && !f.details_take_keys(f.active) { f.focus = .Files; f.touch() } }
+/// Where the button for programs is.
+pub fn Front.programs_spot(f: Front) -> folio.scene.Box { let (b, at) = (f.halves[f.active].details.menu_spot(), f.halves[f.active].pane.details); folio.scene.box(at.x + b.x, at.y + b.y, b.w, b.h) }
 
 /// What stands in for files when there are none.
 priv fn Front.draw_note(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, i: u64, scale: f64) needs { folio.sys.Sys } {

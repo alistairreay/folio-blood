@@ -19,8 +19,8 @@ pub struct Kit {
 }
 /// `picture` is its number and one more, or 0 when there is `none` to be had, or not yet.
 @derive(Copy)
-pub struct Thumb { pub picture: u32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub used: u64 = 0, none: bool = false }
-pub struct Missing { pub key: str, pub path: str, pub modified: i64, pub mime: str, pub size: i32, pub most: i32, pub page: bool }
+pub struct Thumb { pub picture: u32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub used: u64 = 0, pub none: bool = false }
+pub struct Missing { pub key: str, pub path: str, pub modified: i64, pub mime: str, pub size: i32, pub most: i32, pub page: bool = false, pub sharp: bool = false }
 pub fn Kit.new() -> Kit { Kit {} }
 
 /// A length that goes with the size of text.
@@ -75,6 +75,25 @@ pub fn Kit.thumb(mut k: Kit, path: str, mime: str, modified: i64, size: i32, mos
     k.awaited += 1
     .None
 }
+/// A picture as large as it is shown: `size` pixels for one that is read here, and the largest
+/// thumbnail there is for all else. Told whether it is on its way or can't be had, too.
+pub fn Kit.large(mut k: Kit, path: str, mime: str, modified: i64, size: i32, sharp: bool) -> Thumb {
+    let size: i32 = if sharp { size } else { 1024 }
+    let key = large_key(path, modified, size, sharp)
+    k.turn += 1
+    let t = Thumb { used: k.turn }
+    if k.thumbs.lookup(key) is .Some(found) { t = found; t.used = k.turn } else { k.missing.push(Missing { key: key.clone(), path: path.clone(), modified, mime: mime.clone(), size, most: size, sharp }) }
+    let _ = k.thumbs.insert(key, t)
+    t
+}
+pub fn large_key(path: str, modified: i64, size: i32, sharp: bool) -> str { if sharp { "sharp $size $modified $path" } else { "1024 $modified $path" } }
+/// The largest small picture of a file that some list already has.
+pub fn Kit.small(k: Kit, path: str, modified: i64) -> Option<Thumb> {
+    let end = " $modified $path"
+    let best: Option<Thumb> = .None
+    k.thumbs.for_each { key, t => if t.picture != 0 && key.ends_with(end) && !(best is .Some(b) && b.w >= t.w) { best = .Some(t) } }
+    best
+}
 /// How many pixels all pictures may have together.
 priv const ROOM: u64 = if folio.sys.WORD == 4 { 6291456 } else { 12582912 }
 /// A picture came. An empty one says that there is none.
@@ -114,14 +133,13 @@ pub fn Kit.far(k: Kit) -> folio.ink.Align { if k.words.mirrored { .Left } else {
 pub fn Kit.onward(k: Kit) -> folio.icon.Icon { if k.words.mirrored { .Back } else { .Forward } }
 pub fn Kit.backward(k: Kit) -> folio.icon.Icon { if k.words.mirrored { .Forward } else { .Back } }
 
-/// An icon in the middle of a box, `size` interface pixels large.
+/// An icon in the middle of a box, `size` interface pixels large. Its `line` is as thick at any size.
 pub fn Kit.icon(mut k: Kit, mut l: folio.scene.Layer, icon: folio.icon.Icon, b: folio.scene.Box, size: f64, color: u32, line: f64 = 1.6, quarters: i32 = 0) {
     let px = std.num.max(l.px(size), 1)
     let round = k.theme.radius > 0.0
     let i = icon.number()
     let d = folio.icon.PATHS[i.to_u64()]
-    // The line grows with the drawing, as in the original.
-    let n = k.ink.masks.icon(i, if round && !d.round.is_empty() { d.round } else { d.square }, px, line * px.to_f64() / 24.0, round, quarters)
+    let n = k.ink.masks.icon(i, if round && !d.round.is_empty() { d.round } else { d.square }, px, line * l.scale, round, quarters)
     let m = k.ink.masks.list[n.to_u64()]
     l.stamp(m, n, l.px(b.x) + (l.px(b.x + b.w) - l.px(b.x) - px) / 2, l.px(b.y) + (l.px(b.y + b.h) - l.px(b.y) - px) / 2, color)
 }
