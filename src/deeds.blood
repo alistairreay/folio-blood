@@ -333,8 +333,9 @@ fn App.show_below(mut a: App, i: u64, h: u64, pane: u64, button: u32) needs { fo
         _ => a.more_menu(i, h),
     }
     let b = a.wins[i].front.box_of(.Bar(h, button, 0))
-    let near = button != folio.bar.MORE
-    a.show_menu(i, pane, move all, if near == a.kit.words.mirrored { b.right() } else { b.x }, b.bottom() + 4.0, false, false)
+    let wide = folio.popup.wide(mut a.kit, all)
+    let x = if button == folio.bar.MORE { b.right() - wide } else { b.x }
+    a.show_menu(i, pane, move all, if a.kit.words.mirrored { b.x + b.right() - x } else { x }, b.bottom() + 4.0, false, false)
     a.wins[i].front.opened = button
     a.wins[i].front.pop.from = b
 }

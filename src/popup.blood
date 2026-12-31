@@ -217,7 +217,8 @@ priv fn size_of(mut k: folio.kit.Kit, entries: [Entry]) -> (f64, f64) needs { fo
     }
     (wide, tall)
 }
-/// How high a menu with these entries is.
+/// How wide a menu with these entries is, and how high.
+pub fn wide(mut k: folio.kit.Kit, entries: [Entry]) -> f64 needs { folio.sys.Sys } { size_of(mut k, entries).0 }
 pub fn tall(mut k: folio.kit.Kit, entries: [Entry]) -> f64 needs { folio.sys.Sys } { size_of(mut k, entries).1 }
 priv fn place(x: f64, y: f64, w: f64, h: f64, whole: folio.scene.Box) -> folio.scene.Box {
     let h = std.num.min(h, whole.h)

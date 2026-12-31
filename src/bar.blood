@@ -324,7 +324,7 @@ priv fn Bar.draw_tools(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Ki
 /// where it begins.
 priv fn Bar.draw_count(b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, box: folio.scene.Box, left: f64, right: f64, count: u64) -> f64 needs { folio.sys.Sys } {
     let _ = b.on
-    let st = k.bold(14.0, k.theme.bright)
+    let st = k.bold(13.0, k.theme.bright)
     let text = k.words.many("%Ln selected", count.to_i64())
     let x = if left >= 0.0 { left + EDGE } else { right - EDGE - k.ink.width(text, st).ceil() }
     let _ = k.ink.label(mut l, k.side(folio.scene.box(x, box.y, std.num.max(right - EDGE - x, 0.0), box.h), box), text, st, k.near())
