@@ -142,12 +142,10 @@ struct Opening {
 fn App.open_as(mut a: App, move o: Opening) -> bool needs { folio.sys.Sys } {
     a.numbers += 1
     let Opening { path, within, token, parent, ask } = move o
-    // A dialog has the size it has elsewhere, however large text is.
     let dialog = ask.number != 0
-    let text = if dialog { 1.0 } else { a.kit.theme.text }
     let wish = folio.wayland.Wish {
         number: a.numbers, title: if ask.request.title.is_empty() { "Files" } else { ask.request.title.clone() }, app: if dialog { "folio-chooser" } else { "folio" },
-        least: ((720.0 * text).to_i32(), (460.0 * text).to_i32()), token, parent,
+        least: (720, 460), token, parent,
     }
     let .Some(window) = folio.wayland.Window.open(a.session, wish) else { return false }
     let front = folio.front.Front.new(mut a.desk)
