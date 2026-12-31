@@ -102,7 +102,7 @@ priv fn Pane.go(mut p: Pane, mut d: folio.desk.Desk, path: str, record: bool, ar
         let known = false
         for v in d.views { if v.path == clean { known = true } }
         if !known { p.say(folio.words.said("%1 doesn't exist.", [clean])); return false }
-    } else if clean != folio.folder.RECENT && (!clean.starts_with("/") || !folio.sys.is_dir(clean)) { p.say(folio.words.said("%1 isn't a folder.", [clean])); return false }
+    } else if clean != folio.folder.RECENT && (!clean.starts_with("/") || !d.is_far(clean) && !folio.sys.is_dir(clean)) { p.say(folio.words.said("%1 isn't a folder.", [clean])); return false }
     p.say(folio.words.nothing())
     if record {
         if p.at >= 0 && p.history[p.at.to_u64()] == clean { return true }
@@ -217,7 +217,9 @@ pub fn Pane.close(mut p: Pane, mut d: folio.desk.Desk) { for i in 0..p.trail.len
 
 /// Opens what is at a path: a folder here, a file in its program.
 pub fn Pane.open(mut p: Pane, mut d: folio.desk.Desk, path: str) needs { folio.sys.Sys } {
-    if folio.folder.is_view(path) || path.starts_with("/") && folio.sys.is_dir(path) { p.navigate(mut d, path); return }
+    let row = if d.is_far(path) && folio.text.parent_of(path) == p.path() { p.here.folder.row_named(folio.text.name_of(path)) } else { -1 }
+    let folder = if row >= 0 { p.here.folder.is_dir(row.to_u64()) } else { path.starts_with("/") && folio.sys.is_dir(path) }
+    if folio.folder.is_view(path) || folder { p.navigate(mut d, path); return }
     d.wants.push(.Open(p.id, path.clone()))
 }
 

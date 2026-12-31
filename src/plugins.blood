@@ -437,10 +437,11 @@ priv fn split(path: str) -> (str, str) { if path.starts_with("plugin:") { let re
 
 pub fn Plugins.page(s: Plugins, path: str) -> Option<Page> { for p in s.pages { if p.path == path { return .Some(p.clone()) } }; .None }
 
-/// What a plugin calls the machine that is mounted in this folder, or an empty string.
-pub fn Plugins.name_of_mount(s: Plugins, m: folio.mounter.Mounter, folder: str) -> str needs { folio.sys.Sys } {
-    for (_, o) in s.outputs { for i in o.items { if i.open is .Mount { url, .. } { if m.folder(url) == folder { return i.name.clone() } } } }
-    ""
+/// Where the machines that plugins list are mounted, if that is known, and what the plugins call them.
+pub fn Plugins.machines(s: Plugins, m: folio.mounter.Mounter) -> Vec<(str, str)> needs { folio.sys.Sys } {
+    let out: Vec<(str, str)> = []
+    for (_, o) in s.outputs { for i in o.items { if i.open is .Mount { url, .. } { let at = m.folder(url); if !at.is_empty() { out.push((at, i.name.clone())) } } } }
+    out
 }
 
 // ---- menus
@@ -824,7 +825,7 @@ test "plugins fill their sections, marks and views" {
         assert t.s.page("plugin:garbage").is_none() && t.s.item("plugin:servers/nope").is_none()
         if t.s.item("plugin:servers/a/b") is .Some(i) { assert i.name == "alpha" } else { assert false }
         let m = folio.mounter.Mounter.new()
-        assert x.rows[1].root(m).ends_with("/gvfs/sftp:host=alpha") && t.s.name_of_mount(m, x.rows[1].root(m)) == "alpha" && x.rows[0].root(m) == home
+        assert x.rows[1].root(m).ends_with("/gvfs/sftp:host=alpha") && t.s.machines(m).contains((x.rows[1].root(m), "alpha")) && x.rows[0].root(m) == home
 
         // Another language changes the text without another poll.
         t.s.speak("en")

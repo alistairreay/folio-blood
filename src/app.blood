@@ -98,6 +98,7 @@ pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, mo
     desk.settings = folio.settings.Settings.new(session.home)
     desk.settings.refresh()
     desk.data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "${session.home}/.local/share"
+    desk.machines = folio.mounter.root()
     let home = folio.ops.Home { trash: folio.ops.home_trash(desk.data) }
     desk.trashes = .Some(home.clone())
     let a = App { desk, looks, session: session.clone(), places, drives: folio.drives.Drives.new(session.home), eyes: folio.sys.inotify(), history: folio.ops.History.new(home), apps: folio.apps.Apps.new("en") }
@@ -184,6 +185,7 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
         })
     }
     if a.plugins is .Some(p) {
+        a.desk.mounts.append_move(p.machines(a.mounter))
         for s in p.sections {
             for r in s.rows {
                 let root = r.root(a.mounter)
@@ -547,13 +549,27 @@ priv fn tend_column(mut c: folio.pane.Column, now: i64) -> i64 { c.folder.tick(n
 
 // Made, deleted, moved here or away, written and closed, attributes changed; itself gone.
 priv const CHANGES: u32 = 0xfcc
+/// Adds what a folder needs watched. One on another machine only begins once it was read: asked
+/// for a watch, a machine that stopped answering would hold up the window. And one that broke off
+/// is watched anew when it is back.
+priv fn App.heed(a: App, f: folio.folder.Folder, mut want: Vec<str>) {
+    for p in f.watched() {
+        if want.contains(p) { continue }
+        if a.desk.is_far(p) {
+            let known = false
+            for (_, q) in a.seen { if q == p { known = true; break } }
+            if f.loading && !known || !f.error.is_empty() { continue }
+        }
+        want.push(p.clone())
+    }
+}
 /// Watches the folders that are shown, and no others.
 pub fn App.watch(mut a: App) needs { folio.sys.Sys } {
     let want: Vec<str> = []
     for w in a.wins { for h in w.front.halves {
-        for p in h.pane.here.folder.watched() { if !want.contains(p) { want.push(p.clone()) } }
-        for p in h.pane.inside.folder.watched() { if !want.contains(p) { want.push(p.clone()) } }
-        for t in h.pane.trail { if t.box.w > 0.0 { for p in t.folder.watched() { if !want.contains(p) { want.push(p.clone()) } } } }
+        a.heed(h.pane.here.folder, mut want)
+        a.heed(h.pane.inside.folder, mut want)
+        for t in h.pane.trail { if t.box.w > 0.0 { a.heed(t.folder, mut want) } }
     } }
     if want.len() == a.seen.len() {
         let same = true
