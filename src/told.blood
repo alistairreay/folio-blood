@@ -1,0 +1,120 @@
+/// What is in a window, for those who can't see it: whatever can be pressed or written into, where
+/// it was drawn, and by the name a tooltip or the thing itself has.
+namespace folio.told
+
+/// Where something in a layer is, in the window.
+fn place(l: folio.scene.Layer, h: folio.scene.Hit) -> folio.scene.Box {
+    let a = h.area.moved(l.at)
+    folio.scene.box(a.x0.to_f64() / l.scale, a.y0.to_f64() / l.scale, a.wide().to_f64() / l.scale, a.high().to_f64() / l.scale)
+}
+fn button(key: str, name: str, box: folio.scene.Box, off: bool = false, focused: bool = false) -> folio.access.Thing { folio.access.Thing { key: key.clone(), role: .Button, name: name.clone(), box, off, focused } }
+priv fn count(s: str, to: u64) -> i32 { let n: i32 = 0; for _ in std.text.chars(s[0..to]) { n += 1 }; n }
+/// A field and what is in it, with its places in letters. A password is as many dots.
+fn field(key: str, name: str, about: str, f: folio.field.Field, box: folio.scene.Box, focused: bool, off: bool = false) -> folio.access.Thing {
+    folio.access.Thing { key: key.clone(), role: if f.secret { .Password } else { .Field }, name: name.clone(), about: about.clone(), text: if f.secret { "•".repeat(count(f.text, f.text.len()).to_u64()) } else { f.text.clone() }, at: count(f.text, f.at), mark: count(f.text, f.mark), box, focused, off }
+}
+
+/// All that is in a window of Folio, from the bottom to the top.
+pub fn front(f: folio.front.Front, k: folio.kit.Kit) -> Vec<folio.access.Thing> {
+    let out: Vec<folio.access.Thing> = []
+    let w = k.words
+    // A question or the list of keys has everything to itself, and an open menu the keyboard.
+    let shut = f.pop.dialog.is_some() || f.pop.help
+    let free = !f.pop.is_open()
+    let l = f.scene.layers[folio.front.SIDE]
+    if l.shown { for h in l.hits {
+        let b = place(l, h)
+        match h.what {
+            folio.side.HOME => out.push(button("home", w.tr("Home"), b, shut)),
+            folio.side.ROW if h.which.to_u64() < f.side.rows.len() => out.push(button("place_${h.which}", f.side.rows[h.which.to_u64()].name, b, shut, free && f.keyboard && f.focus == .Side && f.side.cursor == h.which.to_i64())),
+            folio.side.EJECT => out.push(button("eject_${h.which}", folio.tips.words(f, w, .Side(h.what, h.which)), b, shut)),
+            folio.side.DISMISS => out.push(button("remove_${h.which}", folio.tips.words(f, w, .Side(h.what, h.which)), b, shut)),
+            _ => {},
+        }
+    } }
+    let l = f.scene.layers[folio.front.FOOT]
+    if l.shown { for h in l.hits { out.push(button("foot_${h.what}", folio.tips.words(f, w, .Foot(h.what)), place(l, h), shut)) } }
+    for i in 0..f.halves.len() {
+        let l = f.scene.layers[folio.front.layer(i, folio.front.FRAME)]
+        if l.shown { for h in l.hits { bar(f, w, i, h, place(l, h), shut, free, mut out) } }
+        let l = f.scene.layers[folio.front.layer(i, folio.front.DETAILS)]
+        if l.shown { for h in l.hits {
+            let keyed = free && f.keyboard && f.focus == .Details && f.active == i
+            if h.what == folio.details.MAIN { out.push(button("open_$i", f.halves[i].details.button(w), place(l, h), shut, keyed)) }
+            else if h.what == folio.details.OPENS { out.push(button("opens_$i", f.halves[i].details.opener(w), place(l, h), shut)) }
+        } }
+    }
+    let l = f.scene.layers[folio.front.ASK]
+    if f.chooser && l.shown { for h in l.hits {
+        match h.what {
+            folio.foot.NAME => out.push(field("name", w.tr("Name"), "", f.ask.name, place(l, h), free && folio.hand.is_naming(f), shut)),
+            folio.foot.CANCEL => out.push(button("cancel", w.tr("Cancel"), place(l, h), shut)),
+            folio.foot.ANSWER => out.push(button("answer", f.ask.verb(w), place(l, h), shut)),
+            _ => {},
+        }
+    } }
+    pop(f.pop, w, f.scene, folio.front.TOP, mut out)
+    out
+}
+
+/// What is in the bar of a half, and in the banners under its files.
+priv fn bar(f: folio.front.Front, w: folio.words.Words, i: u64, h: folio.scene.Hit, b: folio.scene.Box, shut: bool, free: bool, mut out: Vec<folio.access.Thing>) {
+    let half = f.halves[i]
+    if b.y >= f.bar_height() {
+        let (key, name) = match h.what {
+            folio.front.CANCEL => ("stop", "Cancel"), folio.front.DISMISS => ("dismiss", "Dismiss"), folio.front.DEQUEUE => ("dequeue_${h.which}", "Take out of the queue"),
+            folio.front.FOLD => ("queue", if half.unfolded { "Show fewer" } else { "Show the whole queue" }), folio.front.CLEAR => ("clear", "Clear queue"), folio.front.EMPTY => ("empty", "Empty Trash"),
+            _ => return,
+        }
+        out.push(button("${key}_$i", w.tr(name), b, shut))
+        return
+    }
+    let on = free && f.active == i
+    match h.what {
+        folio.bar.BACK => out.push(button("back_$i", w.tr("Back"), b, shut || !half.pane.can_back())),
+        folio.bar.FORWARD => out.push(button("forward_$i", w.tr("Forward"), b, shut || !half.pane.can_forward())),
+        folio.bar.CLOSE => out.push(button("close_$i", w.tr("Close this pane"), b, shut)),
+        folio.bar.PATH => out.push(field("path_$i", "", w.tr("A folder, or a server's address like sftp://host/"), half.bar.path, b, on && half.bar.on == .Path, shut)),
+        folio.bar.SEARCH => out.push(field("search_$i", w.tr("Search"), "", half.bar.search, b, on && half.bar.on == .Search, shut)),
+        _ => {},
+    }
+}
+
+/// A question, the list of keys, and the menus that are open over them, in the layers from `first` on.
+fn pop(p: folio.popup.Popup, w: folio.words.Words, s: folio.scene.Scene, first: u64, mut out: Vec<folio.access.Thing>) {
+    let card = folio.popup.card_of(s, first)
+    if p.help { out.push(folio.access.Thing { key: "help", role: .Dialog, name: w.tr("Keyboard shortcuts"), box: card }) }
+    if p.dialog is .Some(d) {
+        let about = std.text.trim("${d.message} ${d.aside} ${d.problem}").clone()
+        out.push(folio.access.Thing { key: "dialog", role: .Dialog, name: d.title.clone(), about, box: card })
+        let l = s.layers[first + folio.popup.INNER]
+        for h in l.hits {
+            let (b, i) = (place(l, h), h.which.to_u64())
+            let t = match h.what {
+                folio.popup.INPUT if i < d.inputs.len() => field("input_$i", if d.inputs[i].hint.is_empty() { d.title } else { d.inputs[i].hint }, d.inputs[i].hint, d.inputs[i].field, b, p.menu.is_none() && d.focus == .Input(i)),
+                folio.popup.BUTTON if i < d.buttons.len() => button("button_$i", d.buttons[i].text, b, d.buttons[i].off, d.focus == .Button(i)),
+                folio.popup.CHECK => { let .Some((text, on)) = d.check else { continue }; folio.access.Thing { key: "check", role: .Check, name: text.clone(), on, box: b, focused: d.focus == .Check } },
+                folio.popup.SYSTEM => { let .Some(v) = d.drive else { continue }; button("system", if v.kind < v.kinds.len() { v.kinds[v.kind].1 } else { "" }, b, false, d.focus == .System) },
+                folio.popup.ROW => { let .Some(r) = d.rows else { continue }; if i >= r.shown.len() { continue }; folio.access.Thing { key: "row_$i", role: .Choice, name: r.all[r.shown[i]].1.clone(), on: i == r.current, box: b } },
+                _ => continue,
+            }
+            let t = t
+            t.inside = "dialog"
+            out.push(t)
+        }
+    }
+    let .Some(m) = p.menu else { return }
+    for n in 0..std.num.min(m.levels.len(), folio.popup.TIP - folio.popup.MENUS) {
+        let v = m.levels[n]
+        out.push(folio.access.Thing { key: "menu_$n", role: .Menu, box: v.box })
+        let l = s.layers[first + folio.popup.MENUS + n]
+        for h in l.hits {
+            if h.what != folio.popup.ENTRY || h.which.to_u64() >= v.entries.len() { continue }
+            let e = folio.popup.seen(v.entries[h.which.to_u64()], m.shifted)
+            out.push(folio.access.Thing {
+                key: "menu_${n}_${h.which}", role: if e.on { .CheckItem } else { .Item }, name: e.text.clone(), about: e.tip.clone(), box: place(l, h), inside: "menu_$n", off: e.off, on: e.on,
+                focused: n + 1 == m.levels.len() && v.current == h.which.to_i64(),
+            })
+        }
+    }
+}

@@ -89,7 +89,7 @@ pub struct Rows { pub all: Vec<(str, str)>, pub shown: Vec<u64> = [], pub curren
 pub struct Drive { pub label: str, pub title: str, pub kinds: Vec<(str, str)>, pub kind: u64 = 0 }
 
 @derive(Copy, Eq)
-priv enum Stop { None, Input(u64), System, Check, Button(u64) }
+enum Stop { None, Input(u64), System, Check, Button(u64) }
 
 pub struct Dialog {
     pub subject: Subject,
@@ -196,7 +196,7 @@ priv const EDGE: f64 = 4.0
 /// "Ctrl+C" with room around the plus.
 priv fn keys_of(keys: str) -> str { if keys.ends_with("+") { keys.clone() } else { std.text.replace(keys, "+", " + ") } }
 priv fn high_of(k: folio.kit.Kit, e: Entry) -> f64 needs { folio.sys.Sys } { if e.line { 9.0 } else { std.num.max(std.num.max(32.0, k.at(28.0)), k.ink.line_height(k.style(13.0, 0).size) + 8.0) } }
-priv fn seen(e: Entry, shifted: bool) -> view Entry { if shifted && !e.shifted.is_empty() { e.shifted[0] } else { e } }
+fn seen(e: Entry, shifted: bool) -> view Entry { if shifted && !e.shifted.is_empty() { e.shifted[0] } else { e } }
 
 priv fn size_of(mut k: folio.kit.Kit, entries: [Entry]) -> (f64, f64) needs { folio.sys.Sys } {
     let wide = 240.0
@@ -521,7 +521,7 @@ priv fn Popup.under(p: Popup, s: folio.scene.Scene, first: u64, mirrored: bool, 
 }
 /// How far what scrolls is scrolled, and can be; and where that is seen.
 fn Popup.scrolled(p: Popup) -> (f64, f64) { if p.help { (p.help_scroll.at, p.help_scroll.most) } else if p.dialog is .Some(d) { (d.scroll.at, d.scroll.most) } else { (0.0, 0.0) } }
-priv fn card_of(s: folio.scene.Scene, first: u64) -> folio.scene.Box { let b = s.layers[first + INNER].box; folio.scene.box(b.x0.to_f64() / s.scale, b.y0.to_f64() / s.scale, b.wide().to_f64() / s.scale, b.high().to_f64() / s.scale) }
+fn card_of(s: folio.scene.Scene, first: u64) -> folio.scene.Box { let b = s.layers[first + INNER].box; folio.scene.box(b.x0.to_f64() / s.scale, b.y0.to_f64() / s.scale, b.wide().to_f64() / s.scale, b.high().to_f64() / s.scale) }
 /// The handle that is held goes where the pointer is.
 priv fn Popup.slide(mut p: Popup, b: folio.scene.Box, y: f64) {
     let .Some(held) = p.grip else { return }

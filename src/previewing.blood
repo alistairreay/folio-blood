@@ -109,6 +109,10 @@ struct Room {
     /// Lines come from Folio, and go to it.
     follows: bool,
     name: str,
+    /// The session's bus, only to learn whether a screen reader runs.
+    bus: folio.bus.Bus = folio.bus.Bus.none(),
+    access: folio.access.Access = folio.access.Access.new(),
+    active: bool = false,
     gpu: Option<folio.gpu.Gpu> = .None,
     /// It has a size, and may be drawn.
     shown: bool = false,
@@ -153,18 +157,25 @@ priv fn Room.run(mut r: Room, mut jobs: folio.jobs.Jobs, mut players: Vec<folio.
                 if !why.is_empty() { let _ = folio.sys.write_all(2, "folio: drawing in software: $why\n") }
             }
             r.looks.watch_fonts()
+            r.bus = folio.bus.Bus.connect(folio.bus.session())
+            r.access.ask(mut r.bus)
         }
+        r.bus.flush()
 
         let until = folio.front.soon(due, rest_at)
         let wait: i32 = if r.done || r.draws() || !r.window.events.is_empty() { 0 } else if until == 0 { -1 } else { std.num.clamp(until - folio.sys.now_ms(), 0, 60000).to_i32() }
         let fds: Vec<folio.sys.PollFd> = [readable(jobs.bell), readable(r.window.fd), readable(if r.follows { 0 } else { -1 })]
         for fd in r.looks.fds() { fds.push(readable(fd)) }
         for (fd, events) in r.window.pipes() { fds.push(folio.sys.PollFd { fd, events, revents: 0 }) }
+        let own = fds.len()
+        for fd in [r.bus.fd, r.access.bus.fd] { fds.push(readable(fd)) }
         let _ = folio.sys.Sys.poll(mut fds.view_of_mut(), wait)
         r.view.now = folio.sys.now_ms()
 
         if fds[1].revents != 0 { r.window.receive() }
-        for n in 8..fds.len() { if fds[n].revents != 0 { r.window.pump() } }
+        if fds[own].revents != 0 { for m in r.bus.receive() { let _ = r.access.hear(mut r.bus, m) } }
+        if fds[own + 1].revents != 0 { r.read_out() }
+        for n in 8..own { if fds[n].revents != 0 { r.window.pump() } }
         if fds[2].revents != 0 { r.hear() }
         if fds[0].revents != 0 { r.deliver(mut jobs, players) }
         for n in 0..5u64 { if fds[3 + n].revents != 0 { if r.looks.notice(n, r.view.now, mut r.kit) != .Nothing { r.speak() } } }
@@ -185,6 +196,19 @@ priv fn Room.draw(mut r: Room) needs { folio.sys.Sys, folio.gpu.Gl } {
     let (wide, high) = r.view.size()
     r.window.present(mut r.view.scene, mut r.kit.ink, mut r.gpu, wide, high, r.view.dirty)
     if r.window.is_late(r.gpu) { r.view.dirty = true }
+    if r.access.is_on() {
+        r.access.language = r.kit.words.language.clone()
+        r.access.tell(1, r.name, r.active, r.view.told(r.kit.words))
+    }
+}
+/// A screen reader asks something, or wants something done.
+priv fn Room.read_out(mut r: Room) needs { folio.sys.Sys } {
+    let known = !r.access.bus.name.is_empty()
+    r.access.advance()
+    if !known && !r.access.bus.name.is_empty() { r.view.dirty = true }
+    for w in std.mem.replace(mut r.access.wishes, []) {
+        match w { .Press(_, key) => r.view.do_told(key, 0), .Move { key, by, .. } => r.view.do_told(key, by), .Write(_, _, _) => {} }
+    }
 }
 
 /// The theme, the fonts or the language are others now.
@@ -309,7 +333,7 @@ priv fn Room.event(mut r: Room, e: folio.wayland.Event) needs { folio.sys.Sys } 
         .Redraw => r.view.dirty = true,
         .Scale { scale } => if scale > 0.0 { r.view.rescale(scale) },
         .Close => r.done = true,
-        .Active { on } => if !on { r.held = .None },
+        .Active { on } => { if !on { r.held = .None }; if on != r.active { r.active = on; if r.access.is_on() { r.view.dirty = true } } },
         .Motion { x, y } => { r.view.motion(mut r.kit, x, y); r.window.point(r.view.shape(mut r.kit)) },
         .Leave => r.view.leave(),
         .Button { button, down, x, y } => match button {

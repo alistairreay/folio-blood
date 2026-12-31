@@ -347,6 +347,11 @@ pub fn Details.button(d: Details, w: folio.words.Words) -> str {
     }
     w.tr("Open")
 }
+/// The program that opens the file, on the button that lists the others.
+pub fn Details.opener(d: Details, w: folio.words.Words) -> str {
+    if d.facts is .Some(f) { for a in f.apps { if a.is_default { return a.name.clone() } } }
+    w.tr("Choose")
+}
 /// What the button does, for the pane with that number.
 pub fn Details.press(d: Details, pane: u64) -> Option<folio.desk.Want> {
     let .Some(i) = d.item else { return .None }
@@ -441,8 +446,7 @@ priv fn Details.fill(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.
 priv fn Details.draw_pick(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, within: folio.scene.Box, hover: bool, keyed: bool) needs { folio.sys.Sys } {
     let t = k.theme.clone()
     let st = k.style(12.0, t.ink)
-    let name = k.tr("Choose")
-    if d.facts is .Some(f) { for a in f.apps { if a.is_default { name = a.name.clone() } } }
+    let name = d.opener(k.words)
     let arrow = k.ink.width("▾", st).ceil()
     let w = std.num.min(std.num.max((88.0 * t.text + 0.5).floor(), k.ink.width(name, st).ceil() + arrow + 30.0), b.w)
     let own = k.side(folio.scene.box(b.x + b.w - w, b.y, w, b.h), within)

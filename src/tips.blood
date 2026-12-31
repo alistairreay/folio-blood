@@ -9,7 +9,7 @@ pub fn Rest.new() -> Rest { Rest {} }
 priv const RESTS: i64 = 600
 
 /// The words for a button. Everything else, and a button that does nothing now, has none.
-priv fn words(f: folio.front.Front, w: folio.words.Words, over: folio.front.Over) -> str {
+fn words(f: folio.front.Front, w: folio.words.Words, over: folio.front.Over) -> str {
     let pane = f.halves[f.active].pane
     match over {
         .Foot(folio.front.HELP) => w.tr("Keyboard shortcuts"),

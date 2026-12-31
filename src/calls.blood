@@ -7,6 +7,7 @@ pub fn App.connect_bus(mut a: App) needs { folio.sys.Sys, std.sys.Env } { if a.b
 /// Takes what has come, and hands each message to whom it is for.
 pub fn App.hear(mut a: App) needs { folio.sys.Sys } {
     for m in a.bus.receive() {
+        if a.access.hear(mut a.bus, m) { continue }
         if a.mounter.receive(mut a.bus, m) { continue }
         if a.notes.receive(mut a.bus, m) is .Some(click) { if a.half_of(click.owner) is .Some((i, h)) { a.wins[i].front.active = h; a.come_forward(i, click.token) }; continue }
         if m.kind == folio.bus.CALL { a.answer_call(m) }

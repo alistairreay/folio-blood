@@ -62,6 +62,8 @@ pub struct Paper {
 }
 
 pub fn blank() -> Paper { Paper {} }
+/// All that is written on it.
+pub fn Paper.whole(p: Paper) -> str { std.text.join(p.parts.map { x => x.text.words.clone() }, "\n") }
 pub fn plain(text: str) -> Paper { Paper { parts: [Part { text: folio.markdown.Text { words: text.clone() } }] } }
 
 pub fn marked(blocks: Vec<folio.markdown.Block>) -> Paper {

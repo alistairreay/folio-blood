@@ -1,0 +1,673 @@
+/// The windows for those who can't see them: screen readers ask over AT-SPI what is in a window, and
+/// can press what is in it. While none runs, this is one question to the session's bus and nothing
+/// else.
+namespace folio.access
+
+@derive(Copy, Eq)
+pub enum Role { Frame, Dialog, Menu, Item, CheckItem, Button, Check, Field, Password, Page, Choice, Slider }
+
+/// One thing in a window, as it is told.
+pub struct Thing {
+    /// The last part of its path: letters, digits and "_". It stays the same while the thing does.
+    pub key: str,
+    pub role: Role,
+    pub name: str = "",
+    /// What to write into a field.
+    pub about: str = "",
+    /// What is in a field, and where in it the cursor is and what is selected begins, in letters. For
+    /// a slider where it is, and where it ends.
+    pub text: str = "",
+    pub at: i32 = 0,
+    pub mark: i32 = 0,
+    pub box: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+    /// The key of the menu or dialog it is in, or nothing for the window.
+    pub inside: str = "",
+    pub off: bool = false,
+    pub on: bool = false,
+    pub focused: bool = false,
+}
+
+/// What a reader wants done to a thing of a window.
+pub enum Wish { Press(u64, str), Write(u64, str, str), Move { window: u64, key: str, by: i32 } }
+
+/// A window as it was last told.
+struct Told { window: u64, name: str, active: bool, things: Vec<Thing> }
+
+pub struct Access {
+    pub bus: folio.bus.Bus = folio.bus.Bus.none(),
+    language: str = "en",
+    /// Calls that wait for an answer: whether anyone reads, where, and who the desktop is.
+    priv status: u32 = 0,
+    priv address: u32 = 0,
+    priv embed: u32 = 0,
+    priv owner: str = "",
+    priv desktop: str = "",
+    told: Vec<Told> = [],
+    pub wishes: Vec<Wish> = [],
+}
+pub fn Access.new() -> Access { Access {} }
+
+/// Whether anyone reads.
+pub fn Access.is_on(a: Access) -> bool { a.bus.fd >= 0 }
+
+// ---- whether anyone reads
+
+priv const STATUS: str = "/org/a11y/bus"
+
+/// Asks on the session's bus. The service isn't started for that: without it nobody reads.
+pub fn Access.ask(mut a: Access, mut session: folio.bus.Bus) {
+    if session.fd < 0 { return }
+    session.listen("interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='$STATUS'")
+    session.listen("interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.a11y.Bus'")
+    a.ask_status(mut session)
+}
+priv fn Access.ask_status(mut a: Access, mut session: folio.bus.Bus) {
+    let b = folio.bus.Body.new()
+    b.text("org.a11y.Status")
+    b.text("IsEnabled")
+    a.status = session.call("org.a11y.Bus", STATUS, "org.freedesktop.DBus.Properties", "Get", "ss", b, folio.bus.NO_START)
+}
+/// Takes a message of the session's bus. Answers whether it was about this.
+pub fn Access.hear(mut a: Access, mut session: folio.bus.Bus, m: folio.bus.Message) -> bool needs { folio.sys.Sys } {
+    let at: u64 = 0
+    let d = m.body.view_of()
+    if m.kind == folio.bus.SIGNAL {
+        let own = m.member == "PropertiesChanged" && m.path == STATUS || m.member == "NameOwnerChanged" && m.first() == "org.a11y.Bus"
+        if own { a.ask_status(mut session) }
+        return own
+    }
+    if m.reply_to == 0 { return false }
+    if m.reply_to == a.status {
+        a.status = 0
+        let on = m.kind == folio.bus.ANSWER && m.signature == "v" && folio.bus.value(d, mut at).is_set()
+        if on && !a.is_on() && a.address == 0 { a.address = session.call("org.a11y.Bus", STATUS, "org.a11y.Bus", "GetAddress", "", folio.bus.Body.new()) }
+        if !on { a.address = 0; a.bus.close(); a.told = [] }
+        return true
+    }
+    if m.reply_to == a.address {
+        a.address = 0
+        if m.kind == folio.bus.ANSWER && m.signature == "s" { a.follow(folio.bus.text(d, mut at)) }
+        return true
+    }
+    false
+}
+/// Connects to the readers' own bus.
+priv fn Access.follow(mut a: Access, address: str) needs { folio.sys.Sys } {
+    a.bus.close()
+    a.told = []
+    a.embed = 0
+    a.bus = folio.bus.Bus.connect(address)
+    if a.bus.fd >= 0 { a.bus.flush() }
+}
+
+// ---- paths
+
+priv const ROOT: str = "/org/a11y/atspi/accessible/"
+priv const NULL: str = "/org/a11y/atspi/null"
+/// What the names of all interfaces begin with.
+priv const ATSPI: str = "org.a11y.atspi."
+
+/// What a path means: the program, a window by its place in `told`, or a thing in it.
+@derive(Copy, Eq)
+enum Spot { Program, Window(u64), Thing(u64, u64), Cache, Nothing }
+
+fn path_of(window: u64, key: str) -> str { if key.is_empty() { "${ROOT}w$window" } else { "${ROOT}w$window/$key" } }
+fn Access.spot(a: Access, path: str) -> Spot {
+    if path == "/org/a11y/atspi/cache" { return .Cache }
+    if path == "${ROOT}root" { return .Program }
+    if !path.starts_with("${ROOT}w") { return .Nothing }
+    let rest = path[ROOT.len() + 1..].clone()
+    let number = folio.text.number(folio.text.before(rest, "/")) ?? return .Nothing
+    let key = if rest.contains("/") { folio.text.after(rest, "/") } else { "" }
+    for w in 0..a.told.len() {
+        if a.told[w].window.to_i64() != number { continue }
+        if key.is_empty() { return .Window(w) }
+        for t in 0..a.told[w].things.len() { if a.told[w].things[t].key == key { return .Thing(w, t) } }
+    }
+    .Nothing
+}
+priv fn Access.path(a: Access, s: Spot) -> str {
+    match s { .Program => "${ROOT}root", .Window(w) => path_of(a.told[w].window, ""), .Thing(w, t) => path_of(a.told[w].window, a.told[w].things[t].key), _ => NULL }
+}
+/// A reference to a thing.
+priv fn Access.put(a: Access, mut b: folio.bus.Body, path: str) {
+    b.align(8)
+    b.text(a.bus.name)
+    b.text(path)
+}
+/// What is directly in a thing, by paths.
+fn Access.children(a: Access, s: Spot) -> Vec<str> {
+    let out: Vec<str> = []
+    match s {
+        .Program => for w in a.told { out.push(path_of(w.window, "")) },
+        .Window(w) => for t in a.told[w].things { if t.inside.is_empty() { out.push(path_of(a.told[w].window, t.key)) } },
+        .Thing(w, n) => { let key = a.told[w].things[n].key; for t in a.told[w].things { if t.inside == key { out.push(path_of(a.told[w].window, t.key)) } } },
+        _ => {},
+    }
+    out
+}
+fn Access.parent(a: Access, s: Spot) -> str { match s { .Window(_) => "${ROOT}root", .Thing(w, t) => path_of(a.told[w].window, a.told[w].things[t].inside), _ => NULL } }
+
+/// Role numbers of AT-SPI, and their names.
+priv fn Role.number(r: Role) -> (u32, str) {
+    match r {
+        .Frame => (23, "frame"), .Dialog => (16, "dialog"), .Menu => (41, "popup menu"), .Item => (35, "menu item"), .CheckItem => (8, "check menu item"),
+        .Button => (43, "button"), .Check => (7, "check box"), .Field => (61, "text"), .Password => (40, "password text"), .Page => (61, "text"), .Choice => (32, "list item"), .Slider => (51, "slider"),
+    }
+}
+priv fn Role.writes(r: Role) -> bool { r == .Field || r == .Password }
+priv fn Role.reads(r: Role) -> bool { r.writes() || r == .Page }
+/// What can be done to it, first of all what a click does.
+priv fn Role.acts(r: Role) -> Vec<str> { match r { .Frame | .Dialog | .Menu | .Page => [], .Slider => ["Increase", "Decrease"], _ => ["Press"] } }
+
+// ---- what changed
+
+/// The beginning of any event: what it is about, and two numbers.
+priv fn event(mut b: folio.bus.Body, what: str, first: i32 = 0, second: i32 = 0) { b.text(what); b.int(first); b.int(second) }
+priv fn Access.emit(mut a: Access, path: str, group: str, member: str, mut b: folio.bus.Body) {
+    // An empty dictionary ends it.
+    let end = b.open(8)
+    b.close(end)
+    a.bus.signal(path, "org.a11y.atspi.Event.$group", member, "siiva{sv}", b)
+}
+priv fn Access.say_state(mut a: Access, path: str, what: str, on: bool) {
+    let b = folio.bus.Body.new()
+    event(mut b, what, if on { 1 } else { 0 })
+    b.variant("i")
+    b.int(0)
+    a.emit(path, "Object", "StateChanged", mut b)
+}
+priv fn Access.say_text(mut a: Access, path: str, group: str, member: str, what: str, text: str, first: i32 = 0, second: i32 = 0) {
+    let b = folio.bus.Body.new()
+    event(mut b, what, first, second)
+    b.variant("s")
+    b.text(text)
+    a.emit(path, group, member, mut b)
+}
+priv fn Access.say_child(mut a: Access, parent: str, child: str, new: bool, place: i32) {
+    let b = folio.bus.Body.new()
+    event(mut b, if new { "add" } else { "remove" }, place)
+    b.variant("(so)")
+    a.put(mut b, child)
+    a.emit(parent, "Object", "ChildrenChanged", mut b)
+}
+
+/// Says what changed in a window since the last time.
+pub fn Access.tell(mut a: Access, window: u64, name: str, active: bool, move things: Vec<Thing>) needs { folio.sys.Sys } {
+    if !a.is_on() || a.bus.name.is_empty() { return }
+    let n = a.told.find_index({ w => w.window == window }) ?? {
+        a.told.push(Told { window, name: name.clone(), active: false, things: [] })
+        a.say_child("${ROOT}root", path_of(window, ""), true, a.told.len().to_i32() - 1)
+        a.told.len() - 1
+    }
+    let own = path_of(window, "")
+    if a.told[n].name != name { a.told[n].name = name.clone(); a.say_text(own, "Object", "PropertyChange", "accessible-name", name) }
+    let old = std.mem.replace(mut a.told[n].things, [])
+    for t in old {
+        if things.find_index({ x => x.key == t.key && x.inside == t.inside }).is_some() { continue }
+        if t.focused { a.say_state(path_of(window, t.key), "focused", false) }
+        a.say_child(path_of(window, t.inside), path_of(window, t.key), false, -1)
+    }
+    a.told[n].things = things.clone()
+    if active != a.told[n].active {
+        a.told[n].active = active
+        a.say_text(own, "Window", if active { "Activate" } else { "Deactivate" }, "", name)
+        a.say_state(own, "active", active)
+    }
+    let place = 0
+    for t in things {
+        let path = path_of(window, t.key)
+        if old.find_index({ x => x.key == t.key && x.inside == t.inside }) is .Some(i) { a.compare(path, old[i], t) }
+        else { a.say_child(path_of(window, t.inside), path, true, place); if t.focused { a.say_state(path, "focused", true) } }
+        if t.inside.is_empty() { place += 1 }
+    }
+    a.bus.flush()
+}
+priv fn Access.compare(mut a: Access, path: str, old: Thing, new: Thing) {
+    if old.name != new.name { a.say_text(path, "Object", "PropertyChange", "accessible-name", new.name) }
+    if old.off != new.off { a.say_state(path, "enabled", !new.off); a.say_state(path, "sensitive", !new.off) }
+    if old.on != new.on { a.say_state(path, if new.role == .Choice { "selected" } else { "checked" }, new.on) }
+    if new.role == .Slider { if old.at != new.at { a.say_text(path, "Object", "PropertyChange", "accessible-value", "") }; return }
+    if old.text != new.text {
+        // What was between the parts that are still the same went, and something else came.
+        let (was, is) = (letters(old.text), letters(new.text))
+        let front: u64 = 0
+        while front < was.len() && front < is.len() && was[front] == is[front] { front += 1 }
+        let back: u64 = 0
+        while back < was.len() - front && back < is.len() - front && was[was.len() - 1 - back] == is[is.len() - 1 - back] { back += 1 }
+        let (gone, came) = (was.len() - front - back, is.len() - front - back)
+        if gone > 0 { a.say_text(path, "Object", "TextChanged", "delete", part(was, front.to_i32(), (front + gone).to_i32()), front.to_i32(), gone.to_i32()) }
+        if came > 0 { a.say_text(path, "Object", "TextChanged", "insert", part(is, front.to_i32(), (front + came).to_i32()), front.to_i32(), came.to_i32()) }
+    }
+    if old.at != new.at { a.say_text(path, "Object", "TextCaretMoved", "", "", new.at) }
+    if (old.at != old.mark || new.at != new.mark) && (old.at, old.mark) != (new.at, new.mark) { a.say_text(path, "Object", "TextSelectionChanged", "", "") }
+    if old.focused != new.focused { a.say_state(path, "focused", new.focused) }
+}
+/// A window is gone.
+pub fn Access.closed(mut a: Access, window: u64) needs { folio.sys.Sys } {
+    let .Some(n) = a.told.find_index({ w => w.window == window }) else { return }
+    let _ = a.told.try_remove(n)
+    a.say_child("${ROOT}root", path_of(window, ""), false, -1)
+    a.bus.flush()
+}
+
+priv fn letters(s: str) -> Vec<u32> { let out: Vec<u32> = []; for c in std.text.chars(s) { out.push(c + 0) }; out }
+priv fn part(list: Vec<u32>, from: i32, to: i32) -> str {
+    let out = ""
+    for n in std.num.max(from, 0)..std.num.min(to, list.len().to_i32()) { out.push(std.text.from_scalar(list[n.to_u64()])) }
+    out
+}
+
+// ---- questions
+
+/// Call when the readers' bus has something to say. What they want done is in `wishes`.
+pub fn Access.advance(mut a: Access) needs { folio.sys.Sys } {
+    let all = a.bus.receive()
+    if a.embed == 0 && !a.bus.name.is_empty() {
+        // Makes this program known, once the bus has given it a name.
+        let b = folio.bus.Body.new()
+        a.put(mut b, "${ROOT}root")
+        a.embed = a.bus.call("org.a11y.atspi.Registry", "${ROOT}root", "org.a11y.atspi.Socket", "Embed", "(so)", b)
+    }
+    for m in all {
+        if m.reply_to != 0 && m.reply_to == a.embed && m.kind == folio.bus.ANSWER {
+            let at: u64 = 0
+            a.owner = folio.bus.text(m.body.view_of(), mut at)
+            a.desktop = folio.bus.text(m.body.view_of(), mut at)
+        }
+        if m.kind != folio.bus.CALL { continue }
+        let b = folio.bus.Body.new()
+        if a.answer(m, mut b) is .Some(signature) { a.bus.answer(m, signature, b) } else { a.bus.refuse(m) }
+    }
+    a.bus.flush()
+}
+
+/// Works out the answer to a call, and tells its signature. `.None` for what is not known here.
+fn Access.answer(mut a: Access, m: folio.bus.Message, mut b: folio.bus.Body) -> Option<str> {
+    let s = a.spot(m.path)
+    let d = m.body.view_of()
+    let at: u64 = 0
+    if m.interface == "org.freedesktop.DBus.Peer" && m.member == "Ping" { return .Some("") }
+    if s == .Cache {
+        // Nothing is given in advance: each thing answers for itself.
+        if m.member != "GetItems" { return .None }
+        let all = b.open(8)
+        b.close(all)
+        return .Some("a((so)(so)(so)iiassusau)")
+    }
+    if s == .Nothing { return .None }
+    if m.interface == "org.freedesktop.DBus.Properties" {
+            let interface = folio.text.after(folio.bus.text(d, mut at), ATSPI)
+            return match m.member {
+                "Get" => {
+                    let what = folio.bus.text(d, mut at)
+                    if a.property(s, interface, what, mut b) { .Some("v") } else { .None }
+                },
+                "GetAll" => {
+                    let all = b.open(8)
+                    for n in PROPERTIES {
+                        let one = folio.bus.Body.new()
+                        if !a.property(s, interface, n, mut one) { continue }
+                        b.align(8)
+                        b.text(n)
+                        let _ = a.property(s, interface, n, mut b)
+                    }
+                    b.close(all)
+                    .Some("a{sv}")
+                },
+                // The registry numbers programs, and nobody asks for the number. A slider only takes steps.
+                "Set" => if interface == "Application" { .Some("") } else { .None },
+                _ => .None,
+            }
+    }
+    match folio.text.after(m.interface, ATSPI) {
+        "Accessible" => match m.member {
+            "GetRole" => { b.number(a.role(s).0); .Some("u") },
+            "GetRoleName" | "GetLocalizedRoleName" => { b.text(a.role(s).1); .Some("s") },
+            "GetState" => {
+                let (low, high) = a.state(s)
+                let list = b.open(4)
+                b.number(low)
+                b.number(high)
+                b.close(list)
+                .Some("au")
+            },
+            "GetChildAtIndex" => {
+                let n = folio.bus.int(d, mut at)
+                let all = a.children(s)
+                a.put(mut b, if n >= 0 && n.to_u64() < all.len() { all[n.to_u64()] } else { NULL })
+                .Some("(so)")
+            },
+            "GetChildren" => {
+                let list = b.open(8)
+                for c in a.children(s) { a.put(mut b, c) }
+                b.close(list)
+                .Some("a(so)")
+            },
+            "GetIndexInParent" => {
+                let own = a.path(s)
+                let found: i32 = -1
+                let all = a.children(a.spot(a.parent(s)))
+                for n in 0..all.len() { if all[n] == own { found = n.to_i32() } }
+                b.int(found)
+                .Some("i")
+            },
+            "GetApplication" => { a.put(mut b, "${ROOT}root"); .Some("(so)") },
+            "GetInterfaces" => { b.texts(a.interfaces(s)); .Some("as") },
+            "GetAttributes" => { let list = b.open(8); b.close(list); .Some("a{ss}") },
+            "GetRelationSet" => { let list = b.open(8); b.close(list); .Some("a(ua(so))") },
+            _ => .None,
+        },
+        "Application" => match m.member { "GetLocale" => { b.text(std.text.replace(a.language, "-", "_")); .Some("s") }, _ => .None },
+        "Component" => a.component(s, m, mut b),
+        "Action" => {
+            let .Thing(w, n) = s else { return .None }
+            let t = a.told[w].things[n].clone()
+            let all = t.role.acts()
+            if all.is_empty() { return .None }
+            let which = if m.member == "GetActions" { 0 } else { folio.bus.int(d, mut at) }
+            if which < 0 || which.to_u64() >= all.len() { return .None }
+            match m.member {
+                "GetName" | "GetLocalizedName" => { b.text(all[which.to_u64()]); .Some("s") },
+                "GetDescription" | "GetKeyBinding" => { b.text(""); .Some("s") },
+                "GetActions" => {
+                    let list = b.open(8)
+                    for name in all { b.align(8); b.text(name); b.text(""); b.text("") }
+                    b.close(list)
+                    .Some("a(sss)")
+                },
+                "DoAction" => {
+                    if !t.off { a.wishes.push(if t.role == .Slider { .Move { window: a.told[w].window, key: t.key, by: if which == 0 { 1 } else { -1 } } } else { .Press(a.told[w].window, t.key) }) }
+                    b.flag(!t.off)
+                    .Some("b")
+                },
+                _ => .None,
+            }
+        },
+        "Text" => a.text(s, m, mut b),
+        "EditableText" => {
+            let .Thing(w, n) = s else { return .None }
+            let t = a.told[w].things[n].clone()
+            if !t.role.writes() { return .None }
+            let now = letters(t.text)
+            let all = now.len().to_i32()
+            let new = match m.member {
+                "SetTextContents" => folio.bus.text(d, mut at),
+                "InsertText" => { let to = std.num.clamp(folio.bus.int(d, mut at), 0, all); let what = folio.bus.text(d, mut at); "${part(now, 0, to)}$what${part(now, to, all)}" },
+                "DeleteText" => { let from = std.num.clamp(folio.bus.int(d, mut at), 0, all); let to = folio.bus.int(d, mut at); "${part(now, 0, from)}${part(now, std.num.max(to, from), all)}" },
+                _ => return .None,
+            }
+            if !t.off { a.wishes.push(.Write(a.told[w].window, t.key, new)) }
+            b.flag(!t.off)
+            .Some("b")
+        },
+        _ => .None,
+    }
+}
+
+priv fn Access.role(a: Access, s: Spot) -> (u32, str) { match s { .Window(_) => Role.Frame.number(), .Thing(w, t) => a.told[w].things[t].role.number(), _ => (75, "application") } }
+priv fn Access.interfaces(a: Access, s: Spot) -> Vec<str> {
+    let out: Vec<str> = ["Accessible"]
+    match s {
+        .Thing(w, n) => {
+            let r = a.told[w].things[n].role
+            out.push("Component")
+            if !r.acts().is_empty() { out.push("Action") }
+            if r.reads() { out.push("Text") }
+            if r.writes() { out.push("EditableText") }
+            if r == .Slider { out.push("Value") }
+        },
+        .Window(_) => out.push("Component"),
+        _ => out.push("Application"),
+    }
+    out.map { n => "$ATSPI$n" }
+}
+// Bits of the state, by their numbers in AT-SPI.
+priv const ACTIVE: u32 = 1 << 1
+priv const CHECKED: u32 = 1 << 4
+priv const WRITABLE: u32 = 1 << 7
+priv const ENABLED: u32 = 1 << 8 | 1 << 24
+priv const FOCUSABLE: u32 = 1 << 11
+priv const FOCUSED: u32 = 1 << 12
+priv const MODAL: u32 = 1 << 16
+priv const LINES: u32 = 1 << 17
+priv const SELECTABLE: u32 = 1 << 22
+priv const SELECTED: u32 = 1 << 23
+priv const SEEN: u32 = 1 << 25 | 1 << 30
+priv const ONE_LINE: u32 = 1 << 26
+/// Of the second number, 41 and 43: it can be checked, and it can only be read.
+priv const CHECKABLE: u32 = 1 << 9
+priv const READ_ONLY: u32 = 1 << 11
+fn Access.state(a: Access, s: Spot) -> (u32, u32) {
+    let .Thing(w, n) = s else { return (ENABLED | SEEN | (if s is .Window(w) { if a.told[w].active { ACTIVE } else { 0 } } else { 0 }), 0) }
+    let t = a.told[w].things[n]
+    let low = SEEN
+    if !t.off { low |= ENABLED; if !t.role.acts().is_empty() { low |= FOCUSABLE } }
+    if t.focused { low |= FOCUSED }
+    if t.on { low |= if t.role == .Choice { SELECTED } else { CHECKED } }
+    if t.role == .Choice { low |= SELECTABLE }
+    if t.role == .Page { low |= LINES }
+    if t.role.writes() { low |= ONE_LINE; if !t.off { low |= WRITABLE } }
+    if t.role == .Dialog { low |= MODAL }
+    (low, match t.role { .Check | .CheckItem => CHECKABLE, .Page => READ_ONLY, _ => 0 })
+}
+
+/// What a field says of its text. Places in it are in letters.
+priv fn Access.text(a: Access, s: Spot, m: folio.bus.Message, mut b: folio.bus.Body) -> Option<str> {
+    let .Thing(w, i) = s else { return .None }
+    let t = a.told[w].things[i]
+    if !t.role.reads() { return .None }
+    let d = m.body.view_of()
+    let at: u64 = 0
+    let list = letters(t.text)
+    let count = list.len().to_i32()
+    match m.member {
+        "GetText" => {
+            let from = folio.bus.int(d, mut at)
+            let to = folio.bus.int(d, mut at)
+            b.text(part(list, from, if to < 0 { count } else { to }))
+            .Some("s")
+        },
+        "GetCharacterAtOffset" => {
+            let n = folio.bus.int(d, mut at)
+            b.number(if n >= 0 && n < count { list[n.to_u64()] } else { 0 })
+            .Some("i")
+        },
+        // One letter, one word, or all there is: it is one line.
+        "GetStringAtOffset" | "GetTextAtOffset" => {
+            let n = std.num.clamp(folio.bus.int(d, mut at), 0, count)
+            let what = folio.bus.number(d, mut at)
+            let from: i32 = 0
+            let to = count
+            if what == 0 { from = n; to = std.num.min(n + 1, count) }
+            else if what == 1 {
+                from = n
+                to = n
+                while from > 0 && list[from.to_u64() - 1] != ' ' { from -= 1 }
+                while to < count && list[to.to_u64()] != ' ' { to += 1 }
+            }
+            b.text(part(list, from, to))
+            b.int(from)
+            b.int(to)
+            .Some("sii")
+        },
+        "GetNSelections" => { b.int(if t.at == t.mark { 0 } else { 1 }); .Some("i") },
+        "GetSelection" => { b.int(std.num.min(t.at, t.mark)); b.int(std.num.max(t.at, t.mark)); .Some("ii") },
+        "SetCaretOffset" | "AddSelection" | "RemoveSelection" | "SetSelection" => { b.flag(false); .Some("b") },
+        _ => .None,
+    }
+}
+
+/// Where things are. A window on Wayland does not know its place, and takes it for the screen's
+/// corner, as Qt does.
+priv fn Access.component(a: Access, s: Spot, m: folio.bus.Message, mut b: folio.bus.Body) -> Option<str> {
+    let p = match s { .Thing(w, t) => a.told[w].things[t].box, .Window(w) => a.told[w].whole(), _ => return .None }
+    let d = m.body.view_of()
+    let at: u64 = 0
+    match m.member {
+        "GetExtents" => {
+            b.align(8)
+            for v in [p.x, p.y, p.w, p.h] { b.int(v.to_i32()) }
+            .Some("(iiii)")
+        },
+        "GetPosition" => { b.int(p.x.to_i32()); b.int(p.y.to_i32()); .Some("ii") },
+        "GetSize" => { b.int(p.w.to_i32()); b.int(p.h.to_i32()); .Some("ii") },
+        "Contains" => {
+            let x = folio.bus.int(d, mut at).to_f64()
+            b.flag(p.has(x, folio.bus.int(d, mut at).to_f64()))
+            .Some("b")
+        },
+        "GetAccessibleAtPoint" => {
+            let x = folio.bus.int(d, mut at).to_f64()
+            let y = folio.bus.int(d, mut at).to_f64()
+            let found = if p.has(x, y) { a.path(s) } else { NULL.clone() }
+            // The last one lies on top, and what is in a menu or dialog comes after that.
+            if s is .Window(w) { for t in a.told[w].things { if t.box.has(x, y) { found = path_of(a.told[w].window, t.key) } } }
+            a.put(mut b, found)
+            .Some("(so)")
+        },
+        "GetLayer" => { b.number(if s is .Window(_) { 7 } else { 3 }); .Some("u") },
+        "GetMDIZOrder" => { b.align(2); b.short(0); .Some("n") },
+        "GetAlpha" => { b.float(1.0); .Some("d") },
+        "GrabFocus" | "SetExtents" | "SetPosition" | "SetSize" | "ScrollTo" | "ScrollToPoint" => { b.flag(false); .Some("b") },
+        _ => .None,
+    }
+}
+/// All there is to a window: from the corner to where the things in it end.
+priv fn Told.whole(w: Told) -> folio.scene.Box {
+    let right: f64 = 0.0
+    let foot: f64 = 0.0
+    for t in w.things { right = std.num.max(right, t.box.right()); foot = std.num.max(foot, t.box.bottom()) }
+    folio.scene.box(0.0, 0.0, right, foot)
+}
+
+priv const PROPERTIES: [str; 19] = ["Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId", "HelpText", "ToolkitName", "Version", "AtspiVersion", "ToolkitVersion", "Id", "NActions", "CharacterCount", "CaretOffset", "MinimumValue", "MaximumValue", "MinimumIncrement", "CurrentValue"]
+
+/// Writes a property as a variant. False for one that is not known.
+priv fn Access.property(a: Access, s: Spot, interface: str, what: str, mut b: folio.bus.Body) -> bool {
+    let t: Option<Thing> = match s { .Thing(w, n) => .Some(a.told[w].things[n].clone()), _ => .None }
+    let said: Option<str> = match interface {
+        "Accessible" => match what {
+            "Name" => .Some(match s { .Window(w) => a.told[w].name.clone(), .Program => "Files", _ => if t is .Some(t) { t.name.clone() } else { "" } }),
+            "Description" | "HelpText" => .Some(if t is .Some(t) { t.about.clone() } else { "" }),
+            "Locale" => .Some(std.text.replace(a.language, "-", "_")),
+            "AccessibleId" => .Some(if t is .Some(t) { t.key.clone() } else { "" }),
+            _ => .None,
+        },
+        "Application" => match what { "ToolkitName" => .Some("Folio"), "Version" | "ToolkitVersion" => .Some(folio.VERSION.clone()), "AtspiVersion" => .Some("2.1"), _ => .None },
+        _ => .None,
+    }
+    if said is .Some(text) {
+        b.variant("s")
+        b.text(text)
+        return true
+    }
+    if interface == "Accessible" && what == "Parent" {
+        b.variant("(so)")
+        if s == .Program {
+            b.align(8)
+            b.text(a.owner)
+            b.text(if a.desktop.is_empty() { NULL } else { a.desktop })
+        } else { a.put(mut b, a.parent(s)) }
+        return true
+    }
+    let reads = if t is .Some(t) { t.role.reads() } else { false }
+    if interface == "Value" && t is .Some(t) {
+        if t.role != .Slider { return false }
+        let v: f64 = match what { "MinimumValue" => 0.0, "MaximumValue" => t.mark.to_f64(), "CurrentValue" => t.at.to_f64(), "MinimumIncrement" => 0.0, _ => return false }
+        b.variant("d")
+        b.float(v)
+        return true
+    }
+    let count: i32 = match what {
+        "ChildCount" if interface == "Accessible" => a.children(s).len().to_i32(),
+        "Id" if interface == "Application" => 0,
+        "NActions" if interface == "Action" => if t is .Some(t) { t.role.acts().len().to_i32() } else { return false },
+        "CharacterCount" if interface == "Text" && reads => if t is .Some(t) { letters(t.text).len().to_i32() } else { return false },
+        "CaretOffset" if interface == "Text" && reads => if t is .Some(t) { t.at } else { return false },
+        _ => return false,
+    }
+    b.variant("i")
+    b.int(count)
+    true
+}
+
+/// Asks what a reader would, and answers what comes back.
+priv fn asks(mut a: Access, mut them: folio.bus.Bus, path: str, interface: str, member: str, signature: str = "", move b: folio.bus.Body = folio.bus.Body.new()) -> folio.bus.Message needs { folio.sys.Sys } {
+    let serial = them.call("x", path, interface, member, signature, b)
+    them.flush()
+    a.advance()
+    them.wait(serial, 1000)
+}
+priv fn gets(mut a: Access, mut them: folio.bus.Bus, path: str, interface: str, what: str) -> folio.bus.Value needs { folio.sys.Sys } {
+    let b = folio.bus.Body.new()
+    b.text("$ATSPI$interface")
+    b.text(what)
+    let m = asks(mut a, mut them, path, "org.freedesktop.DBus.Properties", "Get", "ss", move b)
+    let at: u64 = 0
+    if m.kind == folio.bus.ANSWER { folio.bus.value(m.body.view_of(), mut at) } else { .Other }
+}
+/// The signals that came, as "Member:what" or with the numbers they have.
+priv fn heard(mut them: folio.bus.Bus) -> str needs { folio.sys.Sys } {
+    let out: Vec<str> = []
+    for m in them.receive() {
+        if m.kind != folio.bus.SIGNAL { continue }
+        let at: u64 = 0
+        let what = folio.bus.text(m.body.view_of(), mut at)
+        out.push("${folio.text.name_of(m.path)} ${m.member}:$what ${folio.bus.int(m.body.view_of(), mut at)}")
+    }
+    std.text.join(out, ", ")
+}
+test "a screen reader is told what there is and what changes, and can press and write" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let (us, them) = folio.bus.ends()
+        let a = Access { bus: move us }
+        a.bus.name = ":1.7"
+        // The first call on a connection is its greeting.
+        them.signal("/", "x", "Hello", "", folio.bus.Body.new())
+        a.embed = 1
+        let name = Thing { key: "input_0", role: .Field, name: "Name", text: "née", at: 3, mark: 1, inside: "dialog", focused: true, box: folio.scene.box(10.0, 20.0, 100.0, 30.0) }
+        let ok = Thing { key: "button_1", role: .Button, name: "OK", inside: "dialog" }
+        let ask = Thing { key: "dialog", role: .Dialog, name: "Rename" }
+        let back = Thing { key: "back_0", role: .Button, name: "Back", off: true }
+        a.tell(3, "Home", true, [back.clone(), ask.clone(), name.clone(), ok.clone()])
+        assert heard(mut them) == "root ChildrenChanged:add 0, w3 Activate: 0, w3 StateChanged:active 1, w3 ChildrenChanged:add 0, w3 ChildrenChanged:add 1, dialog ChildrenChanged:add 2, input_0 StateChanged:focused 1, dialog ChildrenChanged:add 2"
+        assert gets(mut a, mut them, "${ROOT}root", "Accessible", "ChildCount").number() == 1.0 && gets(mut a, mut them, "${ROOT}w3", "Accessible", "ChildCount").number() == 2.0
+        assert gets(mut a, mut them, "${ROOT}w3", "Accessible", "Name").text() == "Home" && gets(mut a, mut them, "${ROOT}w3/dialog", "Accessible", "ChildCount").number() == 2.0
+        assert gets(mut a, mut them, "${ROOT}w3/input_0", "Text", "CharacterCount").number() == 3.0 && gets(mut a, mut them, "${ROOT}w3/button_1", "Text", "CharacterCount") is .Other
+        assert asks(mut a, mut them, "${ROOT}w3/nothing", "${ATSPI}Accessible", "GetRole").kind == folio.bus.ERROR && asks(mut a, mut them, "${ROOT}w4", "${ATSPI}Accessible", "GetRole").kind == folio.bus.ERROR
+        let at: u64 = 0
+        let m = asks(mut a, mut them, "${ROOT}w3/input_0", "${ATSPI}Text", "GetSelection")
+        assert folio.bus.int(m.body.view_of(), mut at) == 1 && folio.bus.int(m.body.view_of(), mut at) == 3
+        // Pressing what is off does nothing.
+        for (key, does) in [("back_0", false), ("button_1", true)] {
+            let b = folio.bus.Body.new()
+            b.int(0)
+            let m = asks(mut a, mut them, "${ROOT}w3/$key", "${ATSPI}Action", "DoAction", "i", move b)
+            let at: u64 = 0
+            assert (folio.bus.number(m.body.view_of(), mut at) == 1) == does && a.wishes.len() == (if does { 1 } else { 0 })
+        }
+        let b = folio.bus.Body.new()
+        b.int(2)
+        b.text("ü")
+        let _ = asks(mut a, mut them, "${ROOT}w3/input_0", "${ATSPI}EditableText", "InsertText", "is", move b)
+        assert a.wishes.len() == 2 && a.wishes[0] is .Press(w, key) && w == 3 && key == "button_1" && a.wishes[1] is .Write(_, _, text) && text == "néüe"
+        // Only what changed is said.
+        let typed = name.clone()
+        typed.text = "nüxe"
+        typed.at = 3
+        typed.mark = 3
+        a.tell(3, "Home", true, [back.clone(), ask.clone(), typed.clone(), ok.clone()])
+        assert heard(mut them) == "input_0 TextChanged:delete 1, input_0 TextChanged:insert 1, input_0 TextSelectionChanged: 0"
+        a.tell(3, "Home", true, [back.clone(), ask.clone(), typed, ok])
+        assert heard(mut them) == ""
+        let back = back
+        back.off = false
+        a.tell(3, "Work", false, [back])
+        assert heard(mut them) == "w3 PropertyChange:accessible-name 0, w3 ChildrenChanged:remove -1, input_0 StateChanged:focused 0, dialog ChildrenChanged:remove -1, dialog ChildrenChanged:remove -1, w3 Deactivate: 0, w3 StateChanged:active 0, back_0 StateChanged:enabled 1, back_0 StateChanged:sensitive 1"
+        a.closed(3)
+        assert heard(mut them) == "root ChildrenChanged:remove -1" && gets(mut a, mut them, "${ROOT}root", "Accessible", "ChildCount").number() == 0.0
+        a.bus.close()
+        them.close()
+    }
+}

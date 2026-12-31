@@ -161,11 +161,11 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Omarchy's colours, light and dark, followed live | `theme.cpp` | `theme`, `looks` | works | test "colours come from Omarchy's file"; beside with two themes; changed while running |
 | Text size and font, followed live | `theme.cpp` | `theme`, `looks`, `ink` | works | test "the size of text comes from the shell's settings"; beside at 12 and 18; changed while running. The fonts of the last start are used at first, and checked after the first frame |
 | Round corners as Hyprland has them | `theme.cpp` | `looks` | works | beside, with a stand-in that answers as Hyprland does: menus and dialogs. The original can't round pictures in software, so those were seen here only |
-| 50 catalogs of languages: texts, plurals, dates, numbers, digits; followed live | `translator.cpp`, `src/i18n` | `words`, `share/folio/i18n`, `formats` | works | the same catalogs byte for byte; tests in `words`; beside in Arabic, Persian, German and Japanese; changed while running. Of 406 sentences, 13 are never said here: the field's menu, and Qt's own errors and missing packages |
+| 50 catalogs of languages: texts, plurals, dates, numbers, digits; followed live | `translator.cpp`, `src/i18n` | `words`, `share/folio/i18n`, `formats` | works | the same catalogs byte for byte; tests in `words`; beside in Arabic, Persian, German and Japanese; changed while running. Of 417 sentences, 10 are never said here: Qt's own errors and missing packages |
 | From the right to the left | `LayoutMirroring` | all that draws | works, but | test "read from the right, columns go on to the left"; beside in Arabic: list, columns, grid, menu. See the grid's badges above |
 | Scripts, ligatures, emoji, fonts that vary | Qt, HarfBuzz | `shaping`, `ligatures`, `ink` | works | beside with Arabic, Devanagari and Japanese names |
 | Screens with 1.5 pixels to the unit | Qt | `wayland`, `ink` | works | changed while running, in Sway |
-| **Names of controls for screen readers** | `Accessible` in seven QML files | | **missing** | by reading: nothing speaks AT-SPI here |
+| Names of controls for screen readers | `Accessible` in seven QML files | `told`, `access` | works | read, pressed and written through libatspi, beside what the original's own tree says: window, menu, dialogs, previews. Tests in `access` and `popup_tests`. Never tried with Orca itself. Files and scroll bars are not told: the original does not tell files either |
 | X11 | through Qt | | differs | Wayland only |
 
 ## Differs on purpose
