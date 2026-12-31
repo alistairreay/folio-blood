@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""Plays pointer and keyboard into a wlroots compositor or Hyprland, and takes pictures.
+
+    drive click 400 300 key Ctrl+l type "/tmp" key Return wait 300 shot after.png
+
+Commands, as many as you like in one call, or one or more on each line of stdin:
+
+    move X Y                      the pointer, in the output's logical pixels
+    click [left|right|middle] [X Y]
+    double [X Y]                  two quick clicks
+    down [BUTTON]   up [BUTTON]   hold and let go
+    drag X1 Y1 X2 Y2 [MS]         press, move in steps at 60 Hz, let go; 400 ms unless said
+    scroll DY [STEPS] [HZ]        as a finger on a touchpad: DY pixels a step, down is positive; 1 step, 60 Hz
+    hscroll DX [STEPS] [HZ]       the same sideways
+    wheel CLICKS [HZ]             as a mouse wheel: 15 pixels a click, down is positive; 20 a second
+    key CHORD                     Ctrl+Shift+n, Return, F5, Page_Down, Super+Left, é
+    keydown CHORD   keyup CHORD   hold and let go
+    type TEXT                     any characters
+    wait MS
+    shot FILE.png                 with grim
+    tap X Y   swipe X1 Y1 X2 Y2 [MS]   a finger on a touchscreen, through /dev/uinput (see below)
+    size                          prints the output's logical size
+    quit                          ends the helper
+
+The first call leaves a helper running, which holds a pointer and a keyboard until the compositor
+ends or `quit`. It has to: a compositor without devices tells programs there is no keyboard, and a
+program needs a moment to take one up when it appears. Keys sent before that are lost, which is why
+`wtype`, whose keyboard lives only while it types, reaches some programs and not others.
+
+Touch has no such protocol. `tap` and `swipe` make a touchscreen in the kernel, which needs write
+access to /dev/uinput and a compositor that reads real devices, not a headless one.
+
+Only Python's standard library is used. --output NAME picks an output, else the first one is taken."""
+
+import array, fcntl, json, os, select, shlex, socket, struct, subprocess, sys, time, zlib
+
+BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112, "back": 0x113, "forward": 0x114}
+MODIFIERS = {"shift": (42, 1), "ctrl": (29, 4), "control": (29, 4), "alt": (56, 8), "super": (125, 64), "meta": (125, 64)}
+NAMES = {
+    "escape": 1, "esc": 1, "backspace": 14, "tab": 15, "return": 28, "enter": 28, "space": 57, "capslock": 58, "print": 99,
+    "home": 102, "up": 103, "page_up": 104, "pageup": 104, "prior": 104, "left": 105, "right": 106, "end": 107, "down": 108,
+    "page_down": 109, "pagedown": 109, "next": 109, "insert": 110, "delete": 111, "del": 111, "menu": 127, "back": 158, "forward": 159,
+    "kp_enter": 96, "plus": (13, 1), "minus": (12, 0), "f11": 87, "f12": 88, **{f"f{i}": 58 + i for i in range(1, 11)},
+}
+# Where each character is on a US keyboard: (key, whether with Shift).
+PLACES = {" ": (57, 0), "\n": (28, 0), "\t": (15, 0)}
+for start, plain, shifted in (
+    (2, "1234567890-=", "!@#$%^&*()_+"), (16, "qwertyuiop[]", "QWERTYUIOP{}"), (30, "asdfghjkl;'`", 'ASDFGHJKL:"~'),
+    (43, "\\zxcvbnm,./", "|ZXCVBNM<>?"),
+):
+    for i, (a, b) in enumerate(zip(plain, shifted)):
+        PLACES[a], PLACES[b] = (start + i, 0), (start + i, 1)
+# Keys the US layout leaves empty. Characters it lacks get one of these.
+SPARE = [85, 89, 95, 112, 124, 141, 146, 160, 170, 175, 176, 189, 194, 209, 211, 214, 222, 240]
+
+
+class Wrong(Exception):
+    """What went wrong, in words for the one who called."""
+
+
+def now():
+    return int(time.monotonic() * 1000) & 0xFFFFFFFF
+
+
+def fixed(v):
+    return struct.pack("=i", round(v * 256))
+
+
+def text(s):
+    b = s.encode() + b"\0"
+    return struct.pack("=I", len(b)) + b + b"\0" * (-len(b) % 4)
+
+
+def read_text(b, at):
+    n, = struct.unpack_from("=I", b, at)
+    return b[at + 4 : at + 3 + n].decode(errors="replace"), at + 4 + (n + 3 & ~3)
+
+
+def display_path():
+    name = os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+    if name.startswith("/"):
+        return name
+    if not os.environ.get("XDG_RUNTIME_DIR"):
+        raise Wrong("XDG_RUNTIME_DIR isn't set, so the compositor can't be found")
+    return os.path.join(os.environ["XDG_RUNTIME_DIR"], name)
+
+
+class Wire:
+    """A connection to the compositor: requests out, events in."""
+
+    def __init__(self, path):
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        try:
+            self.socket.connect(path)
+        except OSError as e:
+            raise Wrong(f"no compositor at {path}: {e.strerror}")
+        self.last, self.rest, self.heard = 1, b"", {1: self.on_display}
+
+    def new(self, heard=None):
+        self.last += 1
+        if heard:
+            self.heard[self.last] = heard
+        return self.last
+
+    def send(self, thing, number, *args, fd=None):
+        body = b"".join(struct.pack("=I", a) if isinstance(a, int) else a for a in args)
+        message = struct.pack("=II", thing, len(body) + 8 << 16 | number) + body
+        with_fd = [] if fd is None else [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))]
+        try:
+            self.socket.sendmsg([message], with_fd)
+        except OSError:
+            self.read(0)  # What the compositor said before it hung up explains more.
+            raise Wrong("the compositor closed the connection")
+
+    def on_display(self, number, body):
+        if number == 0:
+            thing, code = struct.unpack_from("=II", body)
+            raise Wrong(f"the compositor refused: {read_text(body, 8)[0]} (object {thing}, error {code})")
+
+    def read(self, seconds):
+        """Takes in the events there are, waiting at most that long for the first. False when the compositor is gone."""
+        while select.select([self.socket], [], [], seconds)[0]:
+            seconds = 0
+            try:
+                data = self.socket.recv(65536)
+            except ConnectionError:
+                return False
+            if not data:
+                return False
+            self.rest += data
+            while len(self.rest) >= 8:
+                thing, word = struct.unpack_from("=II", self.rest)
+                if len(self.rest) < word >> 16:
+                    break
+                body, self.rest = self.rest[8 : word >> 16], self.rest[word >> 16 :]
+                if thing in self.heard:
+                    self.heard[thing](word & 0xFFFF, body)
+        return True
+
+    def sync(self):
+        """Waits until the compositor has done all that was asked."""
+        done = []
+        self.send(1, 0, self.new(lambda number, body: done.append(1)))
+        end = time.monotonic() + 5
+        while not done:
+            if not self.read(0.2) or time.monotonic() > end:
+                raise Wrong("the compositor doesn't answer")
+
+
+class Driver:
+    """A pointer and a keyboard of our own in the compositor."""
+
+    def __init__(self, output=None):
+        self.wire = Wire(display_path())
+        self.found, self.outputs, self.held, self.extra = {}, {}, 0, []
+        registry = self.wire.new(self.on_global)
+        self.registry = registry
+        self.wire.send(1, 1, registry)
+        self.wire.sync()
+        seat = self.bind("wl_seat", 1)
+        pointers = self.bind("zwlr_virtual_pointer_manager_v1", 2)
+        keyboards = self.bind("zwp_virtual_keyboard_manager_v1", 1)
+        area = self.choose(output)
+        self.width, self.height = area["size"]
+        self.pointer, self.keyboard = self.wire.new(), self.wire.new()
+        if self.found["zwlr_virtual_pointer_manager_v1"][0][1] >= 2:
+            self.wire.send(pointers, 2, seat, area["id"], self.pointer)
+        else:
+            self.wire.send(pointers, 0, seat, self.pointer)
+        self.wire.send(keyboards, 0, seat, self.keyboard)
+        self.send_keymap()
+        self.move(self.width / 2, self.height / 2)
+        self.wire.sync()
+        # Programs that are already there see the new keyboard, ask for it and are told that they have the focus.
+        time.sleep(0.3)
+
+    def on_global(self, number, body):
+        if number == 0:
+            name, = struct.unpack_from("=I", body)
+            kind, at = read_text(body, 4)
+            self.found.setdefault(kind, []).append((name, struct.unpack_from("=I", body, at)[0]))
+
+    def bind(self, kind, version, which=0, heard=None):
+        if kind not in self.found:
+            raise Wrong(f"this compositor has no {kind}; sway, other wlroots compositors and Hyprland do")
+        name, offered = self.found[kind][which]
+        thing = self.wire.new(heard)
+        self.wire.send(self.registry, 0, name, text(kind), min(version, offered), thing)
+        return thing
+
+    def choose(self, wanted):
+        """The output to work on, with its size as programs see it: scaled and turned."""
+        manager = self.bind("zxdg_output_manager_v1", 3)
+        areas = []
+        for i in range(len(self.found.get("wl_output", []))):
+            area = {"id": self.bind("wl_output", 1, i), "size": (0, 0), "name": ""}
+
+            def heard(number, body, area=area):
+                if number == 1:
+                    area["size"] = struct.unpack("=ii", body)
+                elif number == 3:
+                    area["name"] = read_text(body, 0)[0]
+
+            self.wire.send(manager, 1, self.wire.new(heard), area["id"])
+            areas.append(area)
+        self.wire.sync()
+        for area in areas:
+            if area["size"][0] > 0 and wanted in (None, area["name"]):
+                return area
+        raise Wrong(f"no output {wanted or ''}; there are: {', '.join(a['name'] for a in areas) or 'none'}")
+
+    # The keyboard
+
+    def send_keymap(self):
+        codes = "".join(f" <DR{i:02}> = {SPARE[i] + 8};" for i in range(len(self.extra)))
+        signs = "".join(f" key <DR{i:02}> {{ [ U{ord(c):04X} ] }};" for i, c in enumerate(self.extra))
+        keymap = (
+            f'xkb_keymap {{ xkb_keycodes {{ include "evdev+aliases(qwerty)"{codes} }}; xkb_types {{ include "complete" }}; '
+            f'xkb_compatibility {{ include "complete" }}; xkb_symbols {{ include "pc+us+inet(evdev)"{signs} }}; }};'
+        ).encode() + b"\0"
+        fd = os.memfd_create("keymap")
+        os.write(fd, keymap)
+        self.wire.send(self.keyboard, 0, 1, len(keymap), fd=fd)
+        os.close(fd)
+
+    def place(self, sign):
+        """The key and Shift for a character, after giving it a key if it has none."""
+        if sign in PLACES:
+            return PLACES[sign]
+        if sign not in self.extra:
+            if len(self.extra) == len(SPARE):
+                self.extra = []
+            self.extra.append(sign)
+            self.send_keymap()
+            self.wire.sync()
+            time.sleep(0.05)
+        return SPARE[self.extra.index(sign)], 0
+
+    def press(self, code, down):
+        self.wire.send(self.keyboard, 1, now(), code, int(down))
+
+    def hold(self, code, mask, down):
+        self.press(code, down)
+        self.held = self.held | mask if down else self.held & ~mask
+        self.wire.send(self.keyboard, 2, self.held, 0, 0, 0)
+
+    def chord(self, name, down=True, up=True):
+        parts = name[:-1].split("+") if name.endswith("+") else name.split("+")
+        parts = [p for p in parts if p] + (["+"] if name.endswith("+") else [])
+        holds, plain = [], []
+        for part in parts:
+            if part.lower() in MODIFIERS:
+                holds.append(MODIFIERS[part.lower()])
+            elif part.lower() in NAMES:
+                place = NAMES[part.lower()]
+                plain.append(place if isinstance(place, tuple) else (place, 0))
+            elif len(part) == 1:
+                # A letter names its key: Ctrl+N is Ctrl+n, and Shift has to be said.
+                plain.append(self.place(part.lower() if len(parts) > 1 else part))
+            else:
+                raise Wrong(f"no key is called {part}")
+        if any(shift for _, shift in plain) and MODIFIERS["shift"] not in holds:
+            holds.append(MODIFIERS["shift"])
+        if down:
+            for code, mask in holds:
+                self.hold(code, mask, True)
+            for code, _ in plain:
+                self.press(code, True)
+        if down and up:
+            self.pause(8)
+        if up:
+            for code, _ in reversed(plain):
+                self.press(code, False)
+            for code, mask in reversed(holds):
+                self.hold(code, mask, False)
+
+    def type(self, words):
+        for sign in words:
+            code, shift = self.place(sign)
+            if shift:
+                self.hold(*MODIFIERS["shift"], True)
+            self.press(code, True)
+            self.press(code, False)
+            if shift:
+                self.hold(*MODIFIERS["shift"], False)
+            self.pause(4)
+
+    # The pointer
+
+    def move(self, x, y):
+        self.at = x, y
+        self.wire.send(self.pointer, 1, now(), *(max(0, round(v * 64)) for v in (x, y, self.width, self.height)))
+        self.wire.send(self.pointer, 4)
+
+    def button(self, name, down):
+        self.wire.send(self.pointer, 2, now(), BUTTONS[name], int(down))
+        self.wire.send(self.pointer, 4)
+
+    def click(self, name="left", times=1):
+        for i in range(times):
+            self.pause(60 if i else 0)
+            self.button(name, True)
+            self.pause(20)
+            self.button(name, False)
+
+    def drag(self, x1, y1, x2, y2, ms=400):
+        self.move(x1, y1)
+        self.pause(30)
+        self.button("left", True)
+        self.pause(60)
+        self.glide(ms, lambda t: self.move(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t))
+        self.pause(80)
+        self.button("left", False)
+
+    def glide(self, ms, step):
+        """Calls step with 0 to 1, 60 times a second."""
+        count = max(1, round(ms * 60 / 1000))
+        self.beat(count, 60, lambda i: step((i + 1) / count))
+
+    def beat(self, count, hz, step):
+        """Calls step count times, at even distances that don't drift."""
+        start = time.monotonic()
+        for i in range(count):
+            step(i)
+            self.pause(max(0, (start + (i + 1) / hz - time.monotonic()) * 1000))
+
+    def scroll(self, distance, steps=1, hz=60, axis=0):
+        def step(i):
+            self.wire.send(self.pointer, 5, 1)
+            self.wire.send(self.pointer, 3, now(), axis, fixed(distance))
+            self.wire.send(self.pointer, 4)
+
+        self.beat(steps, hz, step)
+        self.wire.send(self.pointer, 5, 1)
+        self.wire.send(self.pointer, 6, now(), axis)
+        self.wire.send(self.pointer, 4)
+
+    def wheel(self, clicks, hz=20):
+        way = 1 if clicks > 0 else -1
+
+        def step(i):
+            self.wire.send(self.pointer, 5, 0)
+            self.wire.send(self.pointer, 7, now(), 0, fixed(15 * way), struct.pack("=i", way))
+            self.wire.send(self.pointer, 4)
+
+        self.beat(abs(clicks), hz, step)
+
+    def pause(self, ms):
+        end = time.monotonic() + ms / 1000
+        while True:
+            left = max(0, end - time.monotonic())
+            if not self.wire.read(left):
+                raise Wrong("the compositor is gone")
+            if left == 0:
+                return
+
+
+class Finger:
+    """A touchscreen of our own in the kernel, for compositors that read real devices."""
+
+    def __init__(self, width, height):
+        self.size = width, height
+        try:
+            self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError as e:
+            raise Wrong(f"touch needs /dev/uinput, and it can't be opened: {e.strerror}")
+        most = 32767
+        set_event, set_key, set_axis, set_property = 0x40045564, 0x40045565, 0x40045567, 0x4004556E
+        for call, value in ((set_event, 1), (set_event, 3), (set_key, 0x14A), (set_property, 1), *((set_axis, a) for a in (0, 1, 0x2F, 0x35, 0x36, 0x39))):
+            fcntl.ioctl(self.fd, call, value)
+        for axis, high in ((0, most), (1, most), (0x2F, 0), (0x35, most), (0x36, most), (0x39, 65535)):
+            # struct uinput_abs_setup; the resolution keeps libinput from asking for the screen's size.
+            fcntl.ioctl(self.fd, 0x401C5504, struct.pack("=Hxx6i", axis, 0, 0, high, 0, 0, 100))
+        fcntl.ioctl(self.fd, 0x405C5503, struct.pack("=HHHH80sI", 3, 1, 1, 1, b"drive touchscreen", 0))
+        fcntl.ioctl(self.fd, 0x5501)
+        time.sleep(1)  # udev and the compositor have to find it.
+        self.count = 0
+
+    def put(self, *events):
+        for kind, code, value in (*events, (0, 0, 0)):
+            os.write(self.fd, struct.pack("@llHHi", 0, 0, kind, code, value))
+
+    def spots(self, x, y):
+        x, y = (max(0, min(32767, round(v / size * 32767))) for v, size in zip((x, y), self.size))
+        return (3, 0x35, x), (3, 0x36, y), (3, 0, x), (3, 1, y)
+
+    def down(self, x, y):
+        self.count += 1
+        self.put((3, 0x2F, 0), (3, 0x39, self.count), *self.spots(x, y), (1, 0x14A, 1))
+
+    def move(self, x, y):
+        self.put((3, 0x2F, 0), *self.spots(x, y))
+
+    def up(self):
+        self.put((3, 0x2F, 0), (3, 0x39, -1), (1, 0x14A, 0))
+
+
+def is_number(s):
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+def play(driver, words, folder="."):
+    """Runs commands, and answers what they print."""
+    words, said = list(words), []
+
+    def numbers(least, most):
+        found = []
+        while words and len(found) < most and is_number(words[0]):
+            found.append(float(words.pop(0)))
+        if len(found) < least:
+            raise Wrong(f"{command} needs {least} numbers")
+        return found
+
+    def word():
+        if not words:
+            raise Wrong(f"{command} needs something after it")
+        return words.pop(0)
+
+    def button():
+        return words.pop(0) if words and words[0] in BUTTONS else "left"
+
+    def finger():
+        if not getattr(driver, "finger", None):
+            driver.finger = Finger(driver.width, driver.height)
+        return driver.finger
+
+    while words:
+        command = words.pop(0)
+        if command == "move":
+            driver.move(*numbers(2, 2))
+        elif command in ("click", "double"):
+            name, spot = button(), numbers(0, 2)
+            if len(spot) == 2:
+                driver.move(*spot)
+                driver.pause(20)
+            driver.click(name, 2 if command == "double" else 1)
+        elif command in ("down", "up"):
+            driver.button(button(), command == "down")
+        elif command == "drag":
+            driver.drag(*numbers(4, 5))
+        elif command in ("scroll", "hscroll"):
+            distance, steps, hz = fill(numbers(1, 3), 3, 1, 60)
+            driver.scroll(distance, int(steps), hz, int(command == "hscroll"))
+        elif command == "wheel":
+            clicks, hz = fill(numbers(1, 2), 2, 20)
+            driver.wheel(int(clicks), hz)
+        elif command == "key":
+            driver.chord(word())
+        elif command == "keydown":
+            driver.chord(word(), up=False)
+        elif command == "keyup":
+            driver.chord(word(), down=False)
+        elif command == "type":
+            driver.type(word())
+        elif command == "wait":
+            driver.pause(*numbers(1, 1))
+        elif command == "shot":
+            file = os.path.join(folder, word())
+            driver.wire.sync()
+            done = subprocess.run(["grim", file], capture_output=True, text=True)
+            if done.returncode:
+                raise Wrong(f"grim: {done.stderr.strip()}")
+        elif command == "tap":
+            x, y = numbers(2, 2)
+            finger().down(x, y)
+            driver.pause(50)
+            finger().up()
+        elif command == "swipe":
+            x1, y1, x2, y2, ms = fill(numbers(4, 5), 5, 200)
+            finger().down(x1, y1)
+            driver.glide(ms, lambda t: finger().move(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t))
+            finger().up()
+        elif command == "size":
+            said.append(f"{driver.width} {driver.height}")
+        else:
+            raise Wrong(f"no command is called {command}")
+    driver.wire.sync()
+    return "\n".join(said)
+
+
+def fill(given, count, *defaults):
+    """The numbers given, made up to count with the last of the defaults."""
+    return given + list(defaults[len(defaults) - (count - len(given)) :])
+
+
+# The helper that stays
+
+def edition():
+    return zlib.crc32(open(os.path.realpath(__file__), "rb").read())
+
+
+def helper_path(output):
+    return f"{display_path()}.drive{'-' + output if output else ''}"
+
+
+def serve(output):
+    path = helper_path(output)
+    driver, mine = Driver(output), edition()
+    door = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    door.bind(path)
+    door.listen(8)
+    print("ready", flush=True)
+    os.dup2(os.open(os.devnull, os.O_RDWR), 1)
+    open_door = True
+    while open_door:
+        ready = select.select([door, driver.wire.socket], [], [])[0]
+        if driver.wire.socket in ready and not driver.wire.read(0):
+            break
+        if door not in ready:
+            continue
+        guest, _ = door.accept()
+        with guest, guest.makefile("rw") as talk:
+            line = talk.readline()
+            if not line:
+                continue
+            asked = json.loads(line)
+            if asked["edition"] != mine or asked["words"] == ["quit"]:
+                answer, open_door = {"left": True}, False
+                os.unlink(path)
+            else:
+                try:
+                    answer = {"said": play(driver, asked["words"], asked["folder"])}
+                except Wrong as e:
+                    answer = {"wrong": str(e)}
+            try:
+                talk.write(json.dumps(answer) + "\n")
+            except OSError:
+                pass
+
+
+def ask(words, output):
+    """Hands the commands to the helper, and starts it first if there is none, or an older one."""
+    path = helper_path(output)
+    with open(path + ".lock", "w") as lock:
+        for _ in range(3):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            line = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+            try:
+                line.connect(path)
+            except OSError:
+                if words == ["quit"]:
+                    return ""
+                more = ["--output", output] if output else []
+                helper = subprocess.Popen(
+                    [sys.executable, os.path.realpath(__file__), *more, "--serve"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True, start_new_session=True, cwd="/")
+                if helper.stdout.readline() != "ready\n":
+                    raise Wrong(helper.stderr.read().strip().removeprefix("drive: "))
+                continue
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+            with line, line.makefile("rw") as talk:
+                talk.write(json.dumps({"edition": edition(), "words": words, "folder": os.getcwd()}) + "\n")
+                talk.flush()
+                answer = talk.readline()
+            if not answer:
+                raise Wrong("the helper ended; is the compositor still there?")
+            answer = json.loads(answer)
+            if "wrong" in answer:
+                raise Wrong(answer["wrong"])
+            if "said" in answer or words == ["quit"]:
+                return answer.get("said", "")
+    raise Wrong("the helper keeps ending")
+
+
+def main():
+    words, output = sys.argv[1:], None
+    if words[:1] == ["--output"] and len(words) > 1:
+        output, words = words[1], words[2:]
+    if words in (["-h"], ["--help"]) or not words and sys.stdin.isatty():
+        print(__doc__)
+        return
+    if words == ["--serve"]:
+        serve(output)
+    elif words and words != ["-"]:
+        print(ask(words, output) or "", end="\n" if words[-1] == "size" else "")
+    else:
+        for line in sys.stdin:
+            if words := shlex.split(line, comments=True):
+                said = ask(words, output)
+                print(said, flush=True) if said else None
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Wrong as e:
+        sys.exit(f"drive: {e}")
+    except KeyboardInterrupt:
+        sys.exit(130)
