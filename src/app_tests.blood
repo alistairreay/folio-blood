@@ -38,6 +38,8 @@ priv fn stage() -> Stage needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, std.s
     let _ = folio.sys.send_all(ends.second, first.view_of())
     let session = folio.wayland.Session { home: at.clone(), runtime: at.clone(), wayland: "", socket: "${ends.first}", cursor_theme: "default", cursor_size: 24 }
     let s = Stage { app: App.new(session, folio.looks.Looks.new(at), folio.places.Places.new(at, "$at/.config", "$at/.local/share")), jobs: folio.jobs.Jobs.new([]), fd: ends.second, at: at.clone() }
+    // Whoever runs the tests may have settings for a touchscreen, or for how files are shown.
+    s.app.desk.settings = folio.settings.at("$at/.config/folio/folio.conf")
     s.app.clock()
     let font = folio.child.run(["fc-match", "-f", "%{file}|%{index}|%{fontvariations}", "monospace"]).out
     s.app.kit.ink.set_fonts(font, font)
