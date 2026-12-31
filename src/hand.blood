@@ -775,7 +775,6 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
     if s.ctrl && s.other && sym == 's' {
         let on = !d.settings.folders_first()
         d.settings.set("General", "foldersFirst", if on { "true" } else { "false" })
-        for n in 0..f.halves.len() { f.halves[n].pane.resort(mut d) }
         say_order(mut f, d, .Folder, if on { "Folders first" } else { "Folders mixed in" })
         return
     }

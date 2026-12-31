@@ -39,9 +39,10 @@ priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, 
     let high = g.high
     let lines = ((c.folder.count().to_i64() + g.columns - 1) / g.columns).to_u64()
     let size = std.num.max((c.box.h / high / 2.0).ceil().to_u64(), 2)
+    let shape = stir((high * 64.0).to_u64(), stir((g.zoom * 64.0).to_u64(), g.columns.to_u64()))
     let state = folio.pane.Block {
         version: c.folder.version, wide: (c.box.w * 8.0).to_i32(),
-        look: stir(stir(stir(stir(epoch, if look.cursor { 1 } else { 0 }), look.cut.len()), (high * 64.0).to_u64()), (if look.tree { 4u64 } else { 0u64 }) + (match mode { .Columns => 0u64, .List => 1u64, .Grid => 2u64 })) | 1,
+        look: stir(stir(stir(stir(epoch, shape), if look.cursor { 1 } else { 0 }), look.cut.len()), (if look.tree { 4u64 } else { 0u64 }) + (match mode { .Columns => 0u64, .List => 1u64, .Grid => 2u64 })) | 1,
     }
     let show: [bool; 5] = [false; 5]
     if lines > 0 {
