@@ -689,11 +689,11 @@ pub fn spawn(mut pid: i32, program: str, input: i32, out: i32, err: i32, cwd: st
     r
 }
 
-/// How a program ended; `.None` while it runs.
+/// How a program ended: its exit code, or 256 and more when a signal ended it. `.None` while it runs.
 pub fn reap(pid: i32, wait: bool) -> Option<i32> needs { Sys } {
     let status: i32 = 0
     let r = Sys.waitpid_c(pid, mut status, if wait { 0 } else { 1 })
     if r == 0 { return .None }
     if r != pid { return .Some(255) }
-    .Some(if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) })
+    .Some(if status & 0x7f == 0 { (status >> 8) & 0xff } else { 256 + (status & 0x7f) })
 }

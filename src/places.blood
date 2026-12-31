@@ -195,7 +195,7 @@ priv fn Places.read_pins(p: Places, mut old: bool) -> Option<Vec<Pin>> needs { f
 
 priv fn parse(text: str) -> Option<Vec<Pin>> fails { std.json.Bad } {
     // The whole of it has to be right, not only the part that is looked at.
-    let _ = std.json.format_pretty(text)?
+    if !folio.text.is_json(text) { return .None }
     let c = std.json.Cursor.new(text)
     if c.kind()? != .Array { return .None }
     let out: Vec<Pin> = []

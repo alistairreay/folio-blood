@@ -1,0 +1,461 @@
+/// What plugins say, in their manifests and on their commands' output. See docs/plugins.md.
+namespace folio.manifest
+
+/// Text of a plugin: the English, and what goes in for its `%1`, `%2` and so on. Empty when there is
+/// none. It is translated when it is shown, so that another language needs no new answers.
+pub struct Text { pub parts: Vec<str> = [] }
+pub fn Text.is_empty(t: Text) -> bool { t.parts.is_empty() }
+
+pub struct Section { pub title: str, pub opened: bool, pub limit: u64 }
+pub struct View { pub title: str, pub label: str, pub icon: str, pub empty: str }
+/// Which files something is for: those in one of the folders and of one of the types.
+@derive(Eq)
+pub struct Scope { pub under: Vec<str> = [], pub types: Vec<str> = [] }
+pub struct Action {
+    pub id: str,
+    pub label: str,
+    pub command: Vec<str>,
+    pub fits: Scope,
+    /// In the menu for sharing, not in the main one.
+    pub share: bool = false,
+    /// For one of the plugin's items, or for one of `targets`: a menu of its own.
+    pub to_items: bool = false,
+    pub targets: Vec<(str, str)> = [],
+    pub files: bool = false,
+    pub single: bool = false,
+    pub detach: bool = false,
+    pub busy: str = "",
+}
+
+pub struct Manifest {
+    pub id: str = "",
+    pub dir: str = "",
+    pub required: Vec<str> = [],
+    pub poll: Vec<str> = [],
+    /// Seconds between two polls.
+    pub every: i64 = 15,
+    pub section: Option<Section> = .None,
+    pub view: Option<View> = .None,
+    pub actions: Vec<Action> = [],
+    pub details: Vec<str> = [],
+    pub details_for: Scope = Scope {},
+    pub words: folio.words.Words = folio.words.Words.english(),
+}
+
+/// What a click on an item does.
+@derive(Eq)
+pub enum Open { Nothing, Path(str), Mount { url: str, verified: bool }, Run(Vec<str>) }
+pub struct Item { pub id: str, pub name: str, pub icon: str, pub subtitle: Text, pub details: Vec<(Text, str)>, pub open: Open }
+/// Something a plugin says about a row of the sidebar.
+pub struct Mark { pub path: str, pub icon: str, pub tone: str, pub status: Text }
+/// What a poll said.
+pub struct Output {
+    pub items: Vec<Item> = [],
+    pub marks: Vec<Mark> = [],
+    /// The actions that can be used now; `.None` for all.
+    pub actions: Option<Vec<str>> = .None,
+    /// Tells whether another one says the same, even in parts that mean nothing to Folio.
+    pub print: u64 = 0,
+}
+/// What to do after an action.
+pub struct Reply { pub error: Text = Text {}, pub notice: Text = Text {}, pub copy: str = "", pub path: str = "" }
+
+// ---- JSON, where what is missing or of another kind is simply not there
+
+priv fn field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { c.get_field(key) catch { std.json.Bad { .. } => .None } }
+priv fn has_kind(c: std.json.Cursor, kind: std.json.Kind) -> bool { let k = c.kind() catch { std.json.Bad { .. } => return false }; k == kind }
+priv fn string(c: std.json.Cursor) -> str { if !has_kind(c, .Str) { return "" }; c.as_str() catch { std.json.Bad { .. } => "" } }
+priv fn word(c: std.json.Cursor, key: str, other: str = "") -> str { if field(c, key) is .Some(v) { if has_kind(v, .Str) { return string(v) } }; other.clone() }
+priv fn flag(c: std.json.Cursor, key: str) -> bool { if field(c, key) is .Some(v) { if has_kind(v, .Bool) { return v.as_bool() catch { std.json.Bad { .. } => false } } }; false }
+priv fn whole(c: std.json.Cursor, key: str, other: i64) -> i64 { if field(c, key) is .Some(v) { if has_kind(v, .Number) { return v.as_i64() catch { std.json.Bad { .. } => other } } }; other }
+/// A value as text, whatever it is.
+priv fn plain(c: std.json.Cursor) -> str {
+    if has_kind(c, .Str) { return string(c) }
+    if has_kind(c, .Number) || has_kind(c, .Bool) { return std.text.from_utf8_lossy(c.raw() catch { std.json.Bad { .. } => return "" }) }
+    ""
+}
+priv fn each(c: std.json.Cursor, visit: |std.json.Cursor| -> ()) {
+    if !has_kind(c, .Array) { return }
+    let c = c
+    loop {
+        let v = c.next_elem() catch { std.json.Bad { .. } => return }
+        let .Some(v) = v else { return }
+        visit(v)
+    }
+}
+/// A list of strings; `.None` when it is something else. One that is missing is empty.
+priv fn strings(c: std.json.Cursor, key: str) -> Option<Vec<str>> {
+    let .Some(list) = field(c, key) else { return .Some([]) }
+    let out: Vec<str> = []
+    let ok = has_kind(list, .Array)
+    each(list) { v => let s = string(v); if s.is_empty() { ok = false } else { out.push(s) } }
+    if ok { .Some(out) } else { .None }
+}
+/// A program and its arguments, so at least the program.
+priv fn command(c: std.json.Cursor, key: str) -> Vec<str> { strings(c, key) ?? [] }
+priv fn text(c: std.json.Cursor) -> Text {
+    let t = Text {}
+    if has_kind(c, .Str) { t.parts.push(string(c)); return t }
+    let first = true
+    each(c) { v => if first && !has_kind(v, .Str) { first = false } else if first || !t.parts.is_empty() { first = false; t.parts.push(plain(v)) } }
+    t
+}
+priv fn text_of(c: std.json.Cursor, key: str) -> Text { if field(c, key) is .Some(v) { text(v) } else { Text {} } }
+
+// ---- manifests
+
+/// Reads a manifest, or says what is wrong with it.
+pub fn parse(json: [u8]) -> Result<Manifest, str> {
+    if !folio.text.is_json(json) { return .Err("manifest.json isn't JSON") }
+    let root = std.json.Cursor.new(json)
+    if !has_kind(root, .Object) { return .Err("manifest.json isn't a JSON object") }
+    let .Some(version) = field(root, "folio") else { return .Err("manifest.json has no \"folio\" version") }
+    if whole(root, "folio", -1) != 1 { return .Err("written for version ${plain(version)} of the plugin interface, and Folio reads version 1") }
+    let m = Manifest {}
+    m.required = strings(root, "requires") ?? return .Err("\"requires\" isn't a list of programs")
+    if field(root, "poll") is .Some(poll) {
+        m.poll = command(poll, "command")
+        if m.poll.is_empty() { return .Err("\"poll\" has no command") }
+        m.every = std.num.clamp(whole(poll, "every", 15), 5, 86400)
+    }
+    if field(root, "section") is .Some(section) {
+        let title = word(section, "title")
+        if title.is_empty() { return .Err("the section has no title") }
+        let rows = word(section, "rows", "all")
+        if rows != "all" && rows != "opened" { return .Err("a section's rows are \"all\" or \"opened\"") }
+        // The rest of the items are found in the view.
+        if rows == "opened" && field(root, "view").is_none() { return .Err("a section of opened rows needs a view") }
+        m.section = .Some(Section { title, opened: rows == "opened", limit: std.num.max(1, whole(section, "limit", 6)).to_u64() })
+    }
+    if field(root, "view") is .Some(view) {
+        let title = word(view, "title")
+        if title.is_empty() { return .Err("the view has no title") }
+        m.view = .Some(View { label: word(view, "label", title), icon: word(view, "icon", "file"), empty: word(view, "empty"), title })
+    }
+    if field(root, "actions") is .Some(list) {
+        if !has_kind(list, .Array) { return .Err("\"actions\" isn't a list of actions") }
+        let wrong = ""
+        each(list) { v =>
+            match action(v) {
+                .Ok(a) => { for b in m.actions { if a.id == b.id { wrong = "two actions are called ${a.id}" } }; m.actions.push(a) },
+                .Err(e) => wrong = e,
+            }
+        }
+        if !wrong.is_empty() { return .Err(wrong) }
+    }
+    if field(root, "details") is .Some(details) {
+        m.details = command(details, "command")
+        let fits = scope_of(details)
+        if m.details.is_empty() || fits.is_none() { return .Err("\"details\" has no command") }
+        m.details_for = fits ?? Scope {}
+    }
+    .Ok(m)
+}
+
+priv fn scope_of(c: std.json.Cursor) -> Option<Scope> {
+    let .Some(under) = strings(c, "under") else { return .None }
+    let .Some(types) = strings(c, "types") else { return .None }
+    .Some(Scope { under, types })
+}
+
+priv fn action(c: std.json.Cursor) -> Result<Action, str> {
+    let .Some(fits) = scope_of(c) else { return .Err("an action needs an id, a label and a command") }
+    let menu = word(c, "menu", "main")
+    let a = Action {
+        id: word(c, "id"), label: word(c, "label"), command: command(c, "command"), fits, share: menu == "share", to_items: word(c, "to") == "items",
+        files: flag(c, "files"), single: flag(c, "single"), detach: flag(c, "detach"), busy: word(c, "busy"),
+    }
+    if a.id.is_empty() || a.label.is_empty() || a.command.is_empty() { return .Err("an action needs an id, a label and a command") }
+    if menu != "main" && menu != "share" { return .Err("an action's menu is \"main\" or \"share\"") }
+    let .Some(targets) = field(c, "targets") else { return .Ok(a) }
+    if a.to_items { return .Err("an action can't have both \"to\": \"items\" and \"targets\"") }
+    if !has_kind(targets, .Array) { return .Err("\"targets\" isn't a list of targets") }
+    let wrong = ""
+    each(targets) { t =>
+        let id = word(t, "id")
+        let name = word(t, "name")
+        if id.is_empty() || name.is_empty() { wrong = "a target needs an id and a name" }
+        for (other, _) in a.targets { if id == other { wrong = "two targets are called $id" } }
+        a.targets.push((id, name))
+    }
+    if a.targets.is_empty() { wrong = "\"targets\" can't be empty" }
+    if wrong.is_empty() { .Ok(a) } else { .Err(wrong) }
+}
+
+// ---- what commands print
+
+/// Reads the answer to a poll; `.None` when it isn't one.
+pub fn output(json: [u8]) -> Option<Output> {
+    if !folio.text.is_json(json) { return .None }
+    let root = std.json.Cursor.new(json)
+    if !has_kind(root, .Object) { return .None }
+    let out = Output { print: std.hash.xxh64(json, 0) }
+    if field(root, "items") is .Some(list) {
+        each(list) { v =>
+            let item = Item { id: word(v, "id"), name: word(v, "name"), icon: word(v, "icon", "file"), subtitle: text_of(v, "subtitle"), details: pairs(v, "details"), open: open(v) }
+            // The id is what an item is remembered by, so it has to be one.
+            let known = item.id.is_empty() || item.name.is_empty()
+            for other in out.items { if other.id == item.id { known = true } }
+            if !known { out.items.push(item) }
+        }
+    }
+    if field(root, "places") is .Some(list) {
+        each(list) { v =>
+            let m = Mark { path: word(v, "path"), icon: word(v, "icon"), tone: word(v, "tone", "quiet"), status: text_of(v, "status") }
+            if !m.path.is_empty() { out.marks.push(m) }
+        }
+    }
+    if field(root, "actions") is .Some(list) {
+        let ids: Vec<str> = []
+        each(list) { v => ids.push(string(v)) }
+        out.actions = .Some(ids)
+    }
+    .Some(out)
+}
+
+priv fn open(item: std.json.Cursor) -> Open {
+    let .Some(o) = field(item, "open") else { return .Nothing }
+    let path = word(o, "path")
+    let url = word(o, "mount")
+    let run = command(o, "run")
+    if !path.is_empty() { .Path(path) } else if !url.is_empty() { .Mount { url, verified: flag(o, "verified") } } else if !run.is_empty() { .Run(run) } else { .Nothing }
+}
+
+priv fn pairs(c: std.json.Cursor, key: str) -> Vec<(Text, str)> { if field(c, key) is .Some(list) { pairs_in(list) } else { [] } }
+/// Rows of a label and a value. What isn't one is left out.
+priv fn pairs_in(list: std.json.Cursor) -> Vec<(Text, str)> {
+    let out: Vec<(Text, str)> = []
+    each(list) { row =>
+        let label = Text {}
+        let value = ""
+        let n: u64 = 0
+        each(row) { v => if n == 0 { label = text(v) } else { value = plain(v) }; n += 1 }
+        if n == 2 { out.push((label, value)) }
+    }
+    out
+}
+/// Reads what a command says about a file; `.None` when it isn't a list.
+pub fn details(json: [u8]) -> Option<Vec<(Text, str)>> {
+    if !folio.text.is_json(json) || !has_kind(std.json.Cursor.new(json), .Array) { return .None }
+    .Some(pairs_in(std.json.Cursor.new(json)))
+}
+
+/// Reads what an action wants done. Printing nothing is fine.
+pub fn reply(json: [u8]) -> Reply {
+    if !folio.text.is_json(json) { return Reply {} }
+    let c = std.json.Cursor.new(json)
+    Reply { error: text_of(c, "error"), notice: text_of(c, "notice"), copy: word(c, "copy"), path: word(c, "path") }
+}
+
+// ---- who may have put it there
+
+/// A plugin's commands run as the user, so only they, or root for a package's, may have put them
+/// there: owned by one of them, and writable by no one else.
+priv fn trusted(path: str) -> bool needs { folio.sys.Sys } {
+    let .Some(s) = folio.sys.stat(path) else { return false }
+    (s.uid == 0 || s.uid == folio.sys.Sys.getuid()) && s.mode & 0o22 == 0
+}
+/// The same for a path below `root`, and everything on the way to it.
+priv fn trusted_under(path: str, root: str) -> bool needs { folio.sys.Sys } {
+    if root.is_empty() || path == root || !folio.text.inside(path, root) { return false }
+    let p = path.clone()
+    while trusted(p) { if p == root { return true }; p = folio.text.parent_of(p) }
+    false
+}
+priv fn is_file(path: str) -> bool needs { folio.sys.Sys } { if folio.sys.stat(path) is .Some(s) { s.is_file() } else { false } }
+/// A file of a plugin's own, as it is named and where links in that lead, both inside its folder.
+priv fn own(dir: str, path: str) -> bool needs { folio.sys.Sys } {
+    let real = folio.sys.real_path(path)
+    is_file(real) && trusted_under(path, dir) && trusted_under(real, folio.sys.real_path(dir))
+}
+
+/// The program of a command, if it may be run, or why not. `./x` and `bin/x` are the plugin's own;
+/// a name alone is looked for on PATH.
+pub fn program(dir: str, name: str) -> Result<str, str> needs { folio.sys.Sys } {
+    if !name.contains("/") { return .Ok(name.clone()) }
+    let absolute = name.starts_with("/")
+    let path = folio.text.clean(if absolute { name.clone() } else { "$dir/$name" })
+    if !is_file(path) { return .Err("$path isn't run: no such file") }
+    if own(if absolute { "/" } else { dir }, path) { return .Ok(path) }
+    .Err(if absolute { "$path isn't run: others may change it" } else { "$path isn't run: it's outside the plugin's folder, or others may change it" })
+}
+
+/// An icon: one of Folio's by its name, or the path of an SVG in the plugin's folder.
+pub fn icon(dir: str, name: str) -> str needs { folio.sys.Sys } {
+    if !name.ends_with(".svg") { return if name.is_empty() { "file" } else { name.clone() } }
+    let path = folio.text.clean("$dir/$name")
+    if own(dir, path) { path } else { "file" }
+}
+
+/// What is wrong with a plugin goes to standard error, where whoever writes one looks.
+pub fn complain(plugin: str, what: str) needs { folio.sys.Sys } { let _ = folio.sys.write_all(2, "folio: plugin $plugin: $what\n") }
+
+priv fn is_id(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' && i > 0) { return false } }
+    !s.is_empty()
+}
+
+/// Reads all plugins in these folders, in the order of their ids. One in a later folder replaces that
+/// with the same id in an earlier one. `path` is where programs are looked for.
+pub fn read(folders: [str], language: str, path: str) -> Vec<Manifest> needs { folio.sys.Sys } {
+    let dirs: Vec<(str, str)> = []
+    for folder in folders {
+        // Commands run in their plugin's folder, where a relative path would mean something else.
+        let folder = folio.text.clean(if folder.starts_with("/") { folder.clone() } else { "${folio.sys.here()}/$folder" })
+        for id in folio.sys.names(folder) {
+            if !folio.sys.is_dir("$folder/$id") { continue }
+            if !is_id(id) { complain(id, "isn't read: an id is lowercase letters, digits and dashes"); continue }
+            dirs.retain({ d => d.0 != id })
+            dirs.push((id.clone(), "$folder/$id"))
+        }
+    }
+    dirs.sort_by_key { d => d.0.clone() }
+    let out: Vec<Manifest> = []
+    for (id, dir) in dirs {
+        match read_one(dir, path) {
+            .Ok(m) => {
+                m.id = id.clone()
+                m.dir = dir.clone()
+                m.words = folio.words.catalog("$dir/i18n", language)
+                if m.view.clone() is .Some(v) { v.icon = icon(dir, v.icon); m.view = .Some(v) }
+                out.push(m)
+            },
+            .Err(why) => complain(id, why),
+        }
+    }
+    out
+}
+
+priv fn read_one(dir: str, path: str) -> Result<Manifest, str> needs { folio.sys.Sys } {
+    let file = "$dir/manifest.json"
+    if !trusted(dir) || folio.sys.exists(file) && !trusted(file) { return .Err("isn't read: $dir belongs to someone else, or others may change it") }
+    if !is_file(file) { return .Err("has no manifest.json in $dir") }
+    match parse(folio.sys.read_file(file).view_of()) {
+        .Err(why) => .Err(why),
+        .Ok(m) => {
+            for p in m.required { if folio.child.find_in(p, path).is_empty() { return .Err("is off: it needs $p, which isn't on PATH") } }
+            .Ok(m)
+        },
+    }
+}
+
+// ---- tests
+
+priv fn wrong(json: str) -> str { match parse(json) { .Ok(_) => "", .Err(why) => why } }
+
+test "a manifest says what its plugin adds" {
+    let .Ok(m) = parse("""
+        {"folio": 1, "requires": ["tailscale"], "someday": true,
+         "poll": {"command": ["./machines", "--all"], "every": 2},
+         "section": {"title": "Tailnet", "rows": "opened", "limit": 3},
+         "view": {"title": "Tailnet", "label": "Machines", "icon": "tailnet", "empty": "No machines are online"},
+         "actions": [{"id": "taildrop", "label": "Taildrop", "menu": "share", "to": "items", "files": true, "command": ["./send"], "busy": "Sending to %1…"},
+                     {"id": "link", "label": "Link", "command": ["./link"], "under": ["~/Dropbox/"], "types": ["image/png", "application/pdf"], "single": true, "detach": true},
+                     {"id": "to", "label": "To", "command": ["./to"], "targets": [{"id": "a", "name": "A"}]}],
+         "details": {"command": ["./status"], "under": ["~/Dropbox/"], "types": ["text/plain"]}}
+        """) else { assert false; return }
+    // Polling more often than every 5 seconds isn't allowed.
+    assert m.required == ["tailscale"] && m.poll == ["./machines", "--all"] && m.every == 5
+    if m.section is .Some(s) { assert s.title == "Tailnet" && s.opened && s.limit == 3 } else { assert false }
+    if m.view is .Some(v) { assert v.label == "Machines" && v.icon == "tailnet" && v.empty == "No machines are online" } else { assert false }
+    let a = m.actions[0]
+    assert a.share && a.to_items && a.files && !a.single && a.busy == "Sending to %1…"
+    let b = m.actions[1]
+    assert !b.share && b.single && b.detach && b.fits.under == ["~/Dropbox/"] && b.fits.types == ["image/png", "application/pdf"]
+    assert m.actions[2].targets == [("a", "A")] && m.details == ["./status"] && m.details_for.types == ["text/plain"]
+
+    // Nor less often than once a day.
+    let .Ok(rare) = parse("{\"folio\": 1, \"poll\": {\"command\": [\"./x\"], \"every\": 5000000}}") else { assert false; return }
+    let .Ok(plain) = parse("{\"folio\": 1, \"poll\": {\"command\": [\"./x\"]}, \"section\": {\"title\": \"X\"}}") else { assert false; return }
+    assert rare.every == 86400 && plain.every == 15
+    if plain.section is .Some(s) { assert !s.opened && s.limit == 6 } else { assert false }
+}
+
+test "a manifest that can't be followed is refused" {
+    let action = "\"id\": \"a\", \"label\": \"A\", \"command\": [\"x\"]"
+    for (json, why) in [
+        ("not json", "isn't JSON"), ("[]", "isn't a JSON object"), ("{\"requires\": []}", "no \"folio\" version"), ("{\"folio\": 2}", "version 2 of"),
+        ("{\"folio\": 1} more", "isn't JSON"),
+    ] { assert wrong(json).contains(why) }
+    for (rest, why) in [
+        ("\"poll\": {\"command\": []}", "\"poll\" has no command"), ("\"poll\": {\"command\": \"./x\"}", "\"poll\" has no command"),
+        ("\"requires\": \"tailscale\"", "a list of programs"), ("\"section\": {\"title\": \"X\", \"rows\": \"opened\"}", "needs a view"),
+        ("\"section\": {\"rows\": \"all\"}", "the section has no title"), ("\"view\": {}", "the view has no title"),
+        ("\"actions\": [{\"id\": \"a\", \"label\": \"A\"}]", "needs an id"), ("\"actions\": [{$action}, {$action}]", "two actions are called a"),
+        ("\"actions\": [{$action, \"menu\": \"top\"}]", "\"main\" or \"share\""), ("\"actions\": [{$action, \"types\": \"image/png\"}]", "an action"),
+        ("\"actions\": [{$action, \"to\": \"items\", \"targets\": [{\"id\": \"t\", \"name\": \"T\"}]}]", "both"), ("\"actions\": [{$action, \"targets\": \"t\"}]", "a list of targets"),
+        ("\"actions\": [{$action, \"targets\": []}]", "can't be empty"), ("\"actions\": [{$action, \"targets\": [\"t\"]}]", "an id and a name"),
+        ("\"actions\": [{$action, \"targets\": [{\"id\": \"t\"}]}]", "an id and a name"), ("\"actions\": [{$action, \"targets\": [{\"name\": \"T\"}]}]", "an id and a name"),
+        ("\"actions\": [{$action, \"targets\": [{\"id\": \"t\", \"name\": \"T\"}, {\"id\": \"t\", \"name\": \"U\"}]}]", "two targets are called t"),
+        ("\"actions\": {$action}", "a list of actions"), ("\"details\": {\"under\": [\"~/Dropbox/\"]}", "\"details\" has no command"),
+        ("\"details\": {\"command\": [\"./x\"], \"types\": [\"\"]}", "\"details\""),
+    ] { assert wrong("{\"folio\": 1, $rest}").contains(why) }
+}
+
+test "what a command prints is read or refused" {
+    let .Some(o) = output("""
+        {"items": [{"id": "studio.example.ts.net", "name": "studio", "icon": "peer", "subtitle": "Linux", "details": [["Host", "studio.example.ts.net"], "no row", ["one"], [["%1 of %2", 3, 7], 4]],
+                    "open": {"mount": "sftp:\\/\\/studio.example.ts.net\\/", "verified": true}},
+                   {"id": "no-name"}, {"name": "no id"}, {"id": "studio.example.ts.net", "name": "twice"}, {"id": "r", "name": "r", "open": {"run": ["x", "y"]}}],
+         "places": [{"path": "~/Dropbox", "icon": "dropbox.svg", "status": "syncing", "tone": "warning"}, {"status": "no path"}], "actions": ["link"]}
+        """) else { assert false; return }
+    assert o.items.len() == 2 && o.items[0].name == "studio" && o.items[0].icon == "peer" && o.items[1].icon == "file"
+    assert o.items[0].open == Open.Mount { url: "sftp://studio.example.ts.net/", verified: true } && o.items[1].open == Open.Run(["x", "y"])
+    assert o.items[0].details.len() == 2 && o.items[0].details[1].0.parts == ["%1 of %2", "3", "7"] && o.items[0].details[1].1 == "4"
+    assert o.marks.len() == 1 && o.marks[0].tone == "warning" && o.actions == Option.Some(["link"])
+    if output("{}") is .Some(none) { assert none.actions.is_none() } else { assert false }
+    for bad in ["garbage", "[1, 2]", "", "{} {}"] { assert output(bad).is_none() }
+    assert reply("").error.is_empty() && reply("{\"error\": [\"%1 is too big\", \"x\"], \"copy\": \"c\"}").error.parts == ["%1 is too big", "x"]
+}
+
+test "plugins are read from their folders, but for those that others may change" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let dir = folio.pretend.folder("manifests")
+        let plain = "{\"folio\": 1}"
+        let packaged = "$dir/packaged"
+        for id in ["good", "Not_An_Id", "-dash", "open-to-all", "open-to-group", "open-manifest", "dropbox"] { folio.pretend.plugin(packaged, id, plain, []) }
+        folio.pretend.plugin(packaged, "broken", "{", [])
+        folio.pretend.plugin(packaged, "needs-more", "{\"folio\": 1, \"requires\": [\"sh\", \"folio-no-such-program\"]}", [])
+        let _ = folio.sys.make_dirs("$packaged/no-manifest")
+        let _ = folio.sys.chmod("$packaged/open-to-all", 0o757)
+        let _ = folio.sys.chmod("$packaged/open-to-group", 0o775)
+        let _ = folio.sys.chmod("$packaged/open-manifest/manifest.json", 0o664)
+        // The user's own replaces the packaged one of its name.
+        folio.pretend.plugin("$dir/mine", "dropbox", "{\"folio\": 1, \"requires\": [\"sh\"], \"section\": {\"title\": \"Mine\"}}", [
+            ("i18n/pt.json", "{\"Mine\": \"Meu\", \"Sending to %1 failed: %2\": \"Falha ao enviar para %1: %2\"}"), ("i18n/pt-BR.json", "{\"Mine\": \"Meu BR\"}"),
+        ])
+        let all = read(["$dir/packaged", "$dir/missing", "$dir/mine"], "pt-BR", "/usr/bin:/bin")
+        assert all.len() == 2 && all[0].id == "dropbox" && all[0].dir == "$dir/mine/dropbox" && all[1].id == "good" && all[1].dir == "$packaged/good"
+        // The regional catalog comes first, then that of the language, then English.
+        let w = all[0].words
+        assert w.tr("Mine") == "Meu BR" && w.tr("Upload") == "Upload" && w.fill(w.tr("Sending to %1 failed: %2"), ["studio", "no %1 here"]) == "Falha ao enviar para studio: no %1 here"
+        // A relative folder is made absolute.
+        let up: Vec<str> = []
+        for _ in folio.sys.here().split("/").filter({ p => !p.is_empty() }) { up.push("..") }
+        let relative = read(["${std.text.join(up, "/")}$dir/mine"], "en", "/usr/bin:/bin")
+        assert relative.len() == 1 && relative[0].dir == "$dir/mine/dropbox"
+        folio.pretend.clear(dir)
+    }
+}
+
+test "only a plugin's own files and the system's are run or drawn" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let top = folio.pretend.folder("confined")
+        folio.pretend.plugin(top, "outside", "{}", [("escape", "#!/bin/sh\n"), ("secret.svg", "<svg/>")])
+        folio.pretend.plugin(top, "own", "{}", [("good", "#!/bin/sh\n"), ("theirs", "#!/bin/sh\n"), ("nested/deep/run", "#!/bin/sh\n"), ("bin/inside", "#!/bin/sh\n"), ("icon.svg", "<svg/>"), ("artwork", "<svg/>")])
+        let dir = "$top/own"
+        for (to, name) in [
+            ("$dir/nested/deep", "hop"), ("$top/outside/escape", "nested/run"), ("$top/outside/escape", "escape-cmd"), ("$top/outside", "sub"),
+            ("$top/outside/secret.svg", "escape.svg"), ("$dir/artwork", "alias.svg"), ("$dir/good", "link"), ("/bin/true", "true-link"),
+        ] { let _ = folio.sys.symlink(to, "$dir/$name") }
+        for ok in ["./good", "./link", "bin/inside", "nested/deep/run", "true", "/bin/true", "/usr/bin/env"] { assert program(dir, ok).is_ok() }
+        for bad in ["./escape-cmd", "sub/escape", "./hop/../run", "nested/run", "../outside/escape", "./missing", "./nested", "$top/outside/escape", "$dir/true-link"] { assert program(dir, bad).is_err() }
+        // Nor is what others may change, or what is in a folder that they may.
+        let _ = folio.sys.chmod("$dir/theirs", 0o775)
+        let _ = folio.sys.chmod("$dir/bin", 0o775)
+        assert program(dir, "./theirs").is_err() && program(dir, "bin/inside").is_err()
+        assert icon(dir, "icon.svg") == "$dir/icon.svg" && icon(dir, "alias.svg") == "$dir/alias.svg" && icon(dir, "peer") == "peer" && icon(dir, "") == "file"
+        for bad in ["escape.svg", "sub/secret.svg", "../outside/secret.svg", "none.svg"] { assert icon(dir, bad) == "file" }
+        folio.pretend.clear(top)
+    }
+}

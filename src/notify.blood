@@ -22,6 +22,7 @@ pub struct Desktop {
     priv sent: Vec<(u32, u64)> = [],
     priv shown: Vec<(u32, u64)> = [],
 }
+pub fn Desktop.new() -> Desktop { Desktop {} }
 
 /// Shows a notification. Not to be called while a window of ours has the focus: that says it already.
 pub fn Desktop.send(mut s: Desktop, mut bus: folio.bus.Bus, note: Note, owner: u64, w: folio.words.Words) {
@@ -119,7 +120,7 @@ pub fn serve(mut bus: folio.bus.Bus, m: folio.bus.Message) -> Option<Show> {
 test "a click reaches who sent the notification, once" {
     provide { std.Unsafe, folio.sys.Sys } {
         let bus = folio.bus.Bus.none()
-        let s = Desktop {}
+        let s = Desktop.new()
         let w = folio.words.Words.english()
         for owner in 1u64..4u64 { s.send(mut bus, Note { summary: folio.words.said("Burned %1", ["a"]), body: folio.words.verbatim("Tom & Jerry <USB> &amp;") }, owner, w) }
         assert s.ready.len() == 3 && s.sent.is_empty()

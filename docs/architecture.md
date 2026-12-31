@@ -12,6 +12,10 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `text`, `words` | Paths, URIs; what Folio says, in the user's language |
 | `work` | What a thread at work and the window's thread tell each other |
 | `bus` | D-Bus over its socket |
+| `places`, `drives`, `disks` | The sidebar's folders and drives, and what UDisks does to disks |
+| `mounter` | Servers and phones, through GVfs |
+| `plugins`, `manifest` | Running plugins and what they show; reading what they say |
+| `notify` | Notifications, and other programs asking for a folder to be shown |
 | `scene` | A window as retained layers, and what changed in them |
 | `ink`, `raster`, `shaping`, `ligatures`, `pictures` | Text, icons and pictures, as masks and pixels all windows share |
 | `gpu`, `soft` | Two painters for the same scene |
