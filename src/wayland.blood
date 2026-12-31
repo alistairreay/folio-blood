@@ -965,6 +965,13 @@ pub fn Parcel.of_text(text: str) -> Parcel { let p = Parcel {}; for i in 0..5u64
 /// The names that text goes by.
 pub const TEXTS: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
 pub fn Window.owns_clipboard(w: Window) -> bool { w.ids.source != 0 }
+/// Takes back what it put on the clipboard, for another window to offer when this one closes.
+pub fn Window.keep_clipboard(mut w: Window) -> Option<Parcel> {
+    if w.ids.source == 0 { return .None }
+    w.call(w.ids.source, 1, [])
+    w.ids.source = 0
+    .Some(std.mem.replace(mut w.copied, Parcel {}))
+}
 /// Leaves nothing on the clipboard.
 pub fn Window.clear_clipboard(mut w: Window) {
     if w.ids.board == 0 { return }
@@ -974,6 +981,8 @@ pub fn Window.clear_clipboard(mut w: Window) {
     w.tell(.Clipboard)
 }
 
+/// Whether another window or program has something on the clipboard.
+pub fn Window.has_clipboard(w: Window) -> bool { w.ids.offer != 0 }
 /// The first of these kinds that the clipboard has, or an empty string.
 pub fn Window.clipboard_as(w: Window, kinds: [str]) -> str {
     for kind in kinds {
@@ -1029,6 +1038,7 @@ priv fn Window.take_on(mut w: Window) needs { folio.sys.Sys } {
 
 // ---- input methods, and keyboards on the screen
 
+pub fn Window.takes_input(w: Window) -> bool { w.input_on }
 /// Says that a field takes text at that place, or that none does.
 pub fn Window.take_input(mut w: Window, on: bool, area: (i32, i32, i32, i32)) {
     if w.ids.input == 0 || !on && !w.input_on { return }
