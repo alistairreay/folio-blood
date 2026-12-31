@@ -78,6 +78,11 @@ class Session:
         self.until(lambda: self.windows() == 1, "the window opens")
         self.do("wait", "150")
 
+    def set(self, line):
+        """Puts a line into the settings, after `fresh`."""
+        (self.home / ".config/folio").mkdir(parents=True, exist_ok=True)
+        (self.home / ".config/folio/folio.conf").write_text(f"[General]\n{line}\n")
+
     def windows(self):
         return self.ask("swaymsg", "-t", "get_tree").stdout.count('"app_id": "folio"')
 
@@ -452,14 +457,17 @@ def picking(s):
 
 @scene
 def bench(s):
-    """Scrolling by itself, in a folder that ends soon: every view is measured to the end."""
+    """Scrolling by itself, in a folder that ends soon: every view is measured to the end, and what
+    slides over the files on a tablet held upright."""
     work = s.fresh()
-    for n in range(40):
+    for n in range(80):
         (work / f"n {n}.txt").touch()
+    s.set("touch=on")
+    s.ask("swaymsg", "--", "output HEADLESS-1 mode 768x1024")
     r = subprocess.run([s.program, "--bench", "1", "--renderer", "software", work], env=s.env, capture_output=True, text=True, timeout=30)
     rows = [line.split() for line in r.stdout.splitlines() if line.startswith("software")]
-    if [(view, scroll) for _, view, scroll, *_ in rows] != [(v, k) for v in ("columns", "list", "grid") for k in ("steady", "flicks")]:
-        raise Failed(f"each view is scrolled in both ways: {r.stdout}")
+    if [(view, moves) for _, view, moves, *_ in rows] != [(v, m) for v in ("columns", "list", "grid") for m in ("steady", "flicks")] + [("grid", "sidebar"), ("grid", "details")]:
+        raise Failed(f"each view is scrolled in both ways, and what slides goes in and out: {r.stdout}")
     if min(int(row[3]) for row in rows) < 10:
         raise Failed(f"pictures go on: {r.stdout}")
 

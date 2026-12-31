@@ -87,7 +87,8 @@ Without Python, `folio --bench 5 ~/some/folder` does it alone, also over ssh: it
 columns, list and grid, steadily and with flicks, five seconds each, in software and with OpenGL ES, and
 prints for each line the frames, those missed, the processor's time for one (mean, 95 of 100, worst), draw
 calls, what was sent to the graphics processor and what was painted in software, and the most memory.
-`--renderer gpu` or `--renderer software` tries only one. For 60 frames a second nothing should be missed,
+In touch mode, in a window narrower than 1000 interface pixels, two more lines slide the sidebar and the details in
+and out over the grid. `--renderer gpu` or `--renderer software` tries only one. For 60 frames a second nothing should be missed,
 and the worst processor time should stay well below 16 ms.
 
 If every line misses as many frames as it shows, however little each took, it isn't the program: something shows

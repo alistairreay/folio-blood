@@ -73,10 +73,34 @@ The original was not measured on the iPad.
 **What these numbers don't show.** Those in the first table come from a virtual x86-64
 machine without a screen and without a GPU. Nobody has reported yet how the port does
 
-- with fingers on a real screen: the bench moves the lists by itself,
+- with fingers on a real screen: the bench moves everything by itself, and touch mode was
+  only played with made-up fingers,
+- with touch mode on that iPad: these numbers are older. `folio --bench` now also slides
+  the sidebar and the details, in a window narrow enough for them,
 - with a real USB stick: drives were formatted and burned through the real UDisks,
   but they were files that looked like sticks,
 - under Hyprland, or with the real xdg-desktop-portal between it and another program.
+
+## Touch mode
+
+On a machine with a touchscreen everything is as large as a finger needs, and there are
+buttons for what a finger has no keys for. This is the touch mode of `folio-touch`, the
+Folio of Omarchy A.
+
+- **A tap** opens a folder, or selects a file and shows its details. A swipe scrolls.
+- **A finger that rests** lifts the file: its menu opens beside it. Moving on drags it, to a
+  folder, a part of the path, a place in the sidebar or the trash. Held over a folder for a
+  second, it opens that one.
+- **Select** lets taps collect files, with what can be done with them at the foot. After Copy
+  or Cut, **Paste Here** waits there while you look for the folder.
+- **By width**: from 1000 pixels on the window is as ever. Below, as on a tablet held
+  upright, the sidebar slides over the files and the details come from the side. Below 600,
+  as on a phone, the places are the first screen and the details come from below.
+- **In the preview** a swipe to a side goes to the next file, one down closes it, and two
+  fingers zoom.
+
+Without a touchscreen nothing of this is there. `touch=on` or `touch=off` under `[General]`
+in `~/.config/folio/folio.conf` decides it for you.
 
 ## Install
 
@@ -139,7 +163,8 @@ needs a compositor with version 4 of `linux-dmabuf`, such as Hyprland, Sway or
 GNOME, and a driver with GBM. If something is missing, it draws in software.
 
 `folio --bench 5 DIR` scrolls each view of a folder by itself for five seconds and
-tells how many frames there were, how many were missed, and what each took.
+tells how many frames there were, how many were missed, and what each took. With touch
+mode, in a window less than 1000 pixels wide, it also slides the sidebar and the details.
 
 ## Build by hand
 
@@ -169,11 +194,10 @@ Sway: it types, drags, answers questions, and looks at what became of the files.
 [docs/parity.md](docs/parity.md) has them all. The ones to know:
 
 - Wayland only. The original also runs on X11, through Qt.
-- On a touch screen a tap opens, a swipe scrolls, and a finger that rests opens the
-  menu. In the original a tap opens the menu and a swipe doesn't scroll a list.
-- `folio-touch`, the original as Omarchy A changes it for tablets, has a touch mode with
-  larger buttons and rows, a mode for selecting, and layouts for narrow windows. This is
-  a port of the original, and has none of that.
+- It has [touch mode](#touch-mode), which the original hasn't. `folio-touch` has it on an
+  older Folio, where the buttons for view and sorting were still at the top. Here they stay
+  under the sidebar, as in the original today, unless the window is too narrow for one. The
+  words that touch mode adds are in English only, as there.
 - Emptying the trash and deleting for good follow no links and don't go into other
   drives, where the original does.
 - Drawings (SVG) with text or filters need librsvg. Films need FFmpeg 6 to 9. Sound
@@ -189,6 +213,8 @@ Sway: it types, drags, answers questions, and looks at what became of the files.
     src/mounter, plugins, notify     servers and phones, plugins, notifications
     src/pane, front, hand            a window: its state, its looks, its input
     src/popup, menus, dialogs        menus, questions, dialogs for others
+    src/touch, drawer, sheet         touch mode: layouts, what slides over the files
+    src/picking, lifted              touch mode: selecting, lifting, dragging
     src/preview, viewer, previewing  the preview: state, looks, window
     src/pdf, media, animation        what it shows with libraries, when needed
     src/scene, soft, gpu             a window as layers, and its two painters
