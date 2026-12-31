@@ -29,6 +29,25 @@ pub const FORWARD: u32 = 3
 pub const CLOSE: u32 = 4
 pub const PATH: u32 = 5
 pub const SEARCH: u32 = 6
+// Touch mode's own. A crumb keeps its number though others are left out; DOTS stands for those.
+pub const UP: u32 = 7
+/// Brings the sidebar over the files, or takes it away.
+pub const SIDEBAR: u32 = 8
+pub const DOTS: u32 = 9
+/// Right and left of the crumbs, where the path can be written.
+pub const BESIDE: u32 = 10
+pub const LOOK_FOR: u32 = 11
+pub const VIEW: u32 = 12
+pub const SORT: u32 = 13
+pub const HIDDEN: u32 = 14
+pub const DETAILS: u32 = 15
+pub const PICK: u32 = 16
+pub const MORE: u32 = 17
+/// Ends what is typed.
+pub const CANCEL: u32 = 18
+// In select mode.
+pub const ALL: u32 = 19
+pub const DONE: u32 = 20
 
 pub fn Bar.searching(b: Bar, f: folio.folder.Folder) -> bool { !f.query.is_empty() || !f.narrow.is_empty() || b.on == .Search }
 
