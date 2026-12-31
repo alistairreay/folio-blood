@@ -1,0 +1,256 @@
+/// What hands do in a file dialog: when the files are chosen, and the keys and clicks for the bar at
+/// its foot. The rest of the window works as any other.
+namespace folio.hand
+
+/// Whether the name of a file that is to be saved is written.
+pub fn is_naming(f: folio.front.Front) -> bool { f.focus == .Chooser && f.ask.request.names() && f.halves[f.active].bar.on == .Nothing }
+
+/// The keyboard goes to the bar: into the name if there is one, or else on the button that answers.
+pub fn to_foot(mut f: folio.front.Front) {
+    leave_bar(mut f)
+    f.focus = .Chooser
+    f.ask.pick_stem()
+    f.touch()
+}
+
+/// What is selected, or the file with the cursor. The cursor alone doesn't choose a folder, since
+/// the one that is shown is meant then. While a folder is read, nothing in it is chosen yet.
+fn picked(f: folio.front.Front) -> Vec<str> {
+    if !f.halves[f.active].pane.is_loaded() { return [] }
+    if f.ask.request.mode == .Folder { f.halves[f.active].pane.here.folder.selection() } else { chosen(f) }
+}
+
+/// Answers with these files, or does what has to come before that.
+pub fn reply(mut f: folio.front.Front, mut d: folio.desk.Desk, items: Vec<str>) needs { folio.sys.Sys } {
+    let i = f.active
+    let mode = f.ask.request.mode
+    // What the next folder has selected isn't known yet.
+    if mode == .Folder && !f.halves[i].pane.is_loaded() { return }
+    let paths = f.ask.request.answer(f.halves[i].pane.path(), items, f.ask.name.text, d.home)
+    if paths.is_empty() { lead_on(mut f, mut d); return }
+    if mode == .SaveFiles {
+        // The program names the files, so there is nothing to ask: they have to go elsewhere.
+        let folders = folio.chooser.folders(paths)
+        if !folders.is_empty() { f.halves[i].pane.say(folio.words.said("A folder here is already called %1.", [folio.text.name_of(folders[0])])); f.touch(); return }
+    }
+    let there = if f.ask.request.saves() { folio.chooser.existing(paths) } else { [] }
+    f.ask.outcomes.push(if there.is_empty() { .Files(paths) } else { .Replace { paths, there } })
+}
+
+/// There is nothing to answer with yet: a folder that was typed as the name is gone into, and so is
+/// the one with the cursor.
+priv fn lead_on(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    let i = f.active
+    let name = f.ask.name.text.clone()
+    if f.ask.request.names() && !std.text.trim(name).is_empty() {
+        // A name is taken as it was typed, and only a path as the path bar does.
+        let there = folio.text.join(f.halves[i].pane.path(), name)
+        let went = if name.contains("/") || name.starts_with("~") { go_typed(mut f, mut d, name) } else { folio.sys.is_dir(there) }
+        if !went { return }
+        if !name.contains("/") && !name.starts_with("~") { f.halves[i].pane.navigate(mut d, there) }
+        f.ask.name.put("")
+        f.touch()
+        return
+    }
+    let folder = f.halves[i].pane.here.folder
+    let current = folder.current()
+    if !current.is_empty() && folder.is_dir(folder.cursor.to_u64()) { f.halves[i].pane.open(mut d, current) }
+}
+
+/// A file was opened: that answers, with it as the first of what is selected. When saving, its name
+/// is taken.
+pub fn opened(mut f: folio.front.Front, mut d: folio.desk.Desk, path: str) needs { folio.sys.Sys } {
+    match f.ask.request.mode {
+        .Open => {
+            let all: Vec<str> = [path.clone()]
+            let some = picked(f)
+            if some.contains(path) { for p in some { if p != path { all.push(p.clone()) } } }
+            reply(mut f, mut d, all)
+        },
+        .Save => { f.ask.name.put(folio.text.name_of(path)); to_foot(mut f) },
+        _ => {},
+    }
+}
+
+/// Works a key in a file dialog. Answers whether it was meant for that.
+priv fn asked_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyboard.Stroke) -> bool needs { folio.sys.Sys } {
+    let sym = folio.keys.plain(s.sym)
+    let ctrl = s.ctrl && !s.other && !s.shift && !s.logo
+    if ctrl && sym == folio.keys.RETURN { let some = picked(f); reply(mut f, mut d, some); return true }
+    if ctrl && sym == 'f' {
+        if f.filters.len() > 1 { if f.halves[f.active].bar.on == .Path { to_files(mut f, mut d) }; foot(mut f, mut d, folio.front.FILTER) }
+        return true
+    }
+    // A dialog opens no windows.
+    if ctrl && sym == 'n' { return true }
+    if f.focus != .Chooser || f.halves[f.active].bar.on != .Nothing { return false }
+    let bare = !s.ctrl && !s.other && !s.logo
+    if sym == folio.keys.ESCAPE && bare { f.ask.outcomes.push(.Cancel); return true }
+    let names = f.ask.request.names()
+    if bare && (sym == folio.keys.RETURN || sym == ' ' && !names) { let some = picked(f); reply(mut f, mut d, some); return true }
+    if !names { return false }
+    if sym == folio.keys.TAB || sym == folio.keys.BACKTAB { if bare { move_keyboard(mut f, mut d, if s.shift || sym == folio.keys.BACKTAB { 0 - 1 } else { 1 }) }; return true }
+    f.touch()
+    if ctrl && (sym == 'c' || sym == 'x') {
+        let part = f.ask.name.chosen()
+        if part.is_empty() { return true }
+        d.wants.push(.CopyText(part))
+        if sym == 'x' { f.ask.name.insert("") }
+        return true
+    }
+    if ctrl && sym == 'v' { d.wants.push(.PasteText); return true }
+    f.ask.name.key(s) != .Nothing
+}
+
+/// The button of the pointer goes down in the bar.
+priv fn foot_press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, now: i64) needs { folio.sys.Sys } {
+    let again = now - h.clicked <= TWICE && (h.x - h.cx).abs() < 5.0 && h.path == "name"
+    leave_bar(mut f)
+    f.focus = .Chooser
+    let at = f.ask.name.place(mut k, h.x - f.ask.place.x, 13.0)
+    f.ask.name.press(at, h.shift)
+    if again { f.ask.name.pick_word() }
+    h.path = "name"
+    h.clicked = now
+    h.cx = h.x
+    h.doing = .Marking
+    f.touch()
+}
+/// Its buttons leave the keyboard where it is.
+priv fn foot_click(mut f: folio.front.Front, mut d: folio.desk.Desk, what: u32) needs { folio.sys.Sys } {
+    if what == folio.foot.CANCEL { f.ask.outcomes.push(.Cancel) }
+    if what == folio.foot.ANSWER { let some = picked(f); reply(mut f, mut d, some) }
+}
+
+/// Does all the folder and the keys asked for, as the program does between frames.
+priv fn settle(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    for _ in 0..4 {
+        folio.folder.settle(mut f.halves[0].pane.here.folder, d.now, mut d.cache)
+        for n in std.mem.replace(mut f.halves[0].pane.here.folder.news, []) { if n is .Loaded { f.halves[0].pane.arrived() } }
+        for w in std.mem.replace(mut d.wants, []) { if w is .Open(_, path) { if folio.sys.is_dir(path) { f.halves[0].pane.navigate(mut d, path) } else { opened(mut f, mut d, path) } } }
+    }
+}
+priv fn stroke(sym: u32, ctrl: bool = false, shift: bool = false) -> folio.keyboard.Stroke {
+    folio.keyboard.Stroke { sym, text: if sym < 0x100 { sym } else { 0 }, shift, ctrl, other: false, logo: false, repeats: false }
+}
+/// Works a key, and answers what came of it.
+priv fn hit(mut f: folio.front.Front, mut d: folio.desk.Desk, sym: u32, ctrl: bool = false, shift: bool = false) -> str needs { folio.sys.Sys } {
+    let h = Hand {}
+    key(mut f, mut h, mut d, stroke(sym, ctrl, shift), false)
+    settle(mut f, mut d)
+    came(mut f)
+}
+priv fn came(mut f: folio.front.Front) -> str {
+    let out = ""
+    for o in std.mem.replace(mut f.ask.outcomes, []) {
+        match o {
+            .Files(paths) => { out.push("files"); for p in paths { out.push(" "); out.push(folio.text.name_of(p)) } },
+            .Replace { there, .. } => { out.push("replace"); for p in there { out.push(" "); out.push(folio.text.name_of(p)) } },
+            .Cancel => out.push("cancel"),
+        }
+    }
+    out
+}
+priv fn listed(f: folio.front.Front) -> str {
+    let c = f.halves[0].pane.here.folder
+    let names: Vec<str> = []
+    for i in 0..c.count() { names.push(c.name(i)) }
+    std.text.join(names, " ")
+}
+/// A dialog that shows a folder, as the program opens it.
+priv fn dialog(mut d: folio.desk.Desk, mode: folio.chooser.Mode, folder: str, name: str = "", files: Vec<str> = []) -> folio.front.Front needs { folio.sys.Sys } {
+    let r = folio.chooser.nothing()
+    r.mode = mode
+    r.folder = folder.clone()
+    r.name = name.clone()
+    r.files = files.clone()
+    let f = folio.front.Front.new(mut d)
+    f.chooser = true
+    f.ask = folio.foot.Foot.new(1, move r)
+    f.halves[0].pane.answers = mode != .Open
+    if f.ask.request.names() { to_foot(mut f) }
+    f.halves[0].pane.begin_at(folder)
+    f.halves[0].pane.navigate(mut d, folder)
+    settle(mut f, mut d)
+    f
+}
+
+test "a file dialog answers from the keyboard" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-asking")?
+        let at = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        for n in ["pick/inner", "pick/sibling", "sub", " sp ", "sp"] { assert folio.sys.make_dirs("$at/$n") == 0 }
+        for n in ["a.txt", "b.png", "c.png"] { assert folio.sys.replace_file("$at/$n", "x") == 0 }
+        let d = folio.desk.Desk.new(at)
+        let (down, enter, tab, escape) = (folio.keys.DOWN, folio.keys.RETURN, folio.keys.TAB, folio.keys.ESCAPE)
+
+        // Opening: a file answers, and a folder is gone into.
+        let f = dialog(mut d, .Open, at)
+        assert hit(mut f, mut d, escape) == "cancel"
+        f.halves[0].pane.set_filter(mut d, ["*.PNG"])
+        settle(mut f, mut d)
+        assert listed(f) == " sp  b.png c.png pick sp sub"
+        assert hit(mut f, mut d, 'n', true) == "" && d.wants.is_empty()
+        assert hit(mut f, mut d, down) == "" && hit(mut f, mut d, enter) == "files b.png"
+        // Of several that are selected one is the answer, unless the program takes them all.
+        assert hit(mut f, mut d, down, false, true) == "" && hit(mut f, mut d, enter, true) == "files b.png"
+        f.ask.request.several = true
+        assert hit(mut f, mut d, enter, true) == "files b.png c.png"
+        // The one that was opened comes first, with the rest of what is selected.
+        opened(mut f, mut d, "$at/c.png")
+        assert came(mut f) == "files c.png b.png"
+        // The answer is the last stop of Tab.
+        assert hit(mut f, mut d, tab) == "" && f.focus == .Chooser && hit(mut f, mut d, ' ') == "files b.png c.png"
+        assert hit(mut f, mut d, tab) == "" && f.focus == .Side && hit(mut f, mut d, tab) == "" && f.focus == .Files
+
+        // Choosing a folder: the one shown, unless one in it is selected.
+        let f = dialog(mut d, .Folder, "$at/pick")
+        assert f.halves[0].pane.here.folder.current() == "" && hit(mut f, mut d, enter, true) == "files pick"
+        assert hit(mut f, mut d, down) == "" && hit(mut f, mut d, enter, true) == "files inner"
+        // One that is gone isn't replaced by its neighbour.
+        assert folio.sys.rmdir("$at/pick/inner") == 0
+        f.halves[0].pane.here.folder.reload(d.now)
+        settle(mut f, mut d)
+        assert f.halves[0].pane.here.folder.current() == "" && hit(mut f, mut d, enter, true) == "files pick"
+        // What the next folder has selected isn't known until it is there.
+        f.halves[0].pane.navigate(mut d, "$at/sub")
+        assert picked(f).is_empty() && hit(mut f, mut d, enter, true) == "" && hit(mut f, mut d, enter, true) == "files sub"
+    } }
+}
+
+test "saving starts in the name" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-saving")?
+        let at = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        for n in ["sub", " sp ", "sp"] { assert folio.sys.make_dirs("$at/$n") == 0 }
+        for n in ["a.txt", "b.png"] { assert folio.sys.replace_file("$at/$n", "x") == 0 }
+        let d = folio.desk.Desk.new(at)
+        let enter = folio.keys.RETURN
+
+        // What is typed replaces the name, not its ending. One that is taken asks first.
+        let f = dialog(mut d, .Save, at, "a.txt")
+        assert is_naming(f) && f.ask.name.chosen() == "a" && f.halves[0].pane.here.folder.current() == ""
+        assert hit(mut f, mut d, enter) == "replace a.txt"
+        assert hit(mut f, mut d, 'n') == "" && hit(mut f, mut d, '/') == "" && f.ask.name.text == "n/.txt" && f.halves[0].bar.on == .Nothing
+        f.ask.name.put("new.txt")
+        assert hit(mut f, mut d, enter) == "files new.txt"
+        // A file that is opened gives its name.
+        opened(mut f, mut d, "$at/b.png")
+        assert came(mut f) == "" && f.ask.name.text == "b.png" && f.ask.name.chosen() == "b"
+        assert hit(mut f, mut d, folio.keys.TAB) == "" && !is_naming(f) && hit(mut f, mut d, folio.keys.TAB, false, true) == "" && is_naming(f)
+
+        // A folder that is typed is gone into, with a name kept as it is, and then the name is asked for again.
+        f.ask.name.put(" sp ")
+        assert hit(mut f, mut d, enter) == "" && f.halves[0].pane.path() == "$at/ sp " && f.ask.name.text == ""
+        f.ask.name.put("$at/sub")
+        assert hit(mut f, mut d, enter) == "" && f.halves[0].pane.path() == "$at/sub" && f.ask.name.text == ""
+
+        // Files with names of their own can't take the place of folders.
+        let f = dialog(mut d, .SaveFiles, at, "", ["new.txt", "sub"])
+        assert !is_naming(f) && hit(mut f, mut d, enter, true) == "" && f.halves[0].pane.message.args == ["sub"]
+        let f = dialog(mut d, .SaveFiles, at, "", ["new.txt", "a.txt"])
+        assert hit(mut f, mut d, enter, true) == "replace a.txt"
+    } }
+}

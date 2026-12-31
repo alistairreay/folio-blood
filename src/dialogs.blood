@@ -1,0 +1,110 @@
+/// Folio for other programs: their file dialogs, and the folders they want shown.
+namespace folio.app
+
+/// What the program was started for: a window, or whatever others ask for over the session's bus.
+@derive(Copy, Eq)
+pub enum Service { None, Chooser, Manager }
+
+/// How long the file manager waits for the request that it was started for.
+priv const FIRST: i64 = 30000
+
+/// Makes the program known by the name others ask for. False if that is taken, or without a bus.
+pub fn App.begin_service(mut a: App, service: Service) -> bool needs { folio.sys.Sys, std.sys.Env } {
+    a.service = service
+    a.portal.idle = a.desk.now
+    a.connect_bus()
+    let serial = a.bus.own(if service == .Chooser { folio.chooser.NAME } else { folio.notify.MANAGER })
+    let m = a.bus.wait(serial, 5000)
+    let at: u64 = 0
+    if m.kind != folio.bus.ANSWER || folio.bus.number(m.body.view_of(), mut at) != 1 { return false }
+    // The first request may have come along with the answer.
+    a.hear()
+    true
+}
+/// A window of its own makes the program the file manager too, unless there is one.
+pub fn App.offer(mut a: App) { if a.service == .None && a.bus.fd >= 0 { let _ = a.bus.own(folio.notify.MANAGER) } }
+
+/// When a program without a window has waited long enough for a request, or 0. A file dialog that is
+/// open has a window.
+pub fn App.ends(a: App) -> i64 { match a.service { .None => 0, .Chooser => a.portal.ends(), .Manager => if a.numbers == 0 { a.portal.idle + FIRST } else { 0 } } }
+/// Whether it still waits for one.
+pub fn App.is_waiting(a: App) -> bool { a.bus.fd >= 0 && a.desk.now < a.ends() || !a.portal.wanted.is_empty() }
+
+/// Another program wants something of this one.
+fn App.answer_call(mut a: App, m: folio.bus.Message) needs { folio.sys.Sys } {
+    if a.service == .Chooser {
+        if !a.portal.receive(mut a.bus, m, a.desk.home, a.desk.now) { a.bus.refuse(m) }
+        return
+    }
+    if folio.notify.serve(mut a.bus, m) is .Some(show) { a.show(show) }
+}
+/// Shows a folder in a window of its own, which the compositor puts where the user is. One that can't
+/// be opened leaves that window at home, which says why.
+priv fn App.show(mut a: App, show: folio.notify.Show) needs { folio.sys.Sys } {
+    if folio.sys.is_dir(show.folder) {
+        let within = !show.select.is_empty()
+        let _ = a.open_as(Opening { path: if within { folio.text.join(show.folder, show.select) } else { show.folder.clone() }, within })
+    } else if a.open(a.desk.home, "") {
+        a.wins[a.wins.len() - 1].front.halves[0].pane.say(folio.words.said("%1 isn't a folder.", [show.folder.clone()]))
+    }
+}
+
+// ---- file dialogs
+
+/// Makes a window one that answers a request.
+fn App.dress(mut a: App, mut f: folio.front.Front, move ask: folio.foot.Foot) {
+    f.chooser = true
+    f.ask = ask
+    f.filters = f.ask.request.filters.map { r => r.name.clone() }
+    f.filter = std.num.max(f.ask.request.filter, 0).to_u64()
+    // What answers is the folder shown, so nothing in it is chosen by itself.
+    f.halves[0].pane.answers = f.ask.request.mode != .Open
+    f.halves[0].pane.small = true
+    f.halves[0].pane.set_filter(mut a.desk, f.ask.request.patterns())
+    if f.ask.request.names() { folio.hand.to_foot(mut f) }
+}
+/// Lists what another filter lets through.
+fn App.pick_filter(mut a: App, i: u64, n: u64) {
+    a.wins[i].front.filter = n
+    a.wins[i].front.ask.request.set_filter(n)
+    let patterns = a.wins[i].front.ask.request.patterns()
+    for h in 0..a.wins[i].front.halves.len() { a.wins[i].front.halves[h].pane.set_filter(mut a.desk, patterns) }
+}
+
+/// Opens the dialogs that are asked for, and tells who asked what came of them.
+fn App.settle_dialogs(mut a: App) needs { folio.sys.Sys } {
+    let wanted = std.mem.replace(mut a.portal.wanted, [])
+    for w in move wanted {
+        let folio.chooser.Wanted { number, request, parent } = move w
+        let folder = request.folder.clone()
+        if !a.open_as(Opening { path: folder, parent, ask: folio.foot.Foot.new(number, move request) }) { a.portal.fail(mut a.bus, number, a.desk.now) }
+    }
+    for i in 0..a.wins.len() {
+        if !a.wins[i].front.chooser { continue }
+        let number = a.wins[i].front.ask.number
+        let outcomes = std.mem.replace(mut a.wins[i].front.ask.outcomes, [])
+        for o in move outcomes {
+            match move o {
+                .Files(paths) => a.accept(i, paths),
+                .Replace { paths, there } => a.ask(i, folio.hand.number(a.wins[i].front), a.ask_replace(paths, there)),
+                .Cancel => a.portal.cancel(mut a.bus, number, a.desk.now),
+            }
+        }
+        // It is answered, or was taken back.
+        if !a.portal.has(number) { a.wins[i].closing = true }
+    }
+}
+fn App.accept(mut a: App, i: u64, paths: Vec<str>) { a.portal.accept(mut a.bus, a.wins[i].front.ask.number, paths, a.wins[i].front.ask.request.current(), a.desk.now) }
+
+/// Files are there already where these are to be saved.
+priv fn App.ask_replace(a: App, paths: Vec<str>, there: Vec<str>) -> folio.popup.Dialog {
+    let names = there.map { p => folio.text.name_of(p) }
+    let one = names.len() == 1
+    let w = a.kit.words
+    let title = if one { w.fill(w.tr("Replace %1?"), names) } else { w.many("Replace %Ln files?", names.len().to_i64()) }
+    let message = if one { w.fill(w.tr("%1 already exists here."), names) } else { w.fill(w.tr("These already exist here: %1"), [std.text.join(names, ", ")]) }
+    let d = a.confirm(0, title, message, w.tr("Replace"), .Nothing)
+    d.subject = .Replace(paths.clone())
+    d.half = -1
+    d
+}
