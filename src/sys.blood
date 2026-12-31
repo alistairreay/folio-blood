@@ -138,8 +138,8 @@ pub shareable extern service Sys {
     priv fn setxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], n: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
     priv fn getenv_c(@ptr name: [u8]) -> std.ffi.CSize = "getenv"
     priv fn linkat_c(from: i32, @ptr a: [u8], to: i32, @ptr b: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
-    priv fn lseek_c(fd: i32, at: Wide, whence: i32) -> Wide = "lseek64"
-    priv fn errno_c() -> std.ffi.CSize = "__errno_location"
+    priv fn lseek_c(fd: i32, at: std.ffi.CLong, whence: i32) -> std.ffi.CLong fails { std.os.Errno } = "lseek"
+    priv fn llseek_c(number: std.ffi.CLong, ...fd: std.ffi.CLong, high: std.ffi.CLong, low: std.ffi.CLong, @ptr mut to: [u8], whence: std.ffi.CLong) -> std.ffi.CLong fails { std.os.Errno } = "syscall"
     priv fn strerror_c(code: i32) -> std.ffi.CSize = "strerror"
     priv fn realpath_c(@ptr path: [u8], out: std.ffi.CSize) -> std.ffi.CSize = "realpath"
     priv fn free_c(at: std.ffi.CSize) = "free"
@@ -173,7 +173,7 @@ pub shareable extern service Sys {
     @indirect priv fn new_face_c(fp: u64, lib: std.ffi.CSize, @ptr path: [u8], index: std.ffi.CLong, @ptr mut out: [u64]) -> i32
     @indirect priv fn time_from_c(fp: u64, which: i32, @ptr mut out: [u8]) -> i32
     @indirect priv fn local_time_c(fp: u64, at: std.ffi.CSize, mut out: Tm) -> std.ffi.CSize
-    @indirect priv fn set_times_c(fp: u64, dir: i32, @ptr path: [u8], @ptr times: [u8], flags: i32) -> i32
+    @indirect priv fn set_times_c(fp: u64, dir: i32, @ptr path: [u8], @ptr times: [u8], flags: i32) -> i32 fails { std.os.Errno }
     @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize, f: std.ffi.CSize, g: std.ffi.CSize, h: std.ffi.CSize) -> std.ffi.CSize
     priv fn read_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "read"
     priv fn write_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "write"
@@ -241,9 +241,6 @@ pub fn Sys.new_library(fp: u64, mut out: u64) -> i32 needs { Sys } {
     out = word[0]
     r
 }
-
-/// What went wrong in the call just made, as `-errno`.
-priv fn last_error() -> i64 needs { Sys } { bad(int_at(Sys.errno_c().to_u64())) }
 
 /// The bytes of a pointer.
 pub const WORD: u64 = std.mem.align_of<fn() -> u64>()
@@ -485,7 +482,7 @@ pub fn set_times(path: str, accessed: i64, modified: i64) -> i64 needs { Sys } {
         let rest = t.rem_floor(1_000_000_000).to_u64()
         if narrow() && f == 0 { b.push_u32_le(low(secs.cast_unsigned())); b.push_u32_le(low(rest)) } else { b.push_u64_le(secs.cast_unsigned()); b.push_u64_le(rest) }
     }
-    if f != 0 { return if Sys.set_times_c(f, AT_FDCWD, "$path\0", b.view_of(), AT_SYMLINK_NOFOLLOW) == 0 { 0 } else { last_error() } }
+    if f != 0 { return Sys.set_times_c(f, AT_FDCWD, "$path\0", b.view_of(), AT_SYMLINK_NOFOLLOW).to_i64() catch { std.os.Errno { code } => bad(code) } }
     Sys.utimensat_c(AT_FDCWD, "$path\0", b.view_of(), AT_SYMLINK_NOFOLLOW).to_i64() catch { std.os.Errno { code } => bad(code) }
 }
 
@@ -566,7 +563,16 @@ pub fn env(name: str) -> Option<str> needs { Sys } {
 pub fn link(from: str, to: str) -> i64 needs { Sys } { Sys.linkat_c(AT_FDCWD, "$from\0", AT_FDCWD, "$to\0", 0).to_i64() catch { std.os.Errno { code } => bad(code) } }
 /// Moves to a place in an open file: 0 counts from its start and 2 from its end, 3 finds the next
 /// data and 4 the next hole. Answers where that is.
-pub fn seek(fd: i32, at: i64, how: i32) -> i64 needs { Sys } { let to = Sys.lseek_c(fd, Wide { bits: at }, how).bits; if to < 0 { last_error() } else { to } }
+pub fn seek(fd: i32, at: i64, how: i32) -> i64 needs { Sys } {
+    if !narrow() { return Sys.lseek_c(fd, std.ffi.CLong.from_i64(at), how).to_i64() catch { std.os.Errno { code } => bad(code) } }
+    // C's own function answers in two registers, which can't be said here. The system call writes to memory.
+    let to: [u8; 8] = [0; 8]
+    let _ = Sys.llseek_c(std.ffi.CLong.from_i64(LLSEEK), std.ffi.CLong.from_i64(fd.to_i64()), std.ffi.CLong.from_i64(at >> 32), std.ffi.CLong.from_i64(signed(low(at.cast_unsigned())).to_i64()), mut to, std.ffi.CLong.from_i64(how.to_i64())) catch { std.os.Errno { code } => return bad(code) }
+    u64_at(to, 0).cast_signed()
+}
+/// `_llseek` on 32-bit ARM.
+priv const LLSEEK: i64 = 140
+
 /// Cuts an open file to a size, or lets it end in a hole.
 pub fn resize(fd: i32, bytes: i64) -> i64 needs { Sys } { Sys.ftruncate_c(fd, Wide { bits: bytes }).to_i64() catch { std.os.Errno { code } => bad(code) } }
 /// What the C library calls an errno, which may be negative.
