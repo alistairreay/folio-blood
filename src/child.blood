@@ -1,0 +1,163 @@
+/// Other programs: starting them, reading what they say, and letting them go.
+namespace folio.child
+
+/// A program that runs. `out` and `err` are where its output comes from; -1 when closed.
+pub struct Child {
+    pub pid: i32,
+    pub input: i32 = -1,
+    pub out: i32 = -1,
+    pub err: i32 = -1,
+}
+
+/// Where a program's output goes.
+@derive(Copy, Eq)
+pub enum To { Nowhere, Pipe, Same }
+
+pub struct Plan {
+    pub argv: Vec<str>,
+    /// The directory it starts in; empty for this program's.
+    pub cwd: str = "",
+    /// Variables to set, as `NAME=value`; one that is only `NAME` is taken away.
+    pub vars: Vec<str> = [],
+    pub input: bool = false,
+    pub out: To = .Nowhere,
+    pub err: To = .Nowhere,
+    /// Outlives this program and its terminal.
+    pub detached: bool = false,
+}
+
+pub fn plan(move argv: Vec<str>) -> Plan { Plan { argv } }
+
+/// This program's environment, changed as asked.
+pub fn environment(changes: Vec<str>) -> Vec<str> needs { folio.sys.Sys } {
+    let names: Vec<str> = []
+    for c in changes { names.push(folio.text.before(c, "=")) }
+    let out: Vec<str> = []
+    let all = folio.sys.read_file("/proc/self/environ")
+    let d = all.view_of()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), 0)
+        let v = std.text.from_utf8_lossy(d[at..end])
+        at = end + 1
+        let name = if v.contains("=") { folio.text.before(v, "=") } else { "" }
+        if !name.is_empty() && !names.contains(name) { out.push(v) }
+    }
+    for c in changes { if c.contains("=") { out.push(c.clone()) } }
+    out
+}
+
+/// Adds the strings to `text`, each with its NUL. Answers where each starts.
+priv fn pack(list: Vec<str>, mut text: std.bytes.Bytes) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(list.len() + 1)
+    for s in list {
+        out.push(text.len())
+        text.push_bytes(s)
+        text.push_byte(0)
+    }
+    out
+}
+
+/// Starts a program. Answers `-errno` when that fails.
+pub fn start(p: Plan) -> Result<Child, i64> needs { folio.sys.Sys } {
+    if p.argv.is_empty() { return .Err(-folio.sys.EINVAL) }
+    let none = folio.sys.FdPair { first: -1, second: -1 }
+    let input = if p.input { folio.sys.pipe() } else { none }
+    let out = if p.out == .Pipe { folio.sys.pipe() } else { none }
+    let err = if p.err == .Pipe { folio.sys.pipe() } else { none }
+    let nothing = folio.sys.open("/dev/null", folio.sys.O_RDWR)
+    let from = if p.input { input.first } else { nothing }
+    let to = match p.out { .Pipe => out.second, .Same => 1, .Nowhere => nothing }
+    let bad = match p.err { .Pipe => err.second, .Same => 2, .Nowhere => nothing }
+    let text = std.bytes.Bytes.new()
+    let args = pack(p.argv, mut text)
+    let vars = pack(environment(p.vars), mut text)
+    // The strings go into pages of their own, whose address is known.
+    let base = folio.sys.pages(text.len())
+    let r: i64 = -folio.sys.EAGAIN
+    let pid: i32 = -1
+    if base != 0 {
+        folio.sys.Sys.copy_to(base, text.view_of())
+        for i in 0..args.len() { args[i] += base }
+        for i in 0..vars.len() { vars[i] += base }
+        args.push(0)
+        vars.push(0)
+        r = 0 - folio.sys.spawn(mut pid, p.argv[0], from, to, bad, p.cwd, p.detached, folio.sys.native(args.view_of()).view_of(), folio.sys.native(vars.view_of()).view_of()).to_i64()
+        folio.sys.Sys.munmap(base, text.len())
+    }
+    for fd in [input.first, out.second, err.second, nothing] { if fd >= 0 { let _ = folio.sys.Sys.close(fd) } }
+    if r != 0 {
+        for fd in [input.second, out.first, err.first] { if fd >= 0 { let _ = folio.sys.Sys.close(fd) } }
+        return .Err(r)
+    }
+    .Ok(Child { pid, input: input.second, out: out.first, err: err.first })
+}
+
+/// Starts a program that is left alone from then on. True when it started.
+pub fn launch(move argv: Vec<str>, cwd: str = "", move vars: Vec<str> = []) -> bool needs { folio.sys.Sys } {
+    let p = plan(move argv)
+    p.cwd = cwd.clone()
+    p.vars = move vars
+    p.detached = true
+    start(p).is_ok()
+}
+
+pub fn Child.close_input(mut c: Child) needs { folio.sys.Sys } {
+    if c.input >= 0 { let _ = folio.sys.Sys.close(c.input) }
+    c.input = -1
+}
+
+/// Reads what there is on one of its outputs. False once that output is closed.
+pub fn drain(mut fd: i32, mut into: std.bytes.Bytes) -> bool needs { folio.sys.Sys } {
+    if fd < 0 { return false }
+    let at = into.len()
+    into.resize(at + 16384, 0)
+    let n = folio.sys.Sys.read(fd, mut into.slice_mut(at, at + 16384))
+    into.resize(at + std.num.max(n, 0).to_u64(), 0)
+    if n > 0 || n == -folio.sys.EINTR || n == -folio.sys.EAGAIN { return true }
+    let _ = folio.sys.Sys.close(fd)
+    fd = -1
+    false
+}
+
+/// The exit code once it ended, 128 and more when a signal ended it; `.None` while it runs.
+pub fn Child.ended(mut c: Child, wait: bool = false) -> Option<i32> needs { folio.sys.Sys } { folio.sys.reap(c.pid, wait) }
+
+pub struct Ran { pub code: i32, pub out: str, pub err: str }
+
+/// Runs a program to its end, but no longer than `ms`. Not for the main loop.
+pub fn run(move argv: Vec<str>, input: str = "", ms: i64 = 10000, cwd: str = "", move vars: Vec<str> = []) -> Ran needs { folio.sys.Sys } {
+    let p = plan(move argv)
+    p.input = !input.is_empty()
+    p.out = .Pipe
+    p.err = .Pipe
+    p.cwd = cwd.clone()
+    p.vars = move vars
+    let c = match start(p) { .Ok(c) => c, .Err(_) => return Ran { code: 127, out: "", err: "" } }
+    if c.input >= 0 { let _ = folio.sys.write_all(c.input, input) }
+    c.close_input()
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let until = folio.sys.now_ms() + ms
+    while c.out >= 0 || c.err >= 0 {
+        let fds: [folio.sys.PollFd; 2] = [folio.sys.PollFd { fd: c.out, events: 1, revents: 0 }, folio.sys.PollFd { fd: c.err, events: 1, revents: 0 }]
+        let left = until - folio.sys.now_ms()
+        if left <= 0 { let _ = folio.sys.Sys.kill(c.pid, 9); break }
+        let _ = folio.sys.Sys.poll(mut fds, left.to_i32())
+        if fds[0].revents != 0 { let _ = drain(mut c.out, mut out) }
+        if fds[1].revents != 0 { let _ = drain(mut c.err, mut err) }
+    }
+    for fd in [c.out, c.err] { if fd >= 0 { let _ = folio.sys.Sys.close(fd) } }
+    let code = c.ended(true) ?? 255
+    Ran { code, out: std.text.from_utf8_lossy(out.view_of()), err: std.text.from_utf8_lossy(err.view_of()) }
+}
+
+/// Where a program is, or an empty string. A name with a slash is a path already.
+pub fn find(name: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+    if name.contains("/") { return if folio.sys.access(name, 1) && !folio.sys.is_dir(name) { name.clone() } else { "" } }
+    for dir in (std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin").split(":") {
+        let path = "$dir/$name"
+        if !dir.is_empty() && folio.sys.access(path, 1) && !folio.sys.is_dir(path) { return path }
+    }
+    ""
+}

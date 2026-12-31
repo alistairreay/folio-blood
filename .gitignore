@@ -1,0 +1,4 @@
+/build/
+/.blood/
+/folio
+*.pkg.tar.zst

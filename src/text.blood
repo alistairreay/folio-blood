@@ -1,0 +1,110 @@
+/// Small things done to texts and paths.
+namespace folio.text
+
+/// What stands before the first `sep`, or all of it.
+pub fn before(s: str, sep: str) -> str { let at = s.find(sep) catch { std.NotFound { .. } => return s.clone() }; s[0..at].clone() }
+/// What stands after the first `sep`, or nothing.
+pub fn after(s: str, sep: str) -> str { let at = s.find(sep) catch { std.NotFound { .. } => return "" }; s[at + sep.len()..].clone() }
+/// Where `sep` stands last; `.None` when it doesn't.
+pub fn last(s: str, sep: str) -> Option<u64> { let at = s.rfind(sep) catch { std.NotFound { .. } => return .None }; .Some(at) }
+pub fn first(s: str, sep: str) -> Option<u64> { let at = s.find(sep) catch { std.NotFound { .. } => return .None }; .Some(at) }
+pub fn number(s: str) -> Option<i64> { let v = std.text.parse_i64(s) catch { _ => return .None }; .Some(v) }
+
+/// The name at the end of a path.
+pub fn name_of(path: str) -> str {
+    let p = trim_slash(path)
+    if last(p, "/") is .Some(at) { p[at + 1..].clone() } else { p }
+}
+/// The folder a path lies in; "/" lies in itself.
+pub fn parent_of(path: str) -> str {
+    let p = trim_slash(path)
+    match last(p, "/") { .Some(0) => "/", .Some(at) => p[0..at].clone(), .None => "" }
+}
+pub fn trim_slash(path: str) -> str {
+    let n = path.len()
+    while n > 1 && path.byte(n - 1) == '/' { n -= 1 }
+    path[0..n].clone()
+}
+pub fn join(folder: str, name: str) -> str { if folder.ends_with("/") { "$folder$name" } else { "$folder/$name" } }
+/// Whether `path` is `folder` or lies somewhere in it.
+pub fn inside(path: str, folder: str) -> bool { path == folder || folder == "/" && path.starts_with("/") || path.starts_with("$folder/") }
+/// The part of a name after its last dot, in lower case; none for a name that only starts with one.
+pub fn extension(name: str) -> str { match last(name, ".") { .Some(at) if at > 0 => std.text.ascii_lower_str(name[at + 1..].clone()), _ => "" } }
+
+/// A path without "." and "..", double slashes and one at its end. It isn't looked up.
+pub fn clean(path: str) -> str {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part == "." || part.is_empty() { continue }
+        if part == ".." { if !out.is_empty() { out.truncate(out.len() - 1) }; continue }
+        out.push(part.clone())
+    }
+    let path = ""
+    for part in out { path.push("/"); path.push(part) }
+    if path.is_empty() { "/" } else { path }
+}
+
+/// "~" and "~/x" as full paths, and back.
+pub fn expand(path: str, home: str) -> str { if path == "~" { home.clone() } else if path.starts_with("~/") { "$home${path[1..]}" } else { path.clone() } }
+pub fn shorten(path: str, home: str) -> str { if path == home { "~" } else if home.len() > 1 && path.starts_with("$home/") { "~${path[home.len()..]}" } else { path.clone() } }
+
+priv const HEX: str = "0123456789ABCDEF"
+
+/// A path or a part of one as it stands in an address. `keep` are further characters left alone.
+pub fn encode(s: str, keep: str = "/") -> str {
+    let out = std.text.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~'
+        if plain || std.bytes.find_byte(keep, 0, keep.len(), c) < keep.len() { out.push_byte(c); continue }
+        out.push("%")
+        out.push_byte(HEX.byte((c >> 4).to_u64()))
+        out.push_byte(HEX.byte((c & 15).to_u64()))
+    }
+    out
+}
+priv fn digit(c: u8) -> u32 { if c >= '0' && c <= '9' { c.to_u32() - 48 } else if c >= 'a' && c <= 'f' { c.to_u32() - 87 } else if c >= 'A' && c <= 'F' { c.to_u32() - 55 } else { 16 } }
+pub fn decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() && digit(s.byte(i + 1)) < 16 && digit(s.byte(i + 2)) < 16 {
+            out.push_byte((digit(s.byte(i + 1)) * 16 + digit(s.byte(i + 2))).to_u8())
+            i += 3
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+pub fn file_uri(path: str) -> str { "file://${encode(path)}" }
+/// The path of a `file:` address of this machine, or an empty string.
+pub fn path_of(uri: str) -> str {
+    if !uri.starts_with("file:") { return "" }
+    let rest = uri[5..].clone()
+    if rest.starts_with("//") {
+        rest = rest[2..].clone()
+        let at = first(rest, "/") ?? return ""
+        let host = rest[0..at].clone()
+        if !host.is_empty() && host != "localhost" { return "" }
+        rest = rest[at..].clone()
+    }
+    if rest.starts_with("/") { decode(before(before(rest, "#"), "?")) } else { "" }
+}
+
+test "paths come apart and back together" {
+    assert name_of("/a/b.txt") == "b.txt" && name_of("/a/b/") == "b" && name_of("/") == ""
+    assert parent_of("/a/b") == "/a" && parent_of("/a") == "/" && parent_of("/") == "/"
+    assert join("/", "a") == "/a" && join("/a", "b") == "/a/b"
+    assert clean("/a/../b//c/./") == "/b/c" && clean("/..") == "/"
+    assert extension("a.TXT") == "txt" && extension(".bashrc") == "" && extension("x") == ""
+    assert inside("/a/b", "/a") && !inside("/ab", "/a") && inside("/x", "/")
+    assert expand("~/x", "/h") == "/h/x" && shorten("/h/x", "/h") == "~/x" && shorten("/hx", "/h") == "/hx"
+}
+test "addresses" {
+    assert file_uri("/a b/ü#") == "file:///a%20b/%C3%BC%23"
+    assert path_of("file:///a%20b/%C3%BC%23") == "/a b/ü#" && path_of("file://localhost/a") == "/a" && path_of("file:/a") == "/a"
+    assert path_of("file://other/a") == "" && path_of("http://x/a") == ""
+}

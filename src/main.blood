@@ -1,0 +1,16 @@
+namespace folio
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { folio.sys.Sys, std.sys.SystemEnv } { run(); 0 }
+    }
+}
+
+priv fn run() needs { folio.sys.Sys, std.sys.Env } {
+    let c = folio.child.run(["ls", "-la", "/"], "", 5000)
+    let _ = folio.sys.write_all(1, "${c.code} ${c.out}${c.err} ${folio.sys.user().0} ${folio.sys.host()}\n")
+    if folio.sys.stat("/etc/passwd") is .Some(s) { let _ = folio.sys.write_all(1, "${s.size} ${s.modified} ${s.is_file()} ${s.mount}\n") }
+    if folio.sys.space("/") is .Some(s) { let _ = folio.sys.write_all(1, "${s.0} ${s.1} ${s.2}\n") }
+    let t = folio.sys.local_time(folio.sys.clock() / 1_000_000_000)
+    let _ = folio.sys.write_all(1, "${t.year + 1900}-${t.mon + 1}-${t.mday} ${t.hour}:${t.min}\n")
+}

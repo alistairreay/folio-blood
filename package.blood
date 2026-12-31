@@ -1,0 +1,26 @@
+/// Folio: Omarchy's file manager, in Blood.
+Package {
+    name: "folio"
+    version: "0.1.0"
+    src: "src"
+    entry: "folio.main"
+    deps: [
+        Dep { name: "text.font", source: .Blood, caps: [] }
+        // The Unicode bidirectional algorithm.
+        Dep { name: "ui.tokens", source: .Blood, caps: [] }
+    ]
+    ffi: Ffi {
+        // The C library, and nothing else: everything more is opened when it is needed.
+        symbols: [
+            "openat", "close", "read", "write", "pread64", "pwrite", "poll", "mmap", "munmap", "memcpy", "memmove", "strnlen", "memfd_create",
+            "ftruncate", "sendmsg", "recvmsg", "send", "socket", "socketpair", "pipe2", "connect", "fcntl", "getuid", "geteuid", "getpid",
+            "signal", "mallopt", "malloc_trim", "eventfd", "inotify_init1", "inotify_add_watch", "inotify_rm_watch", "getdents64",
+            "dlopen", "dlsym", "statx", "statvfs64", "renameat2", "unlinkat", "mkdirat", "symlinkat", "readlinkat", "fchmodat", "fchownat",
+            "utimensat", "faccessat", "copy_file_range", "ioctl", "fsync", "llistxattr", "lgetxattr", "lsetxattr", "realpath", "free",
+            "posix_spawnp", "posix_spawn_file_actions_init", "posix_spawn_file_actions_destroy", "posix_spawn_file_actions_adddup2",
+            "posix_spawn_file_actions_addchdir_np", "posix_spawnattr_init", "posix_spawnattr_destroy", "posix_spawnattr_setflags",
+            "posix_spawnattr_setsigdefault", "waitpid", "kill", "setpriority", "clock_gettime", "localtime_r", "getpwuid", "gethostname", "umask",
+            "@indirect",
+        ]
+    }
+}
