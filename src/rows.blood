@@ -81,7 +81,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
             }
             x += arrow + 4.0
         }
-        thing(mut l, mut k, f, i, k.side(folio.scene.box(x, y + ((high - picture) / 2.0).floor(), picture, picture), own), round(16.0 * look.zoom) * t.text, cut)
+        thing(mut l, mut k, f, i, k.side(folio.scene.box(x, y, picture, high), own), round(16.0 * look.zoom) * t.text, cut)
         x += picture + 12.0
 
         let right = wide - 14.0
@@ -108,7 +108,8 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
     l.end()
 }
 
-/// A file's picture, if there is one, or the icon for its kind.
+/// A file's picture, if there is one, or the icon for its kind, in the middle of a box as high as the
+/// row. A picture is as large as the box is wide, and begins at a whole pixel.
 priv fn thing(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, i: u64, b: folio.scene.Box, size: f64, cut: bool) {
     let t = k.theme.clone()
     let kind = f.kind(i)
@@ -122,10 +123,10 @@ priv fn thing(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fo
             if kind == .Video {
                 let s = std.num.min(p.w, p.h)
                 let from = folio.scene.Area { x0: (p.w - s) / 2, y0: (p.h - s) / 2, x1: (p.w + s) / 2, y1: (p.h + s) / 2 }
-                l.show(p.picture - 1, l.area(b), from, if cut { 102 } else { 255 })
+                l.show(p.picture - 1, l.area(folio.scene.box(b.x, b.y + ((b.h - b.w) / 2.0).floor(), b.w, b.w)), from, if cut { 102 } else { 255 })
             } else {
-                let fit = std.num.min(b.w / w, b.h / h)
-                let own = l.area(b.middle(w * fit, h * fit))
+                let fit = b.w / std.num.max(w, h)
+                let own = l.area(folio.scene.box(b.x + (b.w - w * fit) / 2.0, b.y + ((b.h - h * fit) / 2.0).floor(), w * fit, h * fit))
                 l.show(p.picture - 1, own, folio.scene.Area { x0: 0, y0: 0, x1: p.w, y1: p.h }, if cut { 102 } else { 255 })
             }
             return

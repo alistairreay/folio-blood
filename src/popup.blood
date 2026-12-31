@@ -205,7 +205,7 @@ priv fn size_of(mut k: folio.kit.Kit, entries: [Entry]) -> (f64, f64) needs { fo
         for s in [false, true] {
             let e = seen(e, s)
             let w = k.ink.width(e.text, st) + (if e.keys.is_empty() || !e.below.is_empty() { 0.0 } else { k.ink.width(keys_of(e.keys), small) }) + 40.0 + 28.0
-            wide = std.num.max(wide, w.ceil())
+            wide = std.num.max(wide, w)
         }
     }
     (wide, tall)
