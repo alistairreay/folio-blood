@@ -87,6 +87,7 @@ pub shareable extern service Sys {
     priv fn copy_to_c(dst: std.ffi.CSize, @ptr src: [u8], n: std.ffi.CSize) -> std.ffi.CSize = "memcpy"
     priv fn copy_words_c(dst: std.ffi.CSize, @ptr src: [u32], n: std.ffi.CSize) -> std.ffi.CSize = "memcpy"
     priv fn copy_from_c(@ptr mut dst: [u8], src: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSize = "memcpy"
+    priv fn words_from_c(@ptr mut dst: [u32], src: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSize = "memcpy"
     priv fn move_c(dst: std.ffi.CSize, src: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSize = "memmove"
     priv fn strnlen_c(p: std.ffi.CSize, max: std.ffi.CSize) -> std.ffi.CSize = "strnlen"
     priv fn memfd_create_c(@ptr name: [u8], flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
@@ -184,6 +185,7 @@ pub fn Sys.poll(mut fds: [PollFd], ms: i32) -> i64 needs { Sys } { Sys.poll_c(mu
 pub fn Sys.copy_to(dst: u64, src: [u8]) needs { Sys } { if src.len() > 0 { let _ = Sys.copy_to_c(size(dst), src, size(src.len())) } }
 pub fn Sys.copy_words(dst: u64, src: [u32]) needs { Sys } { if src.len() > 0 { let _ = Sys.copy_words_c(size(dst), src, size(src.len() * 4)) } }
 pub fn Sys.copy_from(mut dst: [u8], src: u64) needs { Sys } { if dst.len() > 0 { let _ = Sys.copy_from_c(mut dst, size(src), size(dst.len())) } }
+pub fn Sys.words_from(mut dst: [u32], src: u64) needs { Sys } { if dst.len() > 0 { let _ = Sys.words_from_c(mut dst, size(src), size(dst.len() * 4)) } }
 /// The two may overlap.
 @inline
 pub fn Sys.shift(dst: u64, src: u64, n: u64) needs { Sys } { let _ = Sys.move_c(size(dst), size(src), size(n)) }

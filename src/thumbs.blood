@@ -51,7 +51,7 @@ pub fn key(path: str) -> str {
     for b in std.crypto.md5(uri(path)) { out.push_hex(b.to_u64(), 2, .Lower) }
     std.text.from_utf8_lossy(out.view_of())
 }
-priv fn uri(path: str) -> str { "file://${folio.text.encode(path, "/!$$&'()*+,;=:@[]")}" }
+pub fn uri(path: str) -> str { "file://${folio.text.encode(path, "/!$$&'()*+,;=:@[]")}" }
 
 /// The size its bucket of the cache holds.
 priv fn bucket(size: u64) -> u64 { if size <= 128 { 128 } else if size <= 256 { 256 } else if size <= 512 { 512 } else { 1024 } }

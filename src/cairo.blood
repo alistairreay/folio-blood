@@ -1,0 +1,70 @@
+/// Drawing with cairo: pages of PDFs, and drawings that need more than our own renderer has. The
+/// libraries are opened when something is drawn with them, and nothing is lost but that without.
+namespace folio.cairo
+
+/// Calls a function of a library, by its names. Both have to be there.
+pub fn ask(lib: str, name: str, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> u64 needs { folio.sys.Sys } {
+    folio.sys.Sys.call(folio.sys.Sys.function(folio.sys.Sys.library(lib), name), a, b, c, d, e)
+}
+pub fn has(lib: str) -> bool needs { folio.sys.Sys } { folio.sys.Sys.library(lib) != 0 }
+priv const LIB: str = "libcairo.so.2"
+priv const OBJECTS: str = "libgobject-2.0.so.0"
+priv const DRAWINGS: str = "librsvg-2.so.2"
+
+pub fn unref(object: u64) needs { folio.sys.Sys } { if object != 0 { let _ = ask(OBJECTS, "g_object_unref", object) } }
+
+/// Numbers as C has them in memory.
+pub fn doubles(list: [f64]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for v in list { out.push_u64_le(v.to_bits()) }
+    out
+}
+pub fn double_at(d: [u8], at: u64) -> f64 { std.f64.from_bits(folio.sys.u64_at(d, at)) }
+
+/// A picture `paint` draws into, or nothing when it couldn't. `matrix` places what it draws: xx, yx,
+/// xy, yy, x and y. `paper` is the colour below it. `paint` gets a cairo context, and the address of
+/// 64 bytes to use as it likes.
+pub fn draw(w: u64, h: u64, paper: u32, matrix: [f64; 6], paint: (u64, u64) -> bool) -> Vec<u32> needs { folio.sys.Sys } {
+    let bytes = w * h * 4
+    if w == 0 || h == 0 || w > 32767 || h > 32767 || bytes > 268435456 || !has(LIB) { return [] }
+    let at = folio.sys.pages(bytes + 64)
+    if at == 0 { return [] }
+    let out: Vec<u32> = Vec.filled(w * h, paper)
+    if paper != 0 { folio.sys.Sys.copy_words(at, out.view_of()) }
+    let surface = ask(LIB, "cairo_image_surface_create_for_data", at, 0, w, h, w * 4)
+    let context = ask(LIB, "cairo_create", surface)
+    folio.sys.Sys.copy_to(at + bytes, doubles(matrix).view_of())
+    let _ = ask(LIB, "cairo_set_matrix", context, at + bytes)
+    let done = paint(context, at + bytes)
+    let _ = ask(LIB, "cairo_destroy", context)
+    let _ = ask(LIB, "cairo_surface_finish", surface)
+    let _ = ask(LIB, "cairo_surface_destroy", surface)
+    if done { folio.sys.Sys.words_from(mut out.view_of_mut(), at) }
+    folio.sys.Sys.munmap(at, bytes + 64)
+    if done { out } else { [] }
+}
+
+/// Whether a drawing uses what only librsvg draws.
+pub fn is_rich(doc: [u8]) -> bool {
+    for part in ["<text", "<style", "<radialGradient", "<pattern", "<image", "<filter", "<mask", "clip-path", "stroke-dasharray"] {
+        let p: [u8] = part
+        if std.bytes.find(doc, 0, doc.len(), p) < doc.len() { return true }
+    }
+    false
+}
+/// A drawing in that size, or nothing without librsvg. Files it names aren't loaded.
+pub fn drawing(doc: [u8], w: u64, h: u64) -> Vec<u32> needs { folio.sys.Sys } {
+    if doc.is_empty() || !has(DRAWINGS) { return [] }
+    let at = folio.sys.pages(doc.len())
+    if at == 0 { return [] }
+    folio.sys.Sys.copy_to(at, doc)
+    let handle = ask(DRAWINGS, "rsvg_handle_new_from_data", at, doc.len(), 0)
+    folio.sys.Sys.munmap(at, doc.len())
+    if handle == 0 { return [] }
+    let out = draw(w, h, 0, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]) { context, room =>
+        folio.sys.Sys.copy_to(room, doubles([0.0, 0.0, w.to_f64(), h.to_f64()]).view_of())
+        ask(DRAWINGS, "rsvg_handle_render_document", handle, context, room, 0) & 0xffff_ffff != 0
+    }
+    unref(handle)
+    out
+}
