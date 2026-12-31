@@ -5,7 +5,7 @@ namespace folio.front
 struct Rig { kit: folio.kit.Kit, desk: folio.desk.Desk, front: Front, at: str, w: f64, h: f64, scale: f64, now: i64 }
 
 /// A window of `w` by `h` that shows a folder with `files` things in it.
-priv fn rig(files: u64, mode: folio.pane.Mode, w: f64, h: f64, scale: f64) -> Rig needs { folio.sys.Sys } {
+fn rig(files: u64, mode: folio.pane.Mode, w: f64, h: f64, scale: f64) -> Rig needs { folio.sys.Sys } {
     let at = "/tmp/folio-frame-${folio.sys.Sys.getpid()}-${folio.sys.now_ms()}"
     let _ = folio.sys.make_dirs("$at/few")
     for i in 0..files {
@@ -24,7 +24,7 @@ priv fn rig(files: u64, mode: folio.pane.Mode, w: f64, h: f64, scale: f64) -> Ri
     for _ in 0..3 { r.draw() }
     r
 }
-priv fn Rig.clean(r: Rig) needs { folio.sys.Sys } { let _ = folio.child.run(["rm", "-r", r.at.clone()]) }
+fn Rig.clean(r: Rig) needs { folio.sys.Sys } { let _ = folio.child.run(["rm", "-r", r.at.clone()]) }
 
 priv fn Rig.settle(mut r: Rig) needs { folio.sys.Sys } {
     let n = r.front.halves[0].pane.trail.len()
@@ -34,7 +34,7 @@ priv fn Rig.settle(mut r: Rig) needs { folio.sys.Sys } {
     for n in std.mem.replace(mut r.front.halves[0].pane.here.folder.news, []) { if n is .Loaded { r.front.halves[0].pane.arrived() } }
     r.desk.wants = []
 }
-priv fn Rig.draw(mut r: Rig) needs { folio.sys.Sys } {
+fn Rig.draw(mut r: Rig) needs { folio.sys.Sys } {
     r.now += 16
     r.desk.now = r.now
     r.settle()

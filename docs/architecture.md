@@ -14,7 +14,11 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `mime` | File types from names and contents, their titles, and the kinds Folio knows |
 | `apps` | Desktop entries, which app opens which type, starting them, and the terminal |
 | `thumbs` | Thumbnails: the shared cache, reading pictures, thumbnailers, text on a page |
+| `details`, `beside` | The column beside the files; what the app reads for it, plays in it and hears from plugins |
 | `preview` | The preview's state: which view, stepping, what Folio says, reading texts and archives |
+| `viewer`, `stage`, `previewing` | The preview's window: what it does, how it looks, and the program around it |
+| `follow` | The preview as the main window sees it: a program that is told the selection and answers |
+| `paper`, `pages` | Long texts, and the pages of a PDF, drawn a piece at a time as they come into sight |
 | `markdown` | Markdown as blocks and runs of styled text |
 | `cairo` | cairo and librsvg, opened when needed: pictures C libraries draw into |
 | `pdf` | PDFs through Poppler: pages as pictures, their text to select |

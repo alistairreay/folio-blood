@@ -1,13 +1,12 @@
 name: package
 
-# Every push to main and every pull request builds the Arch packages and runs
-# the tests. A tag vX.Y.Z also publishes them as a release.
+# Builds the Arch packages and runs the tests when it is started by hand, so that
+# pushes cost no minutes. A tag vX.Y.Z also publishes them as a release.
 
 on:
+  workflow_dispatch:
   push:
-    branches: [main]
     tags: ['v*']
-  pull_request:
 
 permissions:
   contents: read

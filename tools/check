@@ -406,10 +406,18 @@ def preview_alone(s):
 
 @scene
 def details(s):
-    """The column beside the files, where the keyboard picks the program for a type."""
+    """The column beside the files: a plugin has a say in it, and the keyboard picks the program for a type."""
     work = s.fresh()
     programs(s, "text/plain", "One", "Two")
-    s.open(work)
+    plugin = s.home / ".local/share/folio/plugins/facts"
+    plugin.mkdir(parents=True)
+    (plugin / "manifest.json").write_text('{ "folio": 1, "details": { "command": ["./facts"] } }')
+    (plugin / "facts").write_text(f"#!/bin/sh\necho \"$1\" >> {s.home}/asked\necho '[]'\n")
+    (plugin / "facts").chmod(0o755)
+    asked = s.home / "asked"
+    s.open(work / "b.txt")
+    # Plugins are read later than the file is.
+    s.until(lambda: "b.txt" in asked.read_text(), "a plugin is asked about the file that is shown first")
     chosen = s.home / ".config/mimeapps.list"
     s.do("key", "Home", "wait", 300, "key", "Tab", "wait", 100, "key", "Return", "wait", 200, "key", "Down", "key", "Return")
     s.until(lambda: chosen.exists() and "text/plain=" in chosen.read_text(), "a program is picked")
@@ -417,6 +425,9 @@ def details(s):
     s.do("wait", 200, "key", "Tab", "wait", 50, "key", "Return")
     s.do("wait", 200, "key", "Home", "wait", 200, "key", "Return")
     s.until(lambda: (s.home / name).exists(), "which opens the file from then on")
+    s.quit()
+    # What a plugin lists isn't known when the first window opens.
+    s.open("plugin:facts")
 
 
 def play(name, program, keep):
