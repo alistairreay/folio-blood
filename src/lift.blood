@@ -17,6 +17,8 @@ priv const NOTHING: u32 = 1
 /// Where a surface is in the window, and from which row of its buffer on, all in pixels.
 @derive(Copy, Eq)
 struct Put { x: i32 = 0, y: i32 = 0, from: i32 = 0, wide: i32 = 0, high: i32 = 0 }
+/// Whether some of that area of the buffer shows.
+priv fn Put.has(p: Put, a: folio.scene.Area) -> bool { a.y1 > p.from && a.y0 < p.from + p.high }
 /// A surface for some rows, with the buffer that holds them, or for the scroll bar. `made` tells what
 /// is in the buffer but for `todo`, which is still to be painted.
 struct Piece { surface: u32, sub: u32, viewport: u32, buffer: Option<Buffer> = .None, made: u32 = 0, todo: Vec<folio.scene.Area> = [], put: Put = Put {}, on: bool = false, bars: Vec<u32> = [] }
@@ -71,16 +73,20 @@ fn Lift.take_back(mut l: Lift, mut p: Piece) {
     if !todo.is_empty() { b.shown = folio.scene.Shown.nothing() }
     l.spare.push(b)
 }
-/// A buffer of that size for other rows. Free ones of another size go.
-fn Window.take_spare(mut w: Window, wide: i32, high: i32) -> Option<Buffer> needs { folio.sys.Sys, folio.gpu.Gl } {
+/// A buffer to paint a scene into: of the free ones, that in which the least differs. Those of
+/// another size go.
+fn Window.take_spare(mut w: Window, own: folio.scene.Scene) -> Option<Buffer> needs { folio.sys.Sys, folio.gpu.Gl } {
     let n: u64 = 0
+    let (best, least): (Option<u64>, i64) = (.None, 0)
     while n < w.lift.spare.len() {
         if w.lift.spare[n].busy { n += 1; continue }
-        let .Some(b) = w.lift.spare.try_remove(n) else { break }
-        if b.w == wide && b.h == high { return .Some(b) }
-        w.drop(b, .None)
+        if w.lift.spare[n].w != own.w || w.lift.spare[n].h != own.h { if w.lift.spare.try_remove(n) is .Some(b) { w.drop(b, .None) }; continue }
+        let differs = own.changes(w.lift.spare[n].shown, false).size()
+        if best.is_none() || differs < least { best = .Some(n); least = differs }
+        n += 1
     }
-    if wide > 0 { w.shared(wide, high) } else { .None }
+    if best is .Some(n) { return w.lift.spare.try_remove(n) }
+    if own.w > 0 { w.shared(own.w, own.h) } else { .None }
 }
 
 /// Finds out which list is scrolled, if it can be lifted. `old` is what the window shows.
@@ -120,7 +126,7 @@ fn Window.carry(mut w: Window, mut s: folio.scene.Scene, ink: folio.ink.Ink) -> 
         for i in 0..rows { new = w.place(mut pieces[i], mut s, n + 1, rows, n + 1 + i, ink) || new }
         new = w.place(mut pieces[rows], mut s, n + 1 + rows, 1, n + 1 + rows, ink) || new
     } else {
-        let _ = w.take_spare(0, 0)
+        let _ = w.take_spare(folio.scene.Scene {})
         for i in 0..pieces.len() {
             new = w.take_away(mut pieces[i]) || new
             w.lift.take_back(mut pieces[i])
@@ -152,7 +158,7 @@ fn Window.take_away(mut w: Window, mut p: Piece) -> bool {
 /// surfaces has to go back first: then this answers that another frame is needed.
 fn Window.lay_down(mut w: Window) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
     w.lift.over = w.lift.list.is_some()
-    let _ = w.take_spare(0, 0)
+    let _ = w.take_spare(folio.scene.Scene {})
     w.lift.over
 }
 
@@ -168,6 +174,7 @@ fn Window.place(mut w: Window, mut p: Piece, mut s: folio.scene.Scene, first: u6
     let y1 = std.num.min(floor(top + tall + spare, one), w.lift.box.y1)
     let seen = y1 > y0
     let gone = if seen { false } else { w.take_away(mut p) }
+    let put = Put { x: box.x0, y: y0, from: y0 - top + spare, wide: box.wide(), high: y1 - y0 }
     let made = count.to_u32()
     for i in first..first + count { made = folio.scene.stir(folio.scene.stir(made, s.layers[i].version), if s.layers[i].shown { signed(s.layers[i].at.y - top) } else { 0 }) }
     let new = false
@@ -176,7 +183,7 @@ fn Window.place(mut w: Window, mut p: Piece, mut s: folio.scene.Scene, first: u6
         for i in first..first + count { places.push((s.layers[i].at, s.layers[i].box)) }
         let own = cut_out(mut s, first, count, n, folio.scene.Spot { x: box.wide(), y: tall + 2 * spare }, spare)
         // The scroll bar is alone, and what lies under it shines through.
-        new = if count == 1 { w.show_bar(mut p, mut own, ink) } else { w.fill(mut p, own, made != p.made, seen, ink) }
+        new = if count == 1 { w.show_bar(mut p, mut own, ink) } else { w.fill(mut p, own, made != p.made, if seen { .Some(put) } else { .None }, ink) }
         for i in 0..count {
             let l = std.mem.replace(mut own.layers[i], folio.scene.Layer {})
             l.at = places[i].0
@@ -187,7 +194,6 @@ fn Window.place(mut w: Window, mut p: Piece, mut s: folio.scene.Scene, first: u6
     }
     if !seen { return gone }
     p.on = true
-    let put = Put { x: box.x0, y: y0, from: y0 - top + spare, wide: box.wide(), high: y1 - y0 }
     if put != p.put {
         p.put = put
         w.call(p.sub, 1, [signed(put.x / one), signed(put.y / one)])
@@ -198,31 +204,34 @@ fn Window.place(mut w: Window, mut p: Piece, mut s: folio.scene.Scene, first: u6
     if new { w.call(p.surface, 6, []) }
     new
 }
-/// Paints rows into a piece's buffer: all that is missing if they are `seen`, else some of it.
-/// Answers whether the surface has something new.
-fn Window.fill(mut w: Window, mut p: Piece, own: folio.scene.Scene, other: bool, seen: bool, ink: folio.ink.Ink) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
-    let fresh = !p.on
+/// Paints rows into a piece's buffer: all that is missing if they will be seen, `put` there, else
+/// some of it. Answers whether the surface has something new.
+fn Window.fill(mut w: Window, mut p: Piece, own: folio.scene.Scene, other: bool, put: Option<Put>, ink: folio.ink.Ink) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    // What the surface does not show yet.
+    let new: Vec<folio.scene.Area> = [own.whole()]
     if p.buffer is .Some(o) {
-        // What the compositor may be reading stays as it is, unless nothing differs in there.
-        if o.w != own.w || o.h != own.h || other && o.busy && !own.changes(o.shown, false).areas.is_empty() { w.lift.take_back(mut p) }
+        let same = o.w == own.w && o.h == own.h
+        if p.on && same { new = own.changes(o.shown, false).areas }
+        // What the compositor may be reading stays as it is, but for rows it does not show.
+        let read = false
+        for a in new { read = read || !p.on || p.put.has(a) || put is .Some(t) && t.has(a) }
+        if !same || other && o.busy && read { w.lift.take_back(mut p) }
     }
-    if p.buffer.is_none() { p.buffer = w.take_spare(own.w, own.h); fresh = true }
+    let another = p.buffer.is_none()
+    if another { p.buffer = w.take_spare(own) }
     let .Some(b) = std.mem.replace(mut p.buffer, .None) else { w.lift.over = true; return false }
     let b = b
-    if other { for a in own.changes(b.shown, false).areas { p.todo.push(a) }; own.note(mut b.shown) }
-    let now = if seen { std.mem.replace(mut p.todo, []) } else { some(mut p.todo, own.h / STEPS + 1) }
-    let done = folio.soft.renew(b.map, own, ink, folio.scene.Changes { areas: now.clone() }, mut w.pixels)
-    w.painted += done.0
-    if seen && (fresh || !now.is_empty()) {
+    if other || another { for a in own.changes(b.shown, false).areas { p.todo.push(a) }; own.note(mut b.shown) }
+    let now = if put.is_some() { std.mem.replace(mut p.todo, []) } else { some(mut p.todo, own.h / STEPS + 1) }
+    w.painted += folio.soft.renew(b.map, own, ink, folio.scene.Changes { areas: now }, mut w.pixels).0
+    let shows = put.is_some() && !new.is_empty()
+    if shows {
         b.busy = true
         w.call(p.surface, 1, [b.id, 0, 0])
-        if fresh { now = [own.whole()] }
-        for a in now { w.call(p.surface, 9, [signed(a.x0), signed(a.y0), signed(a.wide()), signed(a.high())]) }
-        p.buffer = .Some(b)
-        return true
+        for a in new { w.call(p.surface, 9, [signed(a.x0), signed(a.y0), signed(a.wide()), signed(a.high())]) }
     }
     p.buffer = .Some(b)
-    false
+    shows
 }
 /// In how many frames rows are painted ahead. They come into sight after more than that, unless a
 /// list is thrown very fast.
