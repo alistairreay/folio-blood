@@ -156,7 +156,7 @@ def trash(s):
     s.open(work)
     s.do("key", "Home", "key", "Delete")
     s.until(lambda: names(work) == PLAIN[1:] and (bin / "files/a.txt").exists() and (bin / "info/a.txt.trashinfo").exists(), "a file goes to the trash")
-    s.do("wait", 100, "key", "Ctrl+l", "key", "Ctrl+a", "type", f"{bin}/files", "key", "Return", "wait", 400, "key", "Home", "key", "Alt+Return", "wait", 200, "key", "Return")
+    s.do("wait", 100, "key", "Ctrl+l", "key", "Ctrl+a", "type", f"{bin}/files", "key", "Return", "wait", 400, "key", "Home", "key", "Alt+Return", "wait", 200, "key", "Down", "key", "Return")
     s.until(lambda: names(work) == PLAIN, "the menu restores it")
     s.quit()
     s.open(work)

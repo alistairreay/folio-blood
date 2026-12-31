@@ -629,6 +629,9 @@ pub fn turned(a: folio.scene.Area, w: i32, h: i32, quarters: i32) -> folio.scene
     }
 }
 
+/// What the driver calls what it draws with.
+pub fn Gpu.name(g: Gpu) -> str needs { folio.sys.Sys } { folio.sys.text_at(g.do("glGetString", 0x1F01)) }
+
 /// Whether anything went wrong since the last time.
 pub fn Gpu.failed(g: Gpu) -> bool needs { folio.sys.Sys } { low(g.do("glGetError")) != 0 }
 
@@ -778,7 +781,7 @@ priv fn Gpu.picture(mut g: Gpu, n: u32, mut all: folio.pictures.Pictures) -> Pla
         if p.texture != old.texture { let _ = Gl.storage_c(g.fp("glTexImage2D"), TEXTURE, 0, order.to_i32(), w, h, 0, order, BYTE, size(0)) }
         g.colors(0, 0, w, h, all.list[i].pixels)
         // The driver has it now. Those that share a texture may have to be sent again.
-        all.list[i].pixels = []
+        if !all.list[i].moves { all.list[i].pixels = [] }
     }
     g.sent += (w * h * 4).to_u64()
     g.pictures[i] = p
