@@ -19,6 +19,9 @@ pub enum Choice {
     /// Something a plugin does with files, and to which of its targets.
     Plugin { plugin: str, action: str, paths: Vec<str>, target: str },
     Hidden,
+    /// Another way to show the files, and select mode.
+    View(folio.pane.Mode),
+    Pick,
     Sort(folio.listing.Sort),
     FoldersFirst,
     Filter(u64),

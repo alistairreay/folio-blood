@@ -41,6 +41,8 @@ pub enum Deed {
     /// The menu of the field that is written into.
     EditMenu { x: f64, y: f64 },
     SortMenu { x: f64, y: f64 }, FilterMenu { x: f64, y: f64 },
+    /// Touch mode: the menu of a button in the bar.
+    BarMenu(u32),
     /// The programs that open the selected file.
     ProgramsMenu,
     Help, Split, Unsplit,
@@ -130,16 +132,34 @@ pub fn expand(text: str, here: str, home: str) -> str needs { folio.sys.Sys } {
     if !t.starts_with("/") { return folio.text.join(if here.starts_with("/") && folio.sys.is_dir(here) { here } else { home }, t) }
     t
 }
-/// Completes the last part to the folders it begins, as far as they agree.
-pub fn Desk.complete(d: Desk, text: str, here: str) -> str needs { folio.sys.Sys } {
+/// What comes before the last part of a path, and the folders there whose names begin as that does.
+priv fn Desk.fitting(d: Desk, text: str, here: str) -> (str, Vec<str>) needs { folio.sys.Sys } {
     let at = match folio.text.last(text, "/") { .Some(n) => n + 1, .None => 0 }
     let head = text[0..at].clone()
     let part = text[at..].clone()
     let folder = d.expand(if head.is_empty() { "." } else { head }, here)
     let fits: Vec<str> = []
-    for name in folio.sys.names(folder) {
-        if name.starts_with(part) && (part.starts_with(".") || !name.starts_with(".")) && folio.sys.is_dir(folio.text.join(folder, name)) { fits.push(name.clone()) }
+    let fd = folio.sys.open(folder, folio.sys.o_directory())
+    if fd < 0 { return (head, fits) }
+    // Only where the folder doesn't say what something is, that is looked at itself.
+    let _ = folio.sys.each_name(fd) { name, kind =>
+        if name.starts_with(part) && (part.starts_with(".") || !name.starts_with(".")) && (kind == 4 || (kind == 10 || kind == 0) && folio.sys.is_dir(folio.text.join(folder, name))) { fits.push(name.clone()) }
     }
+    let _ = folio.sys.Sys.close(fd)
+    fits.sort()
+    (head, fits)
+}
+/// The paths that Tab would choose among. Another machine isn't asked with every letter.
+pub fn Desk.completions(d: Desk, text: str, here: str) -> Vec<str> needs { folio.sys.Sys } {
+    if d.is_far(d.expand(text, here)) { return [] }
+    let (head, fits) = d.fitting(text, here)
+    let out: Vec<str> = []
+    for name in fits { out.push("$head$name/") }
+    out
+}
+/// Completes the last part to the folders it begins, as far as they agree.
+pub fn Desk.complete(d: Desk, text: str, here: str) -> str needs { folio.sys.Sys } {
+    let (head, fits) = d.fitting(text, here)
     if fits.is_empty() { return text.clone() }
     if fits.len() == 1 { return "$head${fits[0]}/" }
     let common = fits[0].len()
