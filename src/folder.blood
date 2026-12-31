@@ -112,6 +112,20 @@ pub fn Folder.item(f: Folder, i: u64) -> Option<folio.listing.Item> {
     if r.kind != folio.listing.ITEM { return .None }
     .Some(f.parts[f.shown[i].part.to_u64()].listing.items[r.count.to_u64()].clone())
 }
+/// A folder with nothing but that row, to draw it once the list shows others.
+pub fn Folder.alone(f: Folder, i: u64) -> Folder {
+    let s = f.shown[i]
+    let all = f.parts[s.part.to_u64()].listing
+    let r = f.row(i)
+    let own = folio.listing.Listing { folder: all.folder.clone(), types: all.types.clone() }
+    if r.kind == folio.listing.ITEM { own.items.push(all.items[r.count.to_u64()].clone()); r.count = 0 }
+    else { own.names = all.names[r.at.to_u64()..(r.at + r.len).to_u64()].clone(); r.at = 0 }
+    own.rows.push(r)
+    let parts: Vec<Part> = [Part { path: "", listing: own, read: true, tag: 0 }]
+    // Opened in place, its arrow points down.
+    if f.is_open(i) { parts.push(Part { path: f.path_of(i), listing: folio.listing.nothing(), read: true, tag: 0 }) }
+    Folder { path: f.path.clone(), parts, shown: [Ref { part: 0, row: 0, depth: s.depth }] }
+}
 /// The path the cursor is on, or nothing.
 pub fn Folder.current(f: Folder) -> str { if f.cursor >= 0 && f.cursor.to_u64() < f.count() { f.path_of(f.cursor.to_u64()) } else { "" } }
 

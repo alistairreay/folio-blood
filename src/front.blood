@@ -68,12 +68,15 @@ pub const DRAWER: u64 = ASK + 4
 pub const DRAWER_FOOT: u64 = ASK + 5
 pub const DRAWER_FRAME: u64 = ASK + 6
 pub const SHEET: u64 = ASK + 7
-// What a finger has lifted: the window dimmed under it, the file, and what letting go would do.
+// What a finger has lifted: the window dimmed under it, the file, how many come along, what letting
+// go would do, and how soon what is under the finger opens.
 pub const DIM: u64 = ASK + 8
 pub const HELD: u64 = ASK + 9
-pub const SAYS: u64 = ASK + 10
+pub const COUNT: u64 = ASK + 10
+pub const SAYS: u64 = ASK + 11
+pub const RING: u64 = ASK + 12
 /// Menus, dialogs, help and tooltips lie on top of all.
-pub const TOP: u64 = ASK + 11
+pub const TOP: u64 = ASK + 13
 pub const TOPS: u64 = 8
 
 // What is in a banner.
@@ -902,7 +905,7 @@ priv fn Half.moves(h: Half, now: i64) -> i64 {
 /// When something moves by itself next, or 0.
 pub fn Front.due(f: Front, now: i64) -> i64 {
     let turn = f.side.moves(now)
-    let out = if !f.shows_side() { 0 } else if turn != f.side_moved { now } else { turn }
+    let out = soon(if !f.shows_side() { 0 } else if turn != f.side_moved { now } else { turn }, folio.lifted.due(f.lift, now))
     for h in f.halves {
         if h.said.is_some() { let age = now - h.said_at; out = soon(out, if age < SAID { h.said_at + SAID } else { now }) }
         if h.pane.notice_until != 0 { out = soon(out, h.pane.notice_until) }
