@@ -1,0 +1,523 @@
+/// Folio as the file dialog of other programs: what the desktop's portal asks for over the session's
+/// bus, and what it is told. Every request has a window, and each is answered once.
+namespace folio.chooser
+
+/// The name to own on the bus, and where the portal looks for the dialogs.
+pub const NAME: str = "org.freedesktop.impl.portal.desktop.folio"
+pub const AT: str = "/org/freedesktop/portal/desktop"
+priv const CHOOSER: str = "org.freedesktop.impl.portal.FileChooser"
+priv const REQUEST: str = "org.freedesktop.impl.portal.Request"
+priv const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+priv const WRONG: str = "org.freedesktop.DBus.Error.InvalidArgs"
+
+// ---- what is asked for
+
+@derive(Copy, Eq)
+pub enum Mode { Open, Folder, Save, SaveFiles }
+
+/// Patterns for names are of kind 0, types of kind 1.
+@derive(Eq)
+pub struct Rule { kind: u32, pattern: str }
+@derive(Eq)
+pub struct Filter { pub name: str, rules: Vec<Rule> = [] }
+
+pub struct Request {
+    pub mode: Mode = .Open,
+    pub title: str = "",
+    /// What the button says that answers; empty for the usual word.
+    pub accept: str = "",
+    several: bool = false,
+    pub folder: str = "",
+    /// The name that is suggested for the file.
+    pub name: str = "",
+    files: Vec<str> = [],
+    pub filters: Vec<Filter> = [],
+    /// Which of them holds, or -1 when there is none.
+    pub filter: i64 = -1,
+}
+
+/// No request.
+pub fn nothing() -> Request { Request {} }
+
+/// An option as it came. Its type is kept, since any program can send anything.
+struct Given { name: str, kind: str, value: folio.bus.Value }
+
+priv fn options(d: [u8], mut at: u64) -> Vec<Given> {
+    let out: Vec<Given> = []
+    let end = folio.bus.items(d, mut at, 8)
+    while at < end {
+        at = (at + 7) / 8 * 8
+        let name = folio.bus.text(d, mut at)
+        if at >= d.len() { break }
+        let kind = std.text.from_utf8_lossy(d[at + 1..std.num.min(at + 1 + d[at].to_u64(), d.len())])
+        out.push(Given { name, kind, value: folio.bus.value(d, mut at) })
+    }
+    out
+}
+
+/// An option of this type. One of another type is an error, never a guess; only the first is said.
+priv fn take(all: [Given], name: str, kind: str, mut wrong: str) -> Option<folio.bus.Value> {
+    if !wrong.is_empty() { return .None }
+    for o in all {
+        if o.name != name { continue }
+        if o.kind == kind { return .Some(o.value.clone()) }
+        wrong = "$name must be of type $kind"
+    }
+    .None
+}
+priv fn text(all: [Given], name: str, kind: str, mut wrong: str) -> str { match take(all, name, kind, mut wrong) { .Some(v) => v.text(), .None => "" } }
+priv fn flag(all: [Given], name: str, mut wrong: str) -> bool { match take(all, name, "b", mut wrong) { .Some(v) => v.is_set(), .None => false } }
+
+priv fn filter_of(v: folio.bus.Value) -> Filter {
+    let parts = v.list()
+    if parts.len() < 2 { return Filter { name: "" } }
+    let f = Filter { name: parts[0].text() }
+    for r in parts[1].list() { let r = r.list(); if r.len() == 2 { f.rules.push(Rule { kind: r[0].number().to_u32(), pattern: r[1].text() }) } }
+    f
+}
+
+priv fn is_bare(name: str) -> bool { !name.is_empty() && !name.contains("/") && name != "." && name != ".." }
+
+/// GTK marks the letter for the keyboard with "_", and writes a real one as "__".
+priv fn without_marks(label: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < label.len() {
+        if label.byte(i) == '_' && i + 1 < label.len() { i += 1 }
+        out.push_byte(label.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads a request; `wrong` says what is the matter with it. The dialog begins at home when the
+/// program names no folder that is there.
+priv fn read(mode: Mode, title: str, all: [Given], home: str, mut wrong: str) -> Request needs { folio.sys.Sys } {
+    let r = Request { mode, title: title.clone(), folder: home.clone() }
+    r.accept = without_marks(text(all, "accept_label", "s", mut wrong))
+    if mode == .Open {
+        r.several = flag(all, "multiple", mut wrong)
+        if flag(all, "directory", mut wrong) { r.mode = .Folder }
+    }
+    let folder = text(all, "current_folder", "ay", mut wrong)
+    if folder.starts_with("/") && folio.sys.is_dir(folder) { r.folder = folio.text.clean(folder) }
+    // Only folders are listed to choose one, whatever the program filters.
+    if r.mode == .Open || r.mode == .Save { r.read_filters(all, mut wrong) }
+    if mode == .Save { r.read_name(all, mut wrong) }
+    if mode == .SaveFiles { r.read_files(all, mut wrong) }
+    r
+}
+priv fn Request.read_filters(mut r: Request, all: [Given], mut wrong: str) {
+    if take(all, "filters", "a(sa(us))", mut wrong) is .Some(v) { r.filters = v.list().map { f => filter_of(f) } }
+    if take(all, "current_filter", "(sa(us))", mut wrong) is .Some(v) {
+        let now = filter_of(v)
+        // Without a list to pick from, it is the one filter there is.
+        if r.filters.is_empty() { r.filters.push(now.clone()) }
+        for i in 0..r.filters.len() { if r.filter < 0 && r.filters[i] == now { r.filter = i.to_i64() } }
+    }
+    if r.filter < 0 && !r.filters.is_empty() { r.filter = 0 }
+}
+/// The program only suggests a name: the last part of what it sends, never a way out of the folder
+/// that is picked. A file that is there already brings its folder along.
+priv fn Request.read_name(mut r: Request, all: [Given], mut wrong: str) needs { folio.sys.Sys } {
+    let name = text(all, "current_name", "s", mut wrong)
+    if folio.text.last(name, "/") is .Some(at) { name = name[at + 1..].clone() }
+    if is_bare(name) { r.name = name }
+    let file = text(all, "current_file", "ay", mut wrong)
+    let at = folio.text.last(file, "/") ?? return
+    let folder = folio.text.clean(file[0..at].clone())
+    let last = file[at + 1..].clone()
+    if file.starts_with("/") && is_bare(last) && folio.sys.is_dir(folder) { r.folder = folder; r.name = last }
+}
+priv fn Request.read_files(mut r: Request, all: [Given], mut wrong: str) {
+    if take(all, "files", "aay", mut wrong) is .Some(v) {
+        for f in v.list() {
+            let name = f.text()
+            if !is_bare(name) { wrong = "files must be bare file names: $name"; return }
+            r.files.push(name)
+        }
+    }
+    if r.files.is_empty() && wrong.is_empty() { wrong = "files names no files to save" }
+}
+
+/// What the folder's files have to match, as `folio.mime` takes it.
+pub fn Request.patterns(r: Request) -> Vec<str> {
+    // No file is of the type of a folder.
+    if r.mode == .Folder { return ["inode/directory"] }
+    let out: Vec<str> = []
+    let .Some(now) = r.current() else { return out }
+    // The slash tells a type from a pattern for names, which can't match one.
+    for f in now.rules { if f.kind == 0 && !f.pattern.contains("/") || f.kind == 1 && f.pattern.contains("/") { out.push(f.pattern.clone()) } }
+    out
+}
+
+/// Another filter is picked, if there is one with this number.
+pub fn Request.set_filter(mut r: Request, n: u64) { if n < r.filters.len() { r.filter = n.to_i64() } }
+pub fn Request.current(r: Request) -> Option<Filter> { if r.filter < 0 { .None } else { .Some(r.filters[r.filter.to_u64()].clone()) } }
+
+/// Whether the user writes the name.
+pub fn Request.names(r: Request) -> bool { r.mode == .Save }
+pub fn Request.saves(r: Request) -> bool { r.mode == .Save || r.mode == .SaveFiles }
+
+/// The paths to answer with: `picked` are the files that are selected, `typed` is the name. None
+/// means that this is no answer yet.
+pub fn Request.answer(r: Request, folder: str, picked: [str], typed: str, home: str) -> Vec<str> needs { folio.sys.Sys } {
+    let here = folder.starts_with("/") && folio.sys.is_dir(folder)
+    let out: Vec<str> = []
+    match r.mode {
+        .Open | .Folder => {
+            for p in picked { if folio.sys.stat(p) is .Some(s) { if if r.mode == .Folder { s.is_dir() } else { s.is_file() } { out.push(p.clone()) } } }
+            // With no folder selected it is the one that is shown.
+            if r.mode == .Folder && out.is_empty() && here { out.push(folder.clone()) }
+            if !r.several { out.truncate(std.num.min(out.len(), 1)) }
+        },
+        // Files are saved into the folder that is shown, which a view isn't.
+        .SaveFiles => if here { for name in r.files { out.push(folio.text.join(folder, name)) } },
+        .Save => if here { let path = path_for(folder, typed, home); if !path.is_empty() { out.push(path) } },
+    }
+    out
+}
+/// Where a file goes whose name was typed. That may be a path; one that ends in a folder is a place
+/// to go to and no file.
+priv fn path_for(folder: str, typed: str, home: str) -> str needs { folio.sys.Sys } {
+    let t = std.text.trim(typed).clone()
+    if t.is_empty() || t.ends_with("/") { return "" }
+    // A name is taken as it was typed, with its spaces.
+    let path = if typed.contains("/") || typed.starts_with("~") { folio.text.clean(folio.desk.expand(t, folder, home)) } else { folio.text.join(folder, typed) }
+    if folio.sys.is_dir(path) || !folio.sys.is_dir(folio.text.parent_of(path)) { "" } else { path }
+}
+
+/// Those that are there already. A link that leads nowhere is: saving would write where it leads.
+pub fn existing(paths: [str]) -> Vec<str> needs { folio.sys.Sys } { let out: Vec<str> = []; for p in paths { if folio.sys.exists(p) { out.push(p.clone()) } }; out }
+pub fn folders(paths: [str]) -> Vec<str> needs { folio.sys.Sys } { let out: Vec<str> = []; for p in paths { if folio.sys.is_dir(p) { out.push(p.clone()) } }; out }
+
+/// The asking program's window, as the compositor knows it; empty when it isn't told.
+priv fn parent_of(handle: str) -> str { if handle.starts_with("wayland:") { std.text.trim(handle[8..].clone()).clone() } else { "" } }
+
+// ---- the dialogs that are open
+
+/// A request that is not answered yet. Its window goes when it is gone from the list.
+struct Ask {
+    number: u64,
+    /// Where the program finds the request, to take it back.
+    handle: str,
+    call: folio.bus.Message,
+}
+
+/// A window that is to be opened for a request.
+pub struct Wanted {
+    pub number: u64,
+    pub request: Request,
+    /// The window of the asking program it belongs to.
+    pub parent: str,
+}
+
+pub struct Portal {
+    priv asks: Vec<Ask> = [],
+    pub wanted: Vec<Wanted> = [],
+    priv numbers: u64 = 0,
+    /// Since when nothing was asked.
+    pub idle: i64 = 0,
+}
+pub fn Portal.new() -> Portal { Portal {} }
+
+/// Whether a request still waits for its answer.
+pub fn Portal.has(p: Portal, number: u64) -> bool { for a in p.asks { if a.number == number { return true } }; false }
+
+/// How long the program waits for the next request.
+priv const LINGERS: i64 = 60000
+/// When it has waited long enough, or 0 while a dialog is open.
+pub fn Portal.ends(p: Portal) -> i64 { if p.asks.is_empty() { p.idle + LINGERS } else { 0 } }
+
+/// Takes a call from the bus. False when it was meant for someone else.
+pub fn Portal.receive(mut p: Portal, mut bus: folio.bus.Bus, m: folio.bus.Message, home: str, now: i64) -> bool needs { folio.sys.Sys } {
+    if m.interface == REQUEST || m.interface.is_empty() && m.member == "Close" {
+        for i in 0..p.asks.len() {
+            if p.asks[i].handle != m.path { continue }
+            if m.member != "Close" { bus.refuse(m); return true }
+            if m.sender != p.asks[i].call.sender { bus.fail(m, "org.freedesktop.DBus.Error.AccessDenied", "Only the caller can close its request"); return true }
+            bus.answer(m, "", folio.bus.Body.new())
+            let number = p.asks[i].number
+            p.cancel(mut bus, number, now)
+            return true
+        }
+        return false
+    }
+    if m.path != AT { return false }
+    // The portal reads them as soon as the name is there. There are none.
+    if m.interface == PROPERTIES && m.member == "GetAll" { let o = folio.bus.Body.new(); let none = o.open(8); o.close(none); bus.answer(m, "a{sv}", o); return true }
+    let mode: Mode = match m.member { "OpenFile" => .Open, "SaveFile" => .Save, "SaveFiles" => .SaveFiles, _ => { bus.refuse(m); return true } }
+    if m.interface != CHOOSER && !m.interface.is_empty() { bus.refuse(m); return true }
+    if m.signature != "osssa{sv}" { bus.fail(m, WRONG, "Expected a handle, a program, a window, a title and options"); return true }
+    p.open(mut bus, mode, m, home)
+    true
+}
+priv fn Portal.open(mut p: Portal, mut bus: folio.bus.Bus, mode: Mode, m: folio.bus.Message, home: str) needs { folio.sys.Sys } {
+    let d = m.body.view_of()
+    let at: u64 = 0
+    let handle = folio.bus.text(d, mut at)
+    let _ = folio.bus.text(d, mut at)
+    let window = folio.bus.text(d, mut at)
+    let title = folio.bus.text(d, mut at)
+    let wrong = ""
+    let request = read(mode, title, options(d, mut at), home, mut wrong)
+    // Anywhere else it could take the place of something of ours.
+    if wrong.is_empty() && !handle.starts_with("$AT/request/") { wrong = "handle must be a request's path" }
+    if !wrong.is_empty() { bus.fail(m, WRONG, wrong); return }
+    for a in p.asks { if a.handle == handle { respond(mut bus, m, FAILED, [], .None); return } }
+    p.numbers += 1
+    p.wanted.push(Wanted { number: p.numbers, request, parent: parent_of(window) })
+    p.asks.push(Ask { number: p.numbers, handle, call: folio.bus.Message { kind: m.kind, flags: m.flags, serial: m.serial, sender: m.sender.clone() } })
+}
+
+const DONE: u32 = 0
+const CANCELLED: u32 = 1
+const FAILED: u32 = 2
+
+/// Answers the call that asked. `filter` is the one that holds.
+priv fn respond(mut bus: folio.bus.Bus, call: folio.bus.Message, how: u32, paths: [str], filter: Option<Filter>) {
+    let o = folio.bus.Body.new()
+    o.number(how)
+    let all = o.open(8)
+    if how == DONE { o.align(8); o.text("uris"); o.variant("as"); o.texts(paths.to_vec().map { p => folio.text.file_uri(p) }) }
+    if filter is .Some(f) {
+        o.align(8); o.text("current_filter"); o.variant("(sa(us))")
+        o.align(8); o.text(f.name)
+        let rules = o.open(8)
+        for r in f.rules { o.align(8); o.number(r.kind); o.text(r.pattern) }
+        o.close(rules)
+    }
+    o.close(all)
+    bus.answer(call, "ua{sv}", o)
+}
+priv fn Portal.end(mut p: Portal, mut bus: folio.bus.Bus, number: u64, how: u32, paths: [str], filter: Option<Filter>, now: i64) {
+    for i in 0..p.asks.len() {
+        if p.asks[i].number != number { continue }
+        respond(mut bus, p.asks[i].call, how, paths, filter)
+        let _ = p.asks.try_remove(i)
+        p.idle = now
+        return
+    }
+}
+/// The files were chosen, while this filter held. No files are no answer.
+pub fn Portal.accept(mut p: Portal, mut bus: folio.bus.Bus, number: u64, paths: [str], filter: Option<Filter>, now: i64) { if !paths.is_empty() { p.end(mut bus, number, DONE, paths, filter, now) } }
+/// The user, or the program, wants it no more. Does nothing to a request that is answered.
+pub fn Portal.cancel(mut p: Portal, mut bus: folio.bus.Bus, number: u64, now: i64) { p.end(mut bus, number, CANCELLED, [], .None, now) }
+/// There can't be a window for it.
+pub fn Portal.fail(mut p: Portal, mut bus: folio.bus.Bus, number: u64, now: i64) { p.end(mut bus, number, FAILED, [], .None, now) }
+
+// ---- tests
+
+/// A place for files, and the bodies of requests.
+priv fn place(name: str) -> str needs { folio.sys.Sys } {
+    let d = "/tmp/folio-chooser-$name-${folio.sys.Sys.getpid()}"
+    let _ = folio.sys.make_dirs("$d/sub/deeper")
+    for f in ["a.txt", "b.txt"] { let _ = folio.sys.replace_file("$d/$f", "x") }
+    d
+}
+priv fn clear(d: str) needs { folio.sys.Sys } {
+    for f in ["a.txt", "b.txt", "link"] { let _ = folio.sys.unlink("$d/$f") }
+    for f in ["/sub/deeper", "/sub", ""] { let _ = folio.sys.rmdir("$d$f") }
+}
+priv fn head(mut o: folio.bus.Body, name: str, kind: str) { o.align(8); o.text(name); o.variant(kind) }
+priv fn put_filter(mut o: folio.bus.Body, f: Filter) {
+    o.align(8)
+    o.text(f.name)
+    let at = o.open(8)
+    for r in f.rules { o.align(8); o.number(r.kind); o.text(r.pattern) }
+    o.close(at)
+}
+priv fn put_filters(mut o: folio.bus.Body, list: [Filter]) { head(mut o, "filters", "a(sa(us))"); let at = o.open(8); for f in list { put_filter(mut o, f) }; o.close(at) }
+priv fn put_files(mut o: folio.bus.Body, list: [str]) { head(mut o, "files", "aay"); let at = o.open(4); for f in list { o.path(f) }; o.close(at) }
+/// Reads a request with the options that `write` writes.
+priv fn asked(mode: Mode, mut wrong: str, write: |mut folio.bus.Body| -> ()) -> Request needs { folio.sys.Sys } {
+    let o = folio.bus.Body.new()
+    let all = o.open(8)
+    write(mut o)
+    o.close(all)
+    let d = o.bytes()
+    let at: u64 = 0
+    wrong = ""
+    read(mode, "Pick", options(d, mut at), "/usr", mut wrong)
+}
+priv fn images() -> Filter { Filter { name: "Images", rules: [Rule { kind: 0, pattern: "*.png" }, Rule { kind: 1, pattern: "image/jpeg" }] } }
+priv fn texts() -> Filter { Filter { name: "Text", rules: [Rule { kind: 0, pattern: "*.txt" }] } }
+
+test "a request says what is to be chosen" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let d = place("read")
+        let wrong = ""
+        let r = asked(.Open, mut wrong) { mut o =>
+            head(mut o, "accept_label", "s"); o.text("_Open __here")
+            head(mut o, "multiple", "b"); o.flag(true)
+            head(mut o, "current_folder", "ay"); o.path("$d/sub")
+            put_filters(mut o, [images(), texts()])
+            head(mut o, "current_filter", "(sa(us))"); put_filter(mut o, texts())
+            head(mut o, "choices", "s"); o.text("ignored")
+        }
+        assert wrong.is_empty() && r.mode == .Open && r.title == "Pick" && r.accept == "Open _here" && r.several && r.folder == "$d/sub"
+        assert r.filters.len() == 2 && r.filters[0].rules[1].pattern == "image/jpeg" && r.filter == 1 && r.patterns() == ["*.txt"]
+
+        // Nothing asked for: one file from home, and all are listed.
+        let r = asked(.Open, mut wrong) { mut o => head(mut o, "current_folder", "ay"); o.path("/nowhere/at/all") }
+        assert wrong.is_empty() && !r.several && r.folder == "/usr" && r.filter == -1 && r.patterns().is_empty()
+
+        // The first filter when none of them is named, and one without a list is the only one.
+        assert asked(.Open, mut wrong, { mut o => put_filters(mut o, [images(), texts()]) }).filter == 0
+        assert asked(.Open, mut wrong, { mut o => put_filters(mut o, [images(), texts()]); head(mut o, "current_filter", "(sa(us))"); put_filter(mut o, Filter { name: "Other" }) }).filter == 0
+        let r = asked(.Save, mut wrong) { mut o => head(mut o, "current_filter", "(sa(us))"); put_filter(mut o, images()) }
+        assert r.filters == [images()] && r.filter == 0 && r.patterns() == ["*.png", "image/jpeg"]
+        // The slash tells a type from a pattern, so what would be taken for the other is left out.
+        r.filters[0].rules = [Rule { kind: 0, pattern: "*/x" }, Rule { kind: 1, pattern: "png" }, Rule { kind: 7, pattern: "*.png" }, Rule { kind: 1, pattern: "text/*" }]
+        assert r.patterns() == ["text/*"]
+
+        let r = asked(.Open, mut wrong) { mut o => head(mut o, "directory", "b"); o.flag(true); put_filters(mut o, [images()]) }
+        assert r.mode == .Folder && r.filters.is_empty() && r.patterns() == ["inode/directory"]
+
+        // Saving: the suggested name, or the folder and the name of a file that is there.
+        let r = asked(.Save, mut wrong) { mut o => head(mut o, "current_name", "s"); o.text("notes.txt"); head(mut o, "current_folder", "ay"); o.path(d) }
+        assert r.folder == d && r.name == "notes.txt"
+        let r = asked(.Save, mut wrong) { mut o => head(mut o, "current_name", "s"); o.text("other.txt"); head(mut o, "current_file", "ay"); o.path("$d/sub/cat.png") }
+        assert r.folder == "$d/sub" && r.name == "cat.png"
+        let r = asked(.SaveFiles, mut wrong) { mut o => put_files(mut o, ["b.txt", "a.txt", "é.txt"]) }
+        assert wrong.is_empty() && r.files == ["b.txt", "a.txt", "é.txt"]
+        clear(d)
+    }
+}
+
+test "options of the wrong type and names that lead elsewhere are refused" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let wrong = ""
+        for (name, kind) in [("accept_label", "u"), ("multiple", "s"), ("directory", "v"), ("current_folder", "s"), ("filters", "as"), ("filters", "(sa(us))"), ("current_filter", "a(sa(us))")] {
+            let _ = asked(.Open, mut wrong) { mut o =>
+                head(mut o, name, kind)
+                match kind { "u" => o.number(5), "s" => o.text("/tmp"), "v" => { o.variant("b"); o.flag(true) }, "as" => o.texts(["*.png"]), "(sa(us))" => put_filter(mut o, images()), _ => { let at = o.open(8); o.close(at) } }
+            }
+            assert wrong.starts_with("$name must be of type ")
+        }
+        let _ = asked(.Save, mut wrong) { mut o => head(mut o, "current_name", "ay"); o.path("x") }
+        assert wrong == "current_name must be of type s"
+        let _ = asked(.SaveFiles, mut wrong) { mut o => head(mut o, "files", "as"); o.texts(["a.txt"]) }
+        assert wrong == "files must be of type aay"
+
+        for (name, kept) in [("../../.bashrc", ".bashrc"), ("/etc/passwd", "passwd"), ("..", ""), (".", ""), ("a/..", ""), ("dir/", "")] {
+            assert asked(.Save, mut wrong, { mut o => head(mut o, "current_name", "s"); o.text(name) }).name == kept && wrong.is_empty()
+        }
+        for file in ["relative.txt", "/tmp/..", "/nowhere/x.txt"] { assert asked(.Save, mut wrong, { mut o => head(mut o, "current_file", "ay"); o.path(file) }).name == "" }
+        for name in ["../x", "a/b", ".", "..", "", "/etc/passwd"] {
+            let _ = asked(.SaveFiles, mut wrong) { mut o => put_files(mut o, ["fine.txt", name.clone()]) }
+            assert wrong.starts_with("files must be bare file names")
+        }
+        let _ = asked(.SaveFiles, mut wrong) { mut o => put_files(mut o, []) }
+        assert !wrong.is_empty()
+        let _ = asked(.SaveFiles, mut wrong) { mut _o => {} }
+        assert wrong == "files names no files to save"
+    }
+}
+
+test "what is chosen depends on what was asked for" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let d = place("answer")
+        let (a, b, sub, deeper) = ("$d/a.txt", "$d/b.txt", "$d/sub", "$d/sub/deeper")
+        let r = Request { folder: d.clone() }
+        // Files: no folders and nothing of a plugin, and one unless more are asked for.
+        assert r.answer(d, [sub.clone(), a.clone(), b.clone(), "plugin:hosts/nas"], "ignored", "/usr") == [a.clone()]
+        r.several = true
+        assert r.answer(d, [sub.clone(), a.clone(), b.clone()], "", "/usr") == [a.clone(), b.clone()]
+        assert r.answer(d, [sub.clone()], "", "/usr").is_empty() && r.answer(d, [], "", "/usr").is_empty()
+
+        // Folders: those that are selected, or else the one that is shown.
+        r.mode = .Folder
+        assert r.answer(d, [a.clone(), sub.clone(), deeper.clone()], "", "/usr") == [sub.clone(), deeper.clone()]
+        r.several = false
+        assert r.answer(d, [a.clone(), sub.clone(), deeper.clone()], "", "/usr") == [sub.clone()]
+        assert r.answer(d, [a.clone()], "", "/usr") == [d.clone()] && r.answer(d, [], "", "/usr") == [d.clone()]
+        assert r.answer("recent:", [], "", "/usr").is_empty()
+
+        r.mode = .Save
+        for (typed, path) in [
+            ("new.txt", "$d/new.txt"), (" a.txt ", "$d/ a.txt "), ("sub/deeper/x.txt", "$d/sub/deeper/x.txt"), ("../elsewhere.txt", "/tmp/elsewhere.txt"), ("~/x.txt", "/usr/x.txt"),
+            (sub.clone(), ""), ("sub", ""), ("new/", ""), ("missing/x.txt", ""), ("  ", ""),
+        ] { assert r.answer(d, [a.clone()], typed, "/usr") == (if path.is_empty() { [] } else { [path.clone()] }) }
+        assert r.answer("recent:", [], "x.txt", "/usr").is_empty()
+
+        r.mode = .SaveFiles
+        r.files = ["z.txt", "a.txt"]
+        assert r.answer(sub, [a.clone()], "typed", "/usr") == ["$sub/z.txt", "$sub/a.txt"] && r.answer("plugin:hosts", [], "", "/usr").is_empty()
+
+        assert existing([a.clone(), "$sub/z.txt", sub.clone()]) == [a.clone(), sub.clone()] && folders([a.clone(), "$sub/z.txt", sub.clone()]) == [sub.clone()]
+        let _ = folio.sys.symlink("$d/gone", "$d/link")
+        assert existing(["$d/link"]) == ["$d/link"]
+        clear(d)
+    }
+}
+
+test "the asking window is known by its handle" {
+    assert parent_of("wayland:abc-123_handle") == "abc-123_handle"
+    for other in ["", "wayland:", "x11:2a00001", "other:123"] { assert parent_of(other).is_empty() }
+}
+
+priv fn call(path: str, interface: str, member: str, sender: str, serial: u32, signature: str, move body: Vec<u8>) -> folio.bus.Message {
+    folio.bus.Message { kind: folio.bus.CALL, flags: 0, serial, path: path.clone(), interface: interface.clone(), member: member.clone(), sender: sender.clone(), signature: signature.clone(), body }
+}
+priv fn opening(handle: str) -> Vec<u8> {
+    let o = folio.bus.Body.new()
+    for s in [handle.clone(), "org.example.App", "wayland:their-window", "Pick"] { o.text(s) }
+    let all = o.open(8)
+    put_filters(mut o, [images(), texts()])
+    o.close(all)
+    o.bytes()
+}
+/// The number an answer begins with, and what else it holds.
+priv fn told(m: folio.bus.Message) -> (u32, Vec<Given>) { let d = m.body.view_of(); let at: u64 = 0; let how = folio.bus.number(d, mut at); (how, options(d, mut at)) }
+
+test "every request is answered once" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let (us, them) = folio.bus.ends()
+        let p = Portal.new()
+        let handle = "$AT/request/1_7/t"
+        assert p.receive(mut us, call(AT, CHOOSER, "OpenFile", ":1.7", 21, "osssa{sv}", opening(handle)), "/usr", 10)
+        let Wanted { number: n, request, parent } = p.wanted.try_pop() ?? return
+        let r = request
+        assert p.has(n) && p.ends() == 0 && parent == "their-window" && r.title == "Pick"
+        p.accept(mut us, n, [], r.current(), 11)
+        r.set_filter(1)
+        r.set_filter(5)
+        p.accept(mut us, n, ["/tmp/a b#.png", "/tmp/é"], r.current(), 12)
+        p.accept(mut us, n, ["/tmp/again"], .None, 13)
+        p.cancel(mut us, n, 14)
+        assert !p.has(n) && p.ends() == 60012
+        us.flush()
+        let said = them.receive()
+        assert said.len() == 1 && said[0].reply_to == 21 && said[0].signature == "ua{sv}"
+        let (how, results) = told(said[0])
+        assert how == DONE && results.len() == 2 && results[0].name == "uris" && results[0].kind == "as"
+        assert results[0].value.list().map({ u => u.text() }) == ["file:///tmp/a%20b%23.png", "file:///tmp/%C3%A9"]
+        assert results[1].kind == "(sa(us))" && filter_of(results[1].value) == texts()
+
+        // Only who asked can take it back, and it is cancelled then.
+        assert p.receive(mut us, call(AT, CHOOSER, "SaveFile", ":1.7", 22, "osssa{sv}", opening(handle)), "/usr", 20)
+        assert p.receive(mut us, call(handle, REQUEST, "Close", ":1.8", 23, "", []), "/usr", 21) && p.asks.len() == 1
+        assert p.receive(mut us, call(handle, REQUEST, "Close", ":1.7", 24, "", []), "/usr", 22) && p.asks.is_empty()
+        assert !p.receive(mut us, call(handle, REQUEST, "Close", ":1.7", 25, "", []), "/usr", 23)
+        us.flush()
+        let said = them.receive()
+        assert said.len() == 3 && said[0].reply_to == 23 && said[0].error == "org.freedesktop.DBus.Error.AccessDenied"
+        assert said[1].reply_to == 24 && said[1].kind == folio.bus.ANSWER && said[2].reply_to == 22 && told(said[2]).0 == CANCELLED && told(said[2]).1.is_empty()
+
+        // Two requests can't have one path, and none can be anywhere else.
+        assert p.receive(mut us, call(AT, CHOOSER, "OpenFile", ":1.7", 26, "osssa{sv}", opening(handle)), "/usr", 30)
+        assert p.receive(mut us, call(AT, CHOOSER, "OpenFile", ":1.7", 27, "osssa{sv}", opening(handle)), "/usr", 31)
+        assert p.receive(mut us, call(AT, CHOOSER, "OpenFile", ":1.7", 28, "osssa{sv}", opening(AT)), "/usr", 32)
+        assert p.receive(mut us, call(AT, CHOOSER, "OpenFile", ":1.7", 29, "s", []), "/usr", 33)
+        assert p.receive(mut us, call(AT, PROPERTIES, "GetAll", ":1.7", 30, "s", []), "/usr", 34)
+        assert p.receive(mut us, call(AT, CHOOSER, "Other", ":1.7", 31, "", []), "/usr", 35)
+        assert !p.receive(mut us, call("/elsewhere", CHOOSER, "OpenFile", ":1.7", 32, "osssa{sv}", opening(handle)), "/usr", 36)
+        us.flush()
+        let said = them.receive()
+        assert p.asks.len() == 1 && said.len() == 5 && told(said[0]).0 == FAILED && said[1].error == WRONG && said[2].error == WRONG
+        assert said[3].signature == "a{sv}" && said[4].kind == folio.bus.ERROR
+        us.close()
+        them.close()
+    }
+}

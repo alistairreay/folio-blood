@@ -4,6 +4,7 @@ namespace folio
 const VERSION: str = "0.1.0"
 
 priv const HELP: str = "Usage: folio [options] [path]
+       folio [options] chooser
 Files for Omarchy
 
 Options:
@@ -12,19 +13,27 @@ Options:
   --renderer <r>  Who draws: software or gpu.
 
 A folder is opened, a file is shown in its folder. An address that begins with file:// works too.
+With chooser it is the file dialog of other programs, which the desktop's portal opens.
 "
 
-struct Options { path: str = "", renderer: str = "" }
+struct Options { path: str = "", renderer: str = "", service: folio.app.Service = .None }
 
 /// `.None` when there is nothing more to do; `code` says how that went.
 priv fn parse(args: Vec<str>, mut code: u8) -> Option<Options> needs { folio.sys.Sys } {
     let o = Options {}
     let i: u64 = 0
     let plain = false
+    let words: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
         i += 1
-        if plain || !a.starts_with("-") { o.path = a; continue }
+        if plain || !a.starts_with("-") {
+            if !plain && words == 0 && a == "chooser" { o.service = .Chooser } else { o.path = a }
+            words += 1
+            continue
+        }
+        // The desktop's bus starts it so.
+        if a == "--file-manager-service" && o.service == .None { o.service = .Manager; continue }
         if a == "--" { plain = true; continue }
         if a == "-h" || a == "--help" { let _ = folio.sys.write_all(1, HELP); return .None }
         if a == "-v" || a == "--version" { let _ = folio.sys.write_all(1, "folio $VERSION\n"); return .None }
@@ -77,13 +86,19 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
     a.desk.language = a.looks.language.clone()
     let path = if o.path.starts_with("file://") { folio.text.path_of(o.path) } else if o.path.is_empty() || folio.folder.is_view(o.path) { o.path.clone() } else { folio.text.clean(if o.path.starts_with("/") { o.path.clone() } else { folio.text.join(folio.sys.here(), o.path) }) }
     let jobs = folio.jobs.Jobs.new(folio.mime.data_dirs())
-    if !a.open(path, env("XDG_ACTIVATION_TOKEN", "")) {
+    if o.service != .None {
+        if !a.begin_service(o.service) {
+            let _ = folio.sys.write_all(2, "folio: another program does this already, or there is no session bus\n")
+            jobs.quit(0)
+            return 1
+        }
+    } else if !a.open(path, env("XDG_ACTIVATION_TOKEN", "")) {
         let _ = folio.sys.write_all(2, "folio: no Wayland display to show a window on\n")
         jobs.quit(0)
         return 1
     }
     a.serve(mut jobs)
-    a.looks.take_fonts(mut a.kit)
+    let _ = a.looks.take_fonts(mut a.kit)
     let _ = a.looks.ask_hyprland(mut a.kit)
 
     let mounts = folio.sys.open("/proc/self/mountinfo", 0)
@@ -91,9 +106,9 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
     let look_at: i64 = 0
     let settled = false
     // Work on files goes on when its window was closed.
-    while a.sweep() || !a.is_resting() {
+    while a.sweep() || !a.is_resting() || a.is_waiting() {
         a.clock()
-        let due = folio.front.soon(a.tend(), a.report(jobs))
+        let due = folio.front.soon(folio.front.soon(a.tend(), a.report(jobs)), a.ends())
         a.serve(mut jobs)
         for i in 0..a.wins.len() {
             a.wins[i].window.show_next()
@@ -106,7 +121,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         let busy = false
         for i in 0..a.wins.len() {
             a.wins[i].window.flush()
-            if a.wins[i].draws() { busy = true }
+            if a.wins[i].draws() || a.wins[i].closing { busy = true }
             if a.wins[i].window.waiting { drawn = true }
         }
 
@@ -123,6 +138,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
             a.looks.watch_fonts()
             look_at = a.desk.now + DRIVES
             a.connect_bus()
+            a.offer()
             a.plugins = .Some(folio.plugins.Plugins.new(home, a.desk.settings.path, folio.plugins.folders(home), env("PATH", "/usr/bin:/bin"), a.looks.language))
             a.serve(mut jobs)
         }

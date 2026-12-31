@@ -597,7 +597,7 @@ pub fn Folder.go_to(mut f: Folder, to: i64) { f.cursor = to; f.select_only(to); 
 
 // ---- tests
 
-/// Does what a folder wants done, here and now.
+/// Does what a folder wants done, here and now. For tests.
 pub fn settle(mut f: Folder, now: i64, mut cache: Cache, data: Vec<str> = []) needs { folio.sys.Sys } {
     let job = folio.work.Job.new()
     let types = folio.mime.Types.load(data)
