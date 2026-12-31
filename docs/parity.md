@@ -175,7 +175,7 @@ measured on a third iPad, with its GPU: see
 ## Touch mode
 
 Folio has none. This is that of `folio-touch`, the Folio of Omarchy A
-([OrchardLinux/folio](https://github.com/OrchardLinux/folio), branch `touch-mode`, commit `c24d6aa`), which changed an
+([OrchardLinux/folio](https://github.com/OrchardLinux/folio), branch `touch-mode`, commit `f791569`), which changed an
 older Folio of November 2026. *Beside* means beside that one here, at 1024×768, 768×1024 and 400×800, with the same
 made-up fingers for both. The scene picking plays a part of it in a real window.
 
@@ -192,7 +192,7 @@ made-up fingers for both. The scene picking plays a part of it in a real window.
 | The details over the files, with Preview | `DetailsSheet.qml`, `PreviewPane.qml` | `sheet`, `details` | works | tests in `sheet_tests`; beside |
 | Menus, dialogs, fields and help for fingers, down to 320×320 | `FolioMenu.qml`, … | `popup`, `asking`, `foot` | works | tests in `sheet_tests`; beside; seen at 320×320 |
 | The preview: swipes, two fingers, the whole of a small screen | `PreviewWindow.qml` | `viewer`, `previewing` | works | test "in touch mode a finger sweeps through the files, and closes what doesn't scroll"; beside at 400×800 |
-| Its 26 new texts | `en.json` | `en.json` | the same | in English only, there and here |
+| The texts it adds | `en.json` | `en.json` | the same | in English only, there and here |
 
 What is otherwise than there:
 
