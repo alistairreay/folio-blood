@@ -5,6 +5,7 @@ const VERSION: str = "0.1.0"
 
 priv const HELP: str = "Usage: folio [options] [path]
        folio [options] chooser
+       folio preview [options] <file>
 Files for Omarchy
 
 Options:
@@ -52,11 +53,21 @@ priv fn parse(args: Vec<str>, mut code: u8) -> Option<Options> needs { folio.sys
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? fallback.clone() }
 
+/// What the environment says of the desktop. `display` is the one to use when it names none.
+priv fn session(home: str, display: str) -> folio.wayland.Session needs { folio.sys.Sys, std.sys.Env } {
+    folio.wayland.Session {
+        home: home.clone(), runtime: env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}"), wayland: env("WAYLAND_DISPLAY", display), socket: env("WAYLAND_SOCKET", ""),
+        cursor_theme: env("XCURSOR_THEME", "default"), cursor_size: (std.num.parse_f64_bytes(env("XCURSOR_SIZE", "24")) catch { _ => 24.0 }).to_u32(),
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
             let code: u8 = 0
-            if parse(std.os.args(), mut code) is .Some(o) { run(o) } else { code }
+            let args = std.os.args()
+            if args.len() > 0 && args[0] == "preview" { return folio.viewer.main(args[1..], session(env("HOME", "/"), ""), PREFERS_GPU) }
+            if parse(args, mut code) is .Some(o) { run(o) } else { code }
         }
     }
 }
@@ -78,12 +89,10 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
     if gpu_wanted || o.bench > 0 { folio.sys.set_env(folio.gpu.NO_TURN.0, folio.gpu.NO_TURN.1) }
     let home = env("HOME", "/")
     let looks = folio.looks.Looks.new(home)
-    let session = folio.wayland.Session {
-        home: home.clone(), runtime: env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}"), wayland: env("WAYLAND_DISPLAY", if o.bench > 0 { folio.bench.display(env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}")) } else { "" }), socket: env("WAYLAND_SOCKET", ""),
-        cursor_theme: env("XCURSOR_THEME", "default"), cursor_size: (std.num.parse_f64_bytes(env("XCURSOR_SIZE", "24")) catch { _ => 24.0 }).to_u32(),
-    }
+    let session = session(home, if o.bench > 0 { folio.bench.display(env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}")) } else { "" })
     let places = folio.places.Places.new(home, env("XDG_CONFIG_HOME", "$home/.config"), env("XDG_DATA_HOME", "$home/.local/share"))
     let a = folio.app.App.new(session, move looks, move places)
+    a.previews.renderer = o.renderer.clone()
     a.clock()
     a.looks.read(mut a.kit)
     a.desk.language = a.looks.language.clone()
