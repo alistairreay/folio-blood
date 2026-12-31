@@ -87,7 +87,7 @@ fn App.read_of(mut a: App, ticket: u64, move f: folio.details.Facts) {
     a.wins[i].front.leave_details()
     a.hear_plugins(i, h)
 }
-fn App.names_of(mut a: App, ticket: u64, names: str) { if a.reader(ticket) is .Some((i, h, turn)) { a.wins[i].front.halves[h].details.told(turn, names) } }
+fn App.names_of(mut a: App, ticket: u64, names: str) { if a.reader(ticket) is .Some((i, h, turn)) { a.wins[i].front.halves[h].details.told(a.kit.words, turn, names) } }
 priv fn App.look_away(mut a: App, pane: u64) { if std.mem.take(mut a.plugins) is .Some(p) { let p = p; p.look_away(pane); a.plugins = .Some(p) } }
 /// Gives a half's details the rows of plugins, and asks those that weren't asked: they may have
 /// been read after the file was.

@@ -696,6 +696,66 @@ test "files grow and shrink in steps" {
         w.gone()
     }
 }
+/// Whether the row with the cursor, and in the columns before it the row of the way, can be seen whole.
+priv fn Win.shows_the_way(w: Win) -> bool {
+    let p = w.pane()
+    let (high, tall) = (p.grid.high, p.here.box.h)
+    let y = p.here.folder.cursor.to_f64() * high - p.here.scroll.at
+    if y < 0.0 || y + high > tall { return false }
+    for t in p.trail {
+        let y = t.folder.row_named(t.next).to_f64() * high - t.scroll.at
+        if y < 0.0 || y + high > tall { return false }
+    }
+    true
+}
+test "what is selected, and the way to it, stay in sight when files or letters grow" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let names: Vec<str> = []
+        for i in 100..160 { names.push("f$i"); names.push("z/f$i"); names.push("z/z/f$i") }
+        for mode in [folio.pane.Mode.List, folio.pane.Mode.Columns, folio.pane.Mode.Grid] {
+            let w = shows(made(names), mode, "z/z")
+            w.keys("End")
+            assert w.pane().here.folder.cursor == 59 && (mode == .Grid || w.shows_the_way())
+            for key in ["Ctrl+=", "Ctrl+=", "Ctrl+=", "Ctrl+-", "Ctrl+0", "Ctrl+-"] {
+                w.keys(key)
+                if mode != .Grid { assert w.shows_the_way() }
+            }
+            w.gone()
+        }
+        // Wider columns are laid out anew: the folder is still all there, right of the way to it.
+        let w = shows(made(names), .Columns, "z/z")
+        w.keys("End")
+        for text in [1.5f64, 1.0, 2.0] {
+            w.kit.theme.text = text
+            w.settle()
+            let (v, b) = (w.pane().view, w.pane().here.box)
+            assert w.pane().step == (260.0 * text) + 1.0 && b.x >= v.x && b.right() <= v.right() && w.shows_the_way()
+        }
+        w.gone()
+    }
+}
+test "fingers that moved both ways throw the columns and the list" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let names: Vec<str> = []
+        for i in 100..200 { names.push("a/b/c/d/e/f$i") }
+        // The second time the list is hardly moved: only the columns go on.
+        for (down, both) in [(30.0f64, true), (1.0, false)] {
+            let w = shows(made(names), .Columns, "a/b/c/d/e")
+            let b = w.pane().here.box
+            w.moves(b.x + 50.0, b.y + 50.0)
+            let at: u32 = 100
+            for i in 0..6 {
+                let x: f64 = if i % 2 == 0 { 0.0 - 30.0 } else { 0.0 }
+                let y: f64 = if i % 2 == 0 { 0.0 } else { down }
+                folio.hand.scroll(mut w.front, mut w.hand, mut w.desk, x, y, 0, 0, false, at, at.to_f64())
+                at += 10
+            }
+            folio.hand.scroll(mut w.front, mut w.hand, mut w.desk, 0.0, 0.0, 0, 0, true, at, at.to_f64())
+            assert w.pane().across.is_moving() && w.pane().here.scroll.is_moving() == both
+            w.gone()
+        }
+    }
+}
 test "Ctrl+S goes through the orders and says which" {
     provide { std.Unsafe, folio.sys.Sys } {
         let w = shows(made(["b.txt", "a.zip", "dir/x"]), .List)

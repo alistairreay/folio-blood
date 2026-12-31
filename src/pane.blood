@@ -430,7 +430,7 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
     }
 
     let across = p.column(k, view.w)
-    p.step = across + 1.0
+    if p.step != across + 1.0 { p.step = across + 1.0; p.follow = "snap" }
     let least = k.at(300.0)
     let n = p.trail.len().to_f64()
     let room = view.w >= p.step + least
@@ -470,7 +470,7 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
             p.trail[i].asked = true
         }
         fit(mut p.trail[i], p.grid)
-        if !p.trail[i].revealed && p.trail[i].folder.count() > 0 && view.h > 0.0 {
+        if (!p.trail[i].revealed || old.high != p.grid.high) && p.trail[i].folder.count() > 0 && view.h > 0.0 {
             let row = std.num.max(p.trail[i].folder.row_named(p.trail[i].next), 0).to_f64()
             p.trail[i].scroll.reveal(row * p.grid.high, (row + 1.0) * p.grid.high, view.h)
             p.trail[i].revealed = true

@@ -245,10 +245,10 @@ pub fn Details.known(mut d: Details, turn: u64, move f: Facts) -> bool {
     true
 }
 /// The names in an archive.
-pub fn Details.told(mut d: Details, turn: u64, names: str) {
+pub fn Details.told(mut d: Details, w: folio.words.Words, turn: u64, names: str) {
     if turn != d.naming { return }
     let .Some(i) = d.item else { return }
-    if std.mem.take(mut d.facts) is .Some(f) { let f = f; f.text = names.clone(); d.facts = .Some(f) }
+    if std.mem.take(mut d.facts) is .Some(f) { let f = f; f.text = if names.is_empty() { w.tr("Couldn't list this archive.") } else { names.clone() }; d.facts = .Some(f) }
     d.named = !names.is_empty()
     d.version += 1
     d.keep(i)
@@ -582,7 +582,9 @@ test "what is said of the selected file" {
         d.show(.Some(item("/a/c.zip", .Archive, "application/zip")), [], 400)
         d.wanted = []
         assert d.known(d.turn, Facts { kind: .Archive, mime: "application/zip", extracts: true }) && d.wanted.try_pop() is .Some(.Names(n, path)) && n == d.turn && path == "/a/c.zip"
-        d.told(d.turn, "one\ntwo")
+        d.told(k.words, d.turn, "")
+        assert d.facts is .Some(f) && f.text == "Couldn't list this archive." && !d.named
+        d.told(k.words, d.turn, "one\ntwo")
         assert d.facts is .Some(f) && f.text == "one\ntwo" && d.button(k.words) == "Extract"
         // One in the trash can be put back once it is known where it was.
         let trashed = item("/t/c.zip", .Archive, "application/zip")
