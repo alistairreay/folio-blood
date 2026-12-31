@@ -261,22 +261,35 @@ test "in touch mode a tap puts the cursor into the name, and the answer is as la
         let at = std.test.TempDir.path(dir).clone()
         defer std.test.TempDir.close_quiet(move dir)
         let d = folio.desk.Desk.new(at)
-        let f = dialog(mut d, .Save, at, "new.txt")
+        // At home a phone would begin with the places.
+        assert folio.sys.make_dirs("$at/in") == 0
+        let f = dialog(mut d, .Save, "$at/in", "new.txt")
         let k = folio.kit.Kit.new()
         k.ink.set_fonts("", "")
         k.touch = true
         to_files(mut f, mut d)
         for _ in 0..2 { f.arrange(mut k, mut d, 320.0, 320.0, 1.0); f.draw(mut k, mut d) }
-        let l = f.scene.layers[folio.front.ASK]
-        assert l.hits.len() == 3
-        for h in l.hits { assert h.area.high() == 44 && h.area.x0 >= 0 && h.area.x1 <= 320 && h.area.y1 <= 320 }
+        let hits = f.scene.layers[folio.front.ASK].hits.clone()
+        assert hits.len() == 3
+        for h in hits { assert h.area.high() == 44 && h.area.x0 >= 0 && h.area.x1 <= 320 && h.area.y1 <= 320 }
         let h = Hand.new()
         let place = f.ask.place
         press(mut f, mut h, mut k, mut d, place.x + 60.0, place.y + 20.0, 1)
         assert f.focus == .Files
         touch_up(mut f, mut h, mut k, mut d, 1, 0, 0.0)
         assert f.focus == .Chooser && h.doing == .Nothing && f.ask.name.chosen() == ""
-        for n in l.hits { if n.what == folio.foot.CANCEL { press(mut f, mut h, mut k, mut d, n.area.x0.to_f64() + 5.0, n.area.y0.to_f64() + 5.0, 1) } }
+        // The cursor is there, and thicker than for a mouse.
+        for (touch, thick) in [(false, 1i32), (true, 2i32)] {
+            k.touch = touch
+            f.touch()
+            f.arrange(mut k, mut d, 320.0, 320.0, 1.0)
+            f.draw(mut k, mut d)
+            let x = f.scene.layers[folio.front.ASK].px(f.ask.name.caret.x)
+            let found = false
+            for q in f.scene.layers[folio.front.ASK].flats { if q.color == k.theme.accent && q.area.x0 == x && q.area.wide() == thick { found = true } }
+            assert found
+        }
+        for n in hits { if n.what == folio.foot.CANCEL { press(mut f, mut h, mut k, mut d, n.area.x0.to_f64() + 5.0, n.area.y0.to_f64() + 5.0, 1) } }
         touch_up(mut f, mut h, mut k, mut d, 1, 0, 0.0)
         assert came(mut f) == "cancel"
     } }

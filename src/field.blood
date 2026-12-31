@@ -210,7 +210,9 @@ pub fn Field.draw(mut f: Field, mut k: folio.kit.Kit, mut l: folio.scene.Layer, 
         f.caret = folio.scene.box(b.x + here - f.shift, y, 1.0, line)
         let x = l.px(b.x + here - f.shift)
         l.lift()
-        l.fill(folio.scene.Area { x0: x, y0: l.px(y), x1: x + l.hair(), y1: l.px(y + line) }, k.theme.accent)
+        // It is easier to find where a finger has put it when it is thicker.
+        let thick = if k.touch { l.px(2.0) } else { l.hair() }
+        l.fill(folio.scene.Area { x0: x, y0: l.px(y), x1: x + thick, y1: l.px(y + line) }, k.theme.accent)
         if !f.pending.is_empty() {
             let w = k.ink.width(f.pending, st)
             l.fill(folio.scene.Area { x0: x - l.px(w), y0: l.px(y + line) - l.hair(), x1: x, y1: l.px(y + line) }, color)
