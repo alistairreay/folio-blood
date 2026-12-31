@@ -1,0 +1,64 @@
+/// Touch mode: what a finger needs on top of the window as the keyboard and the mouse know it. It is
+/// on when there is a touchscreen, unless folio.conf says `touch=on` or `touch=off`. Off, nothing
+/// is different.
+namespace folio.touch
+
+/// How the window is laid out: as ever; with the sidebar sliding over the files, as on a tablet held
+/// upright; or for a phone, which begins with the places.
+@derive(Copy, Eq)
+pub enum Form { Wide, Medium, Narrow }
+
+pub fn decide(setting: str, screen: bool) -> bool {
+    match std.text.lower(std.text.trim(setting)) { "on" | "true" => true, "off" | "false" => false, _ => screen }
+}
+pub fn form(on: bool, wide: f64) -> Form { if !on || wide >= 1000.0 { .Wide } else if wide >= 600.0 { .Medium } else { .Narrow } }
+
+/// Something that slides in over the files, and follows a finger that pulls it.
+pub struct Slide {
+    pub open: bool = false,
+    /// How far in it is, from 0 to 1.
+    pub at: f64 = 0.0,
+    from: f64 = 0.0,
+    /// When it set out, on the clock of the frames, or 0 if that is with the next one.
+    since: f64 = 0.0,
+    moving: bool = false,
+}
+pub fn Slide.new() -> Slide { Slide {} }
+/// How long it takes, in milliseconds.
+priv const WAY: f64 = 220.0
+
+pub fn Slide.go(mut s: Slide, open: bool) {
+    s.open = open
+    s.from = s.at
+    s.since = 0.0
+    s.moving = s.at != (if open { 1.0 } else { 0.0 })
+}
+/// It is where a finger has it.
+pub fn Slide.pull(mut s: Slide, at: f64) { s.moving = false; s.at = std.num.clamp(at, 0.0, 1.0) }
+/// It is gone at once, as when the window is laid out in another way.
+pub fn Slide.away(mut s: Slide) { s = Slide {} }
+pub fn Slide.shows(s: Slide) -> bool { s.at > 0.0 || s.open }
+/// Moves it to where it is at `seen`. Answers whether it goes on.
+pub fn Slide.tick(mut s: Slide, seen: f64) -> bool {
+    if !s.moving { return false }
+    if s.since == 0.0 { s.since = seen; return true }
+    let left = 1.0 - std.num.clamp((seen - s.since) / WAY, 0.0, 1.0)
+    let to: f64 = if s.open { 1.0 } else { 0.0 }
+    s.at = to + (s.from - to) * left * left * left
+    if left == 0.0 { s.moving = false }
+    s.moving
+}
+
+test "touch mode follows the setting, then the hardware" {
+    assert decide("", true) && !decide("", false) && decide(" On", false) && decide("true", false) && !decide("off", true) && !decide("false", true) && decide("perhaps", true)
+    assert form(false, 400.0) == .Wide && form(true, 1024.0) == .Wide && form(true, 768.0) == .Medium && form(true, 599.0) == .Narrow
+}
+test "what slides in takes its time, and can be caught" {
+    let s = Slide.new()
+    s.go(true)
+    assert s.tick(1000.0) && s.at == 0.0 && s.tick(1110.0) && s.at == 0.875
+    s.pull(0.4)
+    assert !s.tick(1120.0) && s.at == 0.4
+    s.go(false)
+    assert s.shows() && s.tick(2000.0) && !s.tick(2220.0) && s.at == 0.0 && !s.shows()
+}

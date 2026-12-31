@@ -7,6 +7,9 @@ pub struct Kit {
     pub words: folio.words.Words = folio.words.Words.english(),
     /// Files that were cut and are not pasted yet, which look like it wherever they are shown.
     pub cut: Set<str> = Set.new(),
+    /// Touch mode: controls are as large as a finger needs, and there are some for what others have
+    /// keys for.
+    pub touch: bool = false,
     /// The home directory, which paths are shortened by.
     pub home: str = "/",
     /// Pictures of files that are there or on their way, and those to be made. `fresh` goes up when
@@ -28,6 +31,9 @@ pub fn Kit.new() -> Kit { Kit {} }
 /// A length that goes with the size of text.
 @inline
 pub fn Kit.at(k: Kit, v: f64) -> f64 { (v * k.theme.text + 0.5).floor() }
+/// The height of something to press: `plain`, or in touch mode `finger`.
+@inline
+pub fn Kit.tall(k: Kit, plain: f64, finger: f64 = 44.0) -> f64 { k.at(if k.touch { finger } else { plain }) }
 /// The style of text of a size that goes with the system's.
 @inline
 pub fn Kit.style(k: Kit, size: f64, color: u32) -> folio.ink.Style { folio.ink.Style { size: (size * k.theme.text + 0.5).floor(), color } }

@@ -35,9 +35,21 @@
     "one": "%Ln item",
     "other": "%Ln items"
   },
+  "%Ln items copied": {
+    "one": "%Ln item copied",
+    "other": "%Ln items copied"
+  },
+  "%Ln items cut": {
+    "one": "%Ln item cut",
+    "other": "%Ln items cut"
+  },
   "%Ln items will be deleted permanently. This can't be undone.": {
     "one": "%Ln item will be deleted permanently. This can't be undone.",
     "other": "%Ln items will be deleted permanently. This can't be undone."
+  },
+  "%Ln selected": {
+    "one": "%Ln selected",
+    "other": "%Ln selected"
   },
   "A folder here is already called %1.": "A folder here is already called %1.",
   "A folder, or a server's address like sftp://host/": "A folder, or a server's address like sftp://host/",
@@ -173,6 +185,7 @@
     "one": "Deleting %Ln item…",
     "other": "Deleting %Ln items…"
   },
+  "Details": "Details",
   "Devices": "Devices",
   "Dimensions": "Dimensions",
   "Dismiss": "Dismiss",
@@ -181,6 +194,7 @@
     "other": "Do this for the other %Ln clashes"
   },
   "Domain or workgroup": "Domain or workgroup",
+  "Done": "Done",
   "Drives can't be changed without udisks2.": "Drives can't be changed without udisks2.",
   "Drop to pin": "Drop to pin",
   "Duplicate": "Duplicate",
@@ -260,6 +274,7 @@
   "Merge": "Merge",
   "Merging adds what's in this folder to the one there. What has the same name inside is replaced, and the replaced items go to the trash.": "Merging adds what's in this folder to the one there. What has the same name inside is replaced, and the replaced items go to the trash.",
   "Modified": "Modified",
+  "More": "More",
   "Mount": "Mount",
   "Move %1 to %2": "Move %1 to %2",
   "Move %Ln items to %1": {
@@ -271,6 +286,7 @@
   "Move some and copy others to %1": "Move some and copy others to %1",
   "Move the selection": "Move the selection",
   "Move to %1": "Move to %1",
+  "Move to Trash": "Move to Trash",
   "Move to the trash": "Move to the trash",
   "Move without changing the selection": "Move without changing the selection",
   "Moved only part of %1: %2": "Moved only part of %1: %2",
@@ -308,6 +324,7 @@
   "Next: %1": "Next: %1",
   "No USB drives or SD cards": "No USB drives or SD cards",
   "No app is set up to open %1.": "No app is set up to open %1.",
+  "No app opens this": "No app opens this",
   "No applications found.": "No applications found.",
   "No matches": "No matches",
   "No preview for this type. Press ⏎ to open it.": "No preview for this type. Press ⏎ to open it.",
@@ -331,6 +348,7 @@
   "Page %1 of %2": "Page %1 of %2",
   "Password": "Password",
   "Paste": "Paste",
+  "Paste Here": "Paste Here",
   "Paste Into Folder": "Paste Into Folder",
   "Pause (K)": "Pause (K)",
   "Permission was refused.": "Permission was refused.",
@@ -408,12 +426,14 @@
   },
   "Save": "Save",
   "Scroll": "Scroll",
+  "Search": "Search",
   "Search %1": "Search %1",
   "Search %1 and below": "Search %1 and below",
   "Search applications": "Search applications",
   "Search by extension, alone or after a name": "Search by extension, alone or after a name",
   "Search this folder and below": "Search this folder and below",
   "Searching…": "Searching…",
+  "Select": "Select",
   "Select All": "Select All",
   "Select a range": "Select a range",
   "Select everything": "Select everything",
@@ -431,11 +451,13 @@
   "Show only what matches, as you type": "Show only what matches, as you type",
   "Show the whole queue": "Show the whole queue",
   "Show these shortcuts": "Show these shortcuts",
+  "Sidebar": "Sidebar",
   "Sidebar, panes and details": "Sidebar, panes and details",
   "Sign in": "Sign in",
   "Size": "Size",
   "Skip": "Skip",
   "Something is still using it.": "Something is still using it.",
+  "Sort": "Sort",
   "Sorted by kind": "Sorted by kind",
   "Sorted by name": "Sorted by name",
   "Split into two panes": "Split into two panes",
@@ -513,6 +535,7 @@
   "Unreadable link": "Unreadable link",
   "Untitled Folder": "Untitled Folder",
   "Untitled Folder %1": "Untitled Folder %1",
+  "Up": "Up",
   "User": "User",
   "View": "View",
   "Views": "Views",
@@ -529,6 +552,7 @@
   "data not yet available": "data not yet available",
   "drag on empty space": "drag on empty space",
   "file not found": "file not found",
+  "from %1": "from %1",
   "incorrect password": "incorrect password",
   "invalid file format": "invalid file format",
   "right-click": "right-click",

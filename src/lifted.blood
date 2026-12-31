@@ -1,0 +1,25 @@
+/// Touch mode: a finger that rests on a file lifts it. Its menu is beside it, the rest of the window
+/// is dimmed, and moving on drags it: within the window, not over to others.
+namespace folio.lifted
+
+@derive(Copy, Eq)
+pub enum Phase { Nothing, Lifted, Dragged }
+
+pub struct Lift { pub phase: Phase = .Nothing }
+pub fn Lift.new() -> Lift { Lift {} }
+
+/// A finger has rested on a file.
+pub fn lift(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, w: folio.front.Which, row: i64, x: f64, y: f64) needs { folio.sys.Sys } { let _ = (f.active, d.now, i, w, row, x, y) }
+/// It moves on.
+pub fn follow(mut f: folio.front.Front, mut d: folio.desk.Desk, x: f64, y: f64) needs { folio.sys.Sys } { let _ = (f.active, d.now, x, y) }
+/// It left the screen.
+pub fn let_go(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } { let _ = (f.active, d.now) }
+/// The gesture was taken over, or the menu closed.
+pub fn put_back(mut f: folio.front.Front) { if f.lift.phase != .Nothing { f.lift = Lift.new(); f.touch() } }
+/// What goes on while the finger is still: lists scroll at their edges, folders spring open. Answers
+/// whether something moves.
+pub fn tick(mut f: folio.front.Front, mut d: folio.desk.Desk, seen: f64) -> bool needs { folio.sys.Sys } { let _ = (f.active, d.now, seen); false }
+pub fn draw(mut f: folio.front.Front, mut k: folio.kit.Kit, d: folio.desk.Desk, scale: f64) needs { folio.sys.Sys } {
+    let _ = (d.now, scale, k.touch)
+    for n in [folio.front.DIM, folio.front.HELD, folio.front.SAYS] { f.scene.layers[n].shown = false }
+}

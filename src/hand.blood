@@ -21,6 +21,12 @@ enum Doing {
     Pin,
     /// Files are to be dragged. The window begins with that, and goes on without the hand.
     Carrying,
+    // Touch mode: a finger has lifted a file, or pulls the sidebar or the details, or goes over
+    // check boxes.
+    Lifting,
+    Drawer,
+    Sheet,
+    Sweeping,
 }
 
 /// What scrolls.
@@ -145,7 +151,7 @@ priv fn drag(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
 /// The row whose file is to be dragged, for the window to begin with.
 pub fn Hand.taken(h: Hand) -> Option<(u64, folio.front.Which, i64)> { if h.doing == .Carrying { if h.over is .File(i, w, row, _) { return .Some((i, w, row)) } }; .None }
 /// Whether that finger has opened a menu, and is still there.
-pub fn Hand.rests(h: Hand) -> bool { h.doing == .Resting }
+pub fn Hand.rests(h: Hand) -> bool { h.doing == .Resting || h.doing == .Lifting }
 /// What goes along with a row that is dragged: everything that is selected, if it is.
 pub fn carried(f: folio.front.Front, i: u64, w: folio.front.Which, row: i64) -> Vec<str> {
     let folder = f.column(i, w).folder
@@ -243,6 +249,8 @@ pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
     if finger >= 0 {
         // A finger on something that moves stops it, and means nothing else.
         if stop(mut f, h.rolls) { h.over = .Nothing }
+        // It shows where it is by pressing, as the pointer does by being there.
+        if k.touch { f.over = h.over; f.touch(); if folio.picking.sweeps(f, x, y) { h.doing = .Sweeping } }
         return
     }
     match h.over {
@@ -310,6 +318,9 @@ pub fn release(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut 
             if from >= 0 && to >= 0 && from != to { d.wants.push(.Do(number(f), .MovePin(f.side.rows[from.to_u64()].path.clone(), f.side.rows[to.to_u64()].path.clone()))) }
             f.touch()
         },
+        .Lifting => folio.lifted.let_go(mut f, mut d),
+        .Drawer => folio.drawer.let_go(mut f),
+        .Sheet => folio.sheet.let_go(mut f),
         _ => {},
     }
     look(mut f, h.x, h.y)
@@ -320,12 +331,15 @@ pub fn cancel(mut f: folio.front.Front, mut h: Hand) {
     for i in 0..f.halves.len() { f.halves[i].band = .None }
     f.side.carried = -1
     f.side.over = -1
+    folio.lifted.put_back(mut f)
+    if h.doing == .Drawer { folio.drawer.let_go(mut f) }
+    if h.doing == .Sheet { folio.sheet.let_go(mut f) }
     h.doing = .Nothing
     f.touch()
 }
 
 pub fn number(f: folio.front.Front) -> u64 { f.halves[f.active].pane.id }
-priv fn activate(mut f: folio.front.Front, i: u64) { if f.active != i { leave_bar(mut f); f.active = i; f.touch() } }
+pub fn activate(mut f: folio.front.Front, i: u64) { if f.active != i { leave_bar(mut f); f.active = i; f.touch() } }
 /// The keyboard goes to the files. What was typed over them stays only if it still narrows them.
 pub fn to_files(mut f: folio.front.Front, mut d: folio.desk.Desk) { f.focus = .Files; leave_bar(mut f); f.touch() }
 priv fn leave_bar(mut f: folio.front.Front) {
@@ -338,6 +352,13 @@ priv fn leave_bar(mut f: folio.front.Front) {
 /// A click, once the button is up again.
 priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
     let now = f.under(h.x, h.y)
+    if k.touch && h.finger >= 0 {
+        match h.over {
+            .File(i, w, row, false) => { activate(mut f, i); to_files(mut f, mut d); folio.picking.tap(mut f, mut d, i, w, row); return },
+            .Empty(i, w) => { activate(mut f, i); to_files(mut f, mut d); folio.picking.tap_beside(mut f, mut d, i, w); return },
+            _ => {},
+        }
+    }
     let twice = plain(h) && d.now - h.clicked <= TWICE && (h.x - h.cx).abs() + (h.y - h.cy).abs() <= (if h.finger >= 0 { 24.0 } else { 5.0 })
     match h.over {
         .File(i, w, row, arrow) => {
@@ -392,6 +413,7 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
             else { to_files(mut f, mut d); if what == folio.details.MAIN { if f.halves[i].details.press(f.halves[i].pane.id) is .Some(w) { d.wants.push(w) } } }
         },
         .Foot(what) if now == h.over => foot(mut f, mut d, what),
+        .Act(i, what) if now == h.over => { activate(mut f, i); folio.picking.press_bar(mut f, mut d, i, what) },
         .Ask(what) if now == h.over => foot_click(mut f, mut d, what),
         .Side(what, n) if now == h.over || what == folio.side.ROW && row_under(now) == n.to_i64() => side_click(mut f, mut d, what, n.to_u64()),
         .Blank(i) => if twice && !h.path.is_empty() { let path = std.mem.replace(mut h.path, ""); to_files(mut f, mut d); f.halves[i].pane.open(mut d, path) },
@@ -600,6 +622,13 @@ pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, m
     if id != h.finger || h.doing == .Nothing { return }
     let (dx, dy) = (x - h.x, y - h.y)
     if h.doing == .Rolling { h.x = x; h.y = y; roll(mut f, h.rolls, if h.rolls is .Across(_) { if f.is_mirrored() { dx } else { 0.0 - dx } } else { 0.0 - dy }, at); return }
+    match h.doing {
+        .Lifting => { h.x = x; h.y = y; folio.lifted.follow(mut f, mut d, x, y); return },
+        .Drawer => { h.x = x; folio.drawer.pull(mut f, h.x0, x); return },
+        .Sheet => { folio.sheet.pull(mut f, h.x0, h.y0, x, y); return },
+        .Sweeping => { folio.picking.sweep(mut f, x, y); return },
+        _ => {},
+    }
     if h.doing == .Resting {
         if (x - h.x0).abs() + (y - h.y0).abs() >= FAR && h.over is .File(_, _, _, _) { f.pop.close(); h.doing = .Carrying }
         return
@@ -607,6 +636,12 @@ pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, m
     if h.doing == .Waiting {
         if (x - h.x0).abs() + (y - h.y0).abs() < 8.0 { return }
         let sideways = (x - h.x0).abs() > (y - h.y0).abs()
+        if k.touch {
+            f.over = .Nothing
+            f.touch()
+            if sideways && folio.drawer.pulls(f, h.x0, h.y0, x - h.x0) { h.x = x; h.doing = .Drawer; folio.drawer.pull(mut f, h.x0, x); return }
+            if folio.sheet.pulls(f, h.x0, h.y0, x - h.x0, y - h.y0) { h.doing = .Sheet; folio.sheet.pull(mut f, h.x0, h.y0, x, y); return }
+        }
         let rolls = h.rolls
         if sideways { rolls = if h.rolls is .List(i, _) { if f.halves[i].pane.mode == .Columns { .Across(i) } else { h.rolls } } else { h.rolls } }
         h.x = x
@@ -629,15 +664,22 @@ pub fn touch_up(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut
 
 /// Moves what goes on by itself to where it is when the next frame is seen. Answers whether
 /// anything still moves.
-pub fn tick(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, seen: f64) -> bool needs { folio.sys.Sys } {
+pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: folio.desk.Desk, seen: f64) -> bool needs { folio.sys.Sys } {
     let on = f.side.scroll.tick(seen)
+    on = f.drawer.tick(seen) || on
+    on = f.sheet.tick(seen) || on
+    on = folio.lifted.tick(mut f, mut d, seen) || on
     for i in 0..f.halves.len() {
         on = f.halves[i].pane.across.tick(seen) || on
         on = f.halves[i].pane.here.scroll.tick(seen) || on
         on = f.halves[i].pane.inside.scroll.tick(seen) || on
         for t in 0..f.halves[i].pane.trail.len() { on = f.halves[i].pane.trail[t].scroll.tick(seen) || on }
     }
-    if h.finger >= 0 && rests(h) && d.now - h.since >= REST { h.doing = .Resting; menu(mut f, mut h, mut d, h.x, h.y) }
+    if h.finger >= 0 && rests(h) && d.now - h.since >= REST {
+        // In touch mode a file is lifted, and has its menu beside it.
+        if k.touch && h.over is .File(i, w, row, _) { h.doing = .Lifting; activate(mut f, i); to_files(mut f, mut d); folio.lifted.lift(mut f, mut d, i, w, row, h.x, h.y) }
+        else { h.doing = .Resting; menu(mut f, mut h, mut d, h.x, h.y) }
+    }
     on
 }
 /// Whether nothing was done yet but to press. In a field that is so until text is being selected.

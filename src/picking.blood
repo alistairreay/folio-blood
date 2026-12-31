@@ -1,0 +1,25 @@
+/// Touch mode: what taps on files do, select mode, and the bars at the foot of a pane.
+namespace folio.picking
+
+/// A finger tapped a file.
+pub fn tap(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, w: folio.front.Which, row: i64) needs { folio.sys.Sys } { let _ = (i, w, row); let _ = f.active; let _ = d.now }
+/// A finger tapped beside the files.
+pub fn tap_beside(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, w: folio.front.Which) needs { folio.sys.Sys } { let _ = (i, w); let _ = f.active; let _ = d.now }
+
+/// Select mode begins or ends.
+pub fn pick(mut f: folio.front.Front, i: u64, on: bool) {
+    if f.halves[i].picking == on { return }
+    f.halves[i].picking = on
+    f.halves[i].pane.here.folder.select_none()
+    f.halves[i].pane.version += 1
+    f.touch()
+}
+
+/// Whether a finger there would sweep over the check boxes, and what it does as it moves.
+pub fn sweeps(f: folio.front.Front, x: f64, y: f64) -> bool { let _ = (f.active, x, y); false }
+pub fn sweep(mut f: folio.front.Front, x: f64, y: f64) { let _ = (x, y); f.touch() }
+
+/// How high the bar at the foot of a pane is, with select mode's actions or Paste Here; 0 without.
+pub fn bar_height(f: folio.front.Front, k: folio.kit.Kit, i: u64) -> f64 { let _ = (f.active, k.touch, i); 0.0 }
+pub fn draw_bar(mut f: folio.front.Front, mut k: folio.kit.Kit, d: folio.desk.Desk, i: u64, scale: f64) needs { folio.sys.Sys } { let _ = (d.now, scale, k.touch); f.scene.layers[folio.front.acts(i)].shown = false }
+pub fn press_bar(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, what: u32) needs { folio.sys.Sys } { let _ = (f.active, d.now, i, what) }

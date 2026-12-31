@@ -115,6 +115,8 @@ pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, mo
     desk.trashes = .Some(home.clone())
     let a = App { desk, looks, session: session.clone(), places, drives: folio.drives.Drives.new(session.home), eyes: folio.sys.inotify(), history: folio.ops.History.new(home), apps: folio.apps.Apps.new("en"), previews: folio.follow.Previews.new() }
     a.kit.home = session.home.clone()
+    // Whether there is a touchscreen is only known once a window is there.
+    a.kit.touch = folio.touch.decide(a.desk.settings.get("General", "touch"), false)
     a
 }
 
@@ -146,11 +148,12 @@ fn App.open_as(mut a: App, move o: Opening) -> bool needs { folio.sys.Sys } {
     let dialog = ask.number != 0
     let wish = folio.wayland.Wish {
         number: a.numbers, title: if ask.request.title.is_empty() { "Files" } else { ask.request.title.clone() }, app: if dialog { "folio-chooser" } else { "folio" },
-        least: (720, 460), token, parent,
+        least: least(a.kit.touch), token, parent,
     }
     let .Some(window) = folio.wayland.Window.open(a.session, wish) else { return false }
     let front = folio.front.Front.new(mut a.desk)
-    front.halves[0].pane.mode = folio.pane.mode_named(a.desk.settings.get("General", "viewMode"))
+    // Until a view was chosen, touch mode has the one whose files are the easiest to hit.
+    front.halves[0].pane.mode = folio.pane.mode_named(a.desk.settings.get("General", "viewMode", if a.kit.touch { "grid" } else { "" }))
     let zoom = std.num.parse_f64_bytes(a.desk.settings.get("General", "zoom", "1")) catch { _ => 1.0 }
     front.halves[0].pane.zoom = std.num.clamp(zoom, 0.75, 2.0)
     if dialog { a.dress(mut front, move ask) }
@@ -269,7 +272,7 @@ fn App.press(mut a: App, id: u64, key: str) -> Option<u64> needs { folio.sys.Sys
 
 pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     let seen = a.wins[i].window.seen_at()
-    let moves = folio.hand.tick(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, seen)
+    let moves = folio.hand.tick(mut a.wins[i].front, mut a.wins[i].hand, a.kit, mut a.desk, seen)
     if a.wins[i].front.pop.tick(seen) { moves = true }
     a.wins[i].dirty = moves
     a.wins[i].front.arrange(mut a.kit, mut a.desk, a.wins[i].wide.to_f64(), a.wins[i].high.to_f64(), a.wins[i].scale)
@@ -323,6 +326,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .TouchMove { id, x, y, at } => folio.hand.touch_move(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, id, x, y, at),
         .TouchUp { id, at } => { let seen = a.wins[i].window.seen_at(); folio.hand.touch_up(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, id, at, seen) },
         .TouchCancel => folio.hand.cancel(mut a.wins[i].front, mut a.wins[i].hand),
+        .Fingers { on } => a.fingers(on),
         .Key { code, stroke } => {
             folio.hand.key(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, stroke, false)
             if stroke.ctrl { a.same_order() }
@@ -338,6 +342,20 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .Input { text, pending, before, after } => folio.hand.compose(mut a.wins[i].front, a.desk, text, pending, before, after),
         _ => {},
     }
+}
+
+/// The least size of a window.
+priv fn least(touch: bool) -> (i32, i32) { if touch { (320, 320) } else { (720, 460) } }
+/// There is a touchscreen, or no longer: touch mode begins or ends, unless the settings say which.
+fn App.fingers(mut a: App, screen: bool) needs { folio.sys.Sys } {
+    let on = folio.touch.decide(a.desk.settings.get("General", "touch"), screen)
+    for i in 0..a.wins.len() {
+        a.wins[i].window.least(least(on))
+        if on && !a.kit.touch && a.desk.settings.get("General", "viewMode").is_empty() { a.wins[i].front.halves[0].pane.set_mode(mut a.desk, .Grid) }
+    }
+    if on == a.kit.touch { return }
+    a.kit.touch = on
+    a.renew()
 }
 
 /// What lies on top of a window takes what happens to it. Answers whether it did.

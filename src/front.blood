@@ -28,6 +28,12 @@ pub enum Over {
     /// The scroll bar below the columns.
     Below(u64),
     Details(u64, u32, u32),
+    /// Touch mode: the bar at the foot of a pane, a folder that would complete the path that is
+    /// typed, the details that lie over the files, and beside what lies over them.
+    Act(u64, u32),
+    Complete(u32),
+    Sheet(u32, u32),
+    Shade,
     Top(u32, u32),
 }
 
@@ -48,11 +54,25 @@ priv const BELOW: u64 = FRAME + 2
 priv const NOTE: u64 = FRAME + 3
 priv const BAND: u64 = FRAME + 4
 priv const PILL: u64 = FRAME + 5
-priv const EACH: u64 = FRAME + 6
+/// Touch mode's bar at the foot.
+priv const ACTS: u64 = FRAME + 6
+priv const EACH: u64 = FRAME + 7
 /// The bar at the foot of a file dialog.
 const ASK: u64 = HALF + 2 * EACH
+// Touch mode: what completes a path, what dims the files, the sidebar over them, and the details.
+pub const COMPLETE: u64 = ASK + 1
+pub const SHADE: u64 = ASK + 2
+pub const DRAWER: u64 = ASK + 3
+pub const DRAWER_SLIDER: u64 = ASK + 4
+pub const DRAWER_FOOT: u64 = ASK + 5
+pub const DRAWER_FRAME: u64 = ASK + 6
+pub const SHEET: u64 = ASK + 7
+// What a finger has lifted: the window dimmed under it, the file, and what letting go would do.
+pub const DIM: u64 = ASK + 8
+pub const HELD: u64 = ASK + 9
+pub const SAYS: u64 = ASK + 10
 /// Menus, dialogs, help and tooltips lie on top of all.
-pub const TOP: u64 = ASK + 1
+pub const TOP: u64 = ASK + 11
 pub const TOPS: u64 = 8
 
 // What is in a banner.
@@ -94,6 +114,9 @@ pub struct Half {
     /// An inner frame around a list whose folder would take what is dragged.
     pub drop_in: Option<Which> = .None,
     pub crumb_drop: i64 = -1,
+    /// Touch mode: taps add files to the selection, and something was copied that Paste Here is about.
+    pub picking: bool = false,
+    pub pasting: bool = false,
     /// The column that each group of layers shows, by its number.
     slots: [u64; 12] = [0; 12],
     drawn: u64 = 0,
@@ -147,6 +170,16 @@ pub struct Front {
     text: f64 = 1.0,
     mirrored: bool = false,
     pub view_of_side: f64 = 0.0,
+    // Touch mode: how the window is laid out, the sidebar that slides over the files, whether a phone
+    // shows its places and which of them was opened last, the details over the files, whether they are
+    // wanted beside them, and what a finger has lifted.
+    pub form: folio.touch.Form = .Wide,
+    pub drawer: folio.touch.Slide = folio.touch.Slide.new(),
+    pub places: bool = false,
+    pub placed: str = "",
+    pub sheet: folio.touch.Slide = folio.touch.Slide.new(),
+    pub detailed: bool = true,
+    pub lift: folio.lifted.Lift = folio.lifted.Lift.new(),
     /// Where the buttons under the sidebar are, for their menus.
     spots: Vec<(u32, f64, f64)> = [],
 }
@@ -177,6 +210,9 @@ pub fn Front.renew(mut f: Front) { f.epoch += 1; f.version += 1 }
 pub fn Front.touch(mut f: Front) { f.version += 1 }
 
 fn layer(half: u64, n: u64) -> u64 { HALF + half * EACH + n }
+pub fn acts(half: u64) -> u64 { layer(half, ACTS) }
+/// How much of the window the sidebar takes, with the line beside it: nothing where it lies over the files.
+pub fn Front.left(f: Front, k: folio.kit.Kit) -> f64 { if f.form == .Wide { k.at(190.0) + 1.0 } else { 0.0 } }
 priv fn nowhere() -> folio.scene.Box { folio.scene.box(0.0, 0.0, 0.0, 0.0) }
 
 pub fn Front.column(f: Front, half: u64, w: Which) -> view folio.pane.Column {
@@ -196,9 +232,11 @@ pub fn Front.arrange(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk,
     f.text = k.theme.text
     f.mirrored = k.words.mirrored
     let whole = folio.scene.box(0.0, 0.0, wide, high)
+    let form = folio.touch.form(k.touch, wide)
+    if form != f.form { f.form = form; folio.drawer.formed(mut f, mut d); f.renew() }
     if f.chooser { f.foot = folio.foot.height(k) }
     let top = k.at(60.0)
-    let left = k.at(190.0) + 1.0
+    let left = f.left(k)
     let n = f.halves.len().to_f64()
     let room = wide - left - (n - 1.0)
     let each = (room / n).floor()
@@ -212,7 +250,7 @@ pub fn Front.arrange(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk,
         f.halves[i].bar_high = top
         let (l, r): (f64, f64) = match f.halves[i].pane.mode { .Columns => (0.0, 0.0), .List => (20.0, 24.0), .Grid => (24.0, 24.0) }
         let (l, r) = if k.words.mirrored { (r, l) } else { (l, r) }
-        f.halves[i].pane.arrange(mut d, k, folio.scene.box(b.x + l, head, std.num.max(b.w - l - r, 0.0), std.num.max(b.h - head, 0.0)))
+        f.halves[i].pane.arrange(mut d, k, folio.scene.box(b.x + l, head, std.num.max(b.w - l - r, 0.0), std.num.max(b.h - head - folio.picking.bar_height(f, k, i), 0.0)))
     }
 }
 
@@ -260,6 +298,8 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
     f.place_side(k, whole, top, left)
     for i in 0..f.halves.len() { f.draw_half(mut k, mut d, i, again, top, scale) }
     if f.halves.len() < 2 { for n in 0..EACH { f.scene.layers[layer(1, n)].empty() } }
+    folio.sheet.draw(mut f, mut k, scale)
+    folio.lifted.draw(mut f, mut k, d, scale)
     let own = whole
     if f.pop.dialog is .Some(q) { if q.half >= 0 && q.half.to_u64() < f.halves.len() { own = f.halves[q.half.to_u64()].box } }
     let pop = std.mem.replace(mut f.pop, folio.popup.Popup.new())
@@ -431,6 +471,7 @@ priv fn Front.draw_half(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.De
     f.draw_note(mut k, d, i, scale)
     f.draw_band(mut k, i, scale)
     f.draw_pill(mut k, d, i, scale)
+    folio.picking.draw_bar(mut f, mut k, d, i, scale)
 }
 
 priv fn Front.bar(f: Front, over: Over, s: folio.scroll.Scroll) -> folio.rows.Bar { if f.over == over && f.sliding { .Held } else if f.over == over || s.shows() { .Shown } else { .Hidden } }
@@ -477,14 +518,14 @@ priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk,
     f.scene.layers[n].at = folio.scene.ORIGIN
     f.scene.layers[n].box = f.scene.whole()
     // The left one's bar goes over the sidebar too.
-    let bar = if i == 0 { k.side(folio.scene.box(0.0, 0.0, k.at(190.0) + 1.0 + b.w, top), whole) } else { folio.scene.box(b.x, 0.0, b.w, top) }
+    let bar = if i == 0 { k.side(folio.scene.box(0.0, 0.0, f.left(k) + b.w, top), whole) } else { folio.scene.box(b.x, 0.0, b.w, top) }
     f.scene.layers[n].fill(f.scene.layers[n].area(bar), t.ground)
     // Two lines lie on each other here: the bar's own and the window's.
     f.scene.layers[n].fill(f.scene.layers[n].area(folio.scene.box(bar.x, top - 1.0, bar.w, 1.0)), folio.theme.over(line, t.ink, 0.12))
     // Parts of their own, so that none reaches over the files.
     f.scene.layers[n].part()
-    if i == 0 { f.scene.layers[n].fill(f.scene.layers[n].area(k.side(folio.scene.box(k.at(190.0), top, 1.0, f.high - top - f.foot), whole)), line) }
-    else { f.scene.layers[n].fill(f.scene.layers[n].area(k.side(folio.scene.box(k.side(b, whole).x - 1.0, 0.0, 1.0, f.high - f.foot), whole)), line) }
+    if i == 0 && f.form == .Wide { f.scene.layers[n].fill(f.scene.layers[n].area(k.side(folio.scene.box(k.at(190.0), top, 1.0, f.high - top - f.foot), whole)), line) }
+    if i > 0 { f.scene.layers[n].fill(f.scene.layers[n].area(k.side(folio.scene.box(k.side(b, whole).x - 1.0, 0.0, 1.0, f.high - f.foot), whole)), line) }
     f.scene.layers[n].part()
     if f.halves.len() > 1 && f.active == i { f.scene.layers[n].fill(f.scene.layers[n].area(folio.scene.box(b.x, top - 1.0, b.w, 2.0)), t.accent) }
     f.scene.layers[n].part()
@@ -743,10 +784,16 @@ pub fn Front.under(f: Front, x: f64, y: f64) -> Over {
         if n == SIDE { return .Side(what, which) }
         if n == FOOT { return .Foot(what) }
         if n == ASK { return .Ask(what) }
+        if n == COMPLETE { return .Complete(which) }
+        if n == SHADE { return .Shade }
+        if n == DRAWER || n == DRAWER_FRAME { return .Side(what, which) }
+        if n == DRAWER_FOOT { return .Foot(what) }
+        if n == SHEET { return .Sheet(what, which) }
         if n >= HALF {
             let i = (n - HALF) / EACH
             let part = (n - HALF) % EACH
             if part == FRAME { return if y < f.halves[i].head - 16.0 && y >= f.bar_height() { .Banner(i, what, which) } else { .Bar(i, what, which) } }
+            if part == ACTS { return .Act(i, what) }
             if part == DETAILS && !f.is_below(i, x, y) { return .Details(i, what, which) }
         }
     }

@@ -1,0 +1,14 @@
+/// Touch mode: the details of a file where there is no room for them beside the files. They come
+/// over those, from the side or, on a phone, from below.
+namespace folio.sheet
+
+/// Shows the details of the selected file, wherever they go.
+pub fn show(mut f: folio.front.Front) { f.touch() }
+/// Whether a finger from there pulls the sheet away once it went that far, and where it has it.
+pub fn pulls(f: folio.front.Front, x: f64, y: f64, dx: f64, dy: f64) -> bool { let _ = (f.active, x, y, dx, dy); false }
+pub fn pull(mut f: folio.front.Front, x0: f64, y0: f64, x: f64, y: f64) { let _ = (x0, y0, x, y); f.touch() }
+pub fn let_go(mut f: folio.front.Front) { f.touch() }
+pub fn draw(mut f: folio.front.Front, mut k: folio.kit.Kit, scale: f64) needs { folio.sys.Sys } {
+    let _ = (scale, k.touch)
+    f.scene.layers[folio.front.SHEET].shown = false
+}

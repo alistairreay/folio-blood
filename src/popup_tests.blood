@@ -244,7 +244,7 @@ test "the right button opens a field's menu, and what is picked there is done to
         folio.hand.press(mut w.front, mut w.hand, mut w.kit, mut w.desk, x, y, 1)
         assert folio.hand.due(w.hand) == w.desk.now + 500
         w.desk.now += 500
-        let _ = folio.hand.tick(mut w.front, mut w.hand, mut w.desk, 0.0)
+        let _ = folio.hand.tick(mut w.front, mut w.hand, w.kit, mut w.desk, 0.0)
         folio.hand.touch_up(mut w.front, mut w.hand, mut w.kit, mut w.desk, 1, 0, 0.0)
         w.settle()
         assert w.deeds.len() == 3 && w.deeds[2] is .EditMenu { .. }

@@ -452,7 +452,7 @@ test "a pointer takes files up when it moves, and a finger when it has rested" {
         folio.hand.touch_up(mut t.front, mut h, mut t.kit, mut t.desk, 1, 20, 0.0)
         folio.hand.press(mut t.front, mut h, mut t.kit, mut t.desk, x, y, 1)
         t.desk.now = 1500
-        let _ = folio.hand.tick(mut t.front, mut h, mut t.desk, 0.0)
+        let _ = folio.hand.tick(mut t.front, mut h, t.kit, mut t.desk, 0.0)
         assert h.rests()
         folio.hand.touch_move(mut t.front, mut h, mut t.kit, mut t.desk, 1, x + 3.0, y, 30)
         assert h.taken().is_none()

@@ -1,0 +1,19 @@
+/// Touch mode: the sidebar where there is no room for it beside the files. On a tablet held upright
+/// it slides in over them, on a phone it is the first screen.
+namespace folio.drawer
+
+/// The window is laid out in another way than before.
+pub fn formed(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    f.drawer.away()
+    f.sheet.away()
+    f.places = false
+    if f.form != .Wide && f.halves.len() > 1 { d.wants.push(.Do(f.halves[0].pane.id, .Unsplit)) }
+}
+/// Whether a finger that went sideways from there pulls the sidebar, and where it has it.
+pub fn pulls(f: folio.front.Front, x: f64, y: f64, dx: f64) -> bool { let _ = (f.active, x, y, dx); false }
+pub fn pull(mut f: folio.front.Front, x0: f64, x: f64) { let _ = (x0, x); f.touch() }
+pub fn let_go(mut f: folio.front.Front) { f.touch() }
+/// A place was opened, so the sidebar goes where it lies over the files.
+pub fn chosen(mut f: folio.front.Front) { f.touch() }
+/// The Back button. From a phone's first folder it leads to the places.
+pub fn back(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64) needs { folio.sys.Sys } { f.halves[i].pane.back(mut d) }

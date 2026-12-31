@@ -48,6 +48,14 @@ def icons(r):
         ("Audio", "M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2"), ("Check", "M5 12l5 5 9-10"), ("Close", "M6 6l12 12M18 6L6 18"),
         # Not the original's: what a text button or a picture made of several shapes was there.
         ("Spin", "M12 3A9 9 0 1 1 3 12"), ("DiscShine", "M4.66 11.35A7.36 7.36 0 0 1 8.89 5.32M19.25 10.72A7.36 7.36 0 0 1 17.21 17.21"),
+        ("Up", "M12 20V5M6 11l6-6 6 6"), ("Search", circle(10.5, 10.5, 6.5) + "M15.5 15.5L20 20"),
+        ("Hidden", "M2 12Q7 5 12 5Q17 5 22 12Q17 19 12 19Q7 19 2 12Z" + circle(12, 12, 2.5)),
+        ("More", circle(5, 12, 0.6) + circle(12, 12, 0.6) + circle(19, 12, 0.6)), ("Sidebar", box(3, 5, 18, 14, r) + "M9 5v14"),
+        ("Copy", box(8, 8, 12, 12, r / 2) + "M16 8V4H4v12h4"),
+        ("Cut", circle(6, 18, 2.5) + circle(18, 18, 2.5) + "M7.8 16.2L18 4M16.2 16.2L6 4"),
+        ("Duplicate", box(8, 8, 12, 12, r / 2) + "M16 8V4H4v12h4M14 11v6M11 14h6"),
+        ("Compress", box(6, 3, 12, 18, r / 2) + "M12 3v2M12 7v2M12 11v2M10.5 15h3v3h-3z"),
+        ("Share", "M12 15V3M8 7l4-4 4 4M6 11H5v10h14V11h-1"), ("Paste", box(6, 5, 12, 16, r / 2) + "M9 5V3h6v2"),
     ]
 
 NAMES = {"file": "File", "folder": "Folder", "documents": "Documents", "downloads": "Downloads", "pictures": "Pictures", "music": "Music", "videos": "Videos",

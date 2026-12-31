@@ -6,13 +6,14 @@ pub enum Icon {
     File, Folder, Documents, Downloads, Pictures, Music, Videos, Archive, Disc, Code, Spreadsheet, Presentation,
     Font, Database, Package, Executable, Recent, Trash, Drive, Eject, Mount, Peer, Tailnet, Back,
     Forward, Filter, Grid, List, Columns, SortName, SortKind, SortNewest, SortOldest, SortSize, Play, Pause,
-    Open, Audio, Check, Close, Spin, DiscShine,
+    Open, Audio, Check, Close, Spin, DiscShine, Up, Search, Hidden, More, Sidebar, Copy,
+    Cut, Duplicate, Compress, Share, Paste,
 }
 
 pub struct Drawing { pub square: str, pub round: str }
 
 /// In the order above.
-pub const PATHS: [Drawing; 42] = [
+pub const PATHS: [Drawing; 53] = [
     Drawing { square: "M6 3h8l4 4v14H6zM14 3v4h4", round: "M8 3H14L18 7V19Q18 21 16 21H8Q6 21 6 19V5Q6 3 8 3ZM14 3v4h4" },
     Drawing { square: "M3 6h7l2 2h9v11H3z", round: "M3 8Q3 6 5 6H10L12 8H19Q21 8 21 10V17Q21 19 19 19H5Q3 19 3 17Z" },
     Drawing { square: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6", round: "M8 3H14L18 7V19Q18 21 16 21H8Q6 21 6 19V5Q6 3 8 3ZM14 3v4h4M9 12h6M9 16h6" },
@@ -55,6 +56,17 @@ pub const PATHS: [Drawing; 42] = [
     Drawing { square: "M6 6l12 12M18 6L6 18", round: "" },
     Drawing { square: "M12 3A9 9 0 1 1 3 12", round: "" },
     Drawing { square: "M4.66 11.35A7.36 7.36 0 0 1 8.89 5.32M19.25 10.72A7.36 7.36 0 0 1 17.21 17.21", round: "" },
+    Drawing { square: "M12 20V5M6 11l6-6 6 6", round: "" },
+    Drawing { square: "M4 10.5a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0M15.5 15.5L20 20", round: "" },
+    Drawing { square: "M2 12Q7 5 12 5Q17 5 22 12Q17 19 12 19Q7 19 2 12ZM9.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0", round: "" },
+    Drawing { square: "M4.4 12a0.6 0.6 0 1 0 1.2 0a0.6 0.6 0 1 0 -1.2 0M11.4 12a0.6 0.6 0 1 0 1.2 0a0.6 0.6 0 1 0 -1.2 0M18.4 12a0.6 0.6 0 1 0 1.2 0a0.6 0.6 0 1 0 -1.2 0", round: "" },
+    Drawing { square: "M3 5h18v14h-18zM9 5v14", round: "M5 5H19Q21 5 21 7V17Q21 19 19 19H5Q3 19 3 17V7Q3 5 5 5ZM9 5v14" },
+    Drawing { square: "M8 8h12v12h-12zM16 8V4H4v12h4", round: "M9 8H19Q20 8 20 9V19Q20 20 19 20H9Q8 20 8 19V9Q8 8 9 8ZM16 8V4H4v12h4" },
+    Drawing { square: "M3.5 18a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0M15.5 18a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0M7.8 16.2L18 4M16.2 16.2L6 4", round: "" },
+    Drawing { square: "M8 8h12v12h-12zM16 8V4H4v12h4M14 11v6M11 14h6", round: "M9 8H19Q20 8 20 9V19Q20 20 19 20H9Q8 20 8 19V9Q8 8 9 8ZM16 8V4H4v12h4M14 11v6M11 14h6" },
+    Drawing { square: "M6 3h12v18h-12zM12 3v2M12 7v2M12 11v2M10.5 15h3v3h-3z", round: "M7 3H17Q18 3 18 4V20Q18 21 17 21H7Q6 21 6 20V4Q6 3 7 3ZM12 3v2M12 7v2M12 11v2M10.5 15h3v3h-3z" },
+    Drawing { square: "M12 15V3M8 7l4-4 4 4M6 11H5v10h14V11h-1", round: "" },
+    Drawing { square: "M6 5h12v16h-12zM9 5V3h6v2", round: "M7 5H17Q18 5 18 6V20Q18 21 17 21H7Q6 21 6 20V6Q6 5 7 5ZM9 5V3h6v2" },
 ]
 
 /// An icon by the name a plugin calls it.
@@ -142,5 +154,16 @@ pub fn Icon.number(i: Icon) -> u32 {
         .Close => 39,
         .Spin => 40,
         .DiscShine => 41,
+        .Up => 42,
+        .Search => 43,
+        .Hidden => 44,
+        .More => 45,
+        .Sidebar => 46,
+        .Copy => 47,
+        .Cut => 48,
+        .Duplicate => 49,
+        .Compress => 50,
+        .Share => 51,
+        .Paste => 52,
     }
 }

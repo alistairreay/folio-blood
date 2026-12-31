@@ -36,6 +36,8 @@ pub enum Event {
     TouchMove { id: i32, x: f64, y: f64, at: u32 },
     TouchUp { id: i32, at: u32 },
     TouchCancel,
+    /// There is a touchscreen now, or no longer.
+    Fingers { on: bool },
     /// `code` is only for telling keys apart.
     Key { code: u32, stroke: folio.keyboard.Stroke },
     KeyUp { code: u32 },
@@ -678,12 +680,17 @@ priv fn Window.capabilities(mut w: Window, caps: u32) {
     }
     if caps & 4 != 0 && w.ids.touch == 0 {
         w.ids.touch = w.make(w.ids.seat, 2, [])
+        w.tell(.Fingers { on: true })
     } else if caps & 4 == 0 && w.ids.touch != 0 {
         w.call(w.ids.touch, 0, [])
         w.ids.touch = 0
         w.tell(.TouchCancel)
+        w.tell(.Fingers { on: false })
     }
 }
+
+/// The least size the window can have.
+pub fn Window.least(mut w: Window, size: (i32, i32)) { w.call(w.ids.toplevel, 8, [size.0.to_u32(), size.1.to_u32()]) }
 
 priv fn Window.touch_event(mut w: Window, op: u32, d: [u8]) {
     match op {
