@@ -25,6 +25,11 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `mounter` | Servers and phones, through GVfs |
 | `plugins`, `manifest` | Running plugins and what they show; reading what they say |
 | `notify` | Notifications, and other programs asking for a folder to be shown |
+| `chooser` | File dialogs of other programs: what a portal's request asks for, and the answers |
+| `drag`, `drops` | Files that are dragged: what is under them, folders that spring open, the picture at the pointer; and what windows do about it |
+| `tips` | The words about a button, after a moment |
+| `foot`, `asking` | The bar at the foot of a file dialog, and what keys and clicks do there |
+| `dialogs` | Opens a window for each request, and answers it |
 | `scene` | A window as retained layers, and what changed in them |
 | `ink`, `raster`, `shaping`, `ligatures`, `pictures` | Text, icons and pictures, as masks and pixels all windows share |
 | `gpu`, `soft` | Two painters for the same scene |

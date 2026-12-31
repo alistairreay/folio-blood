@@ -361,7 +361,7 @@ pub fn Details.menu_spot(d: Details) -> folio.scene.Box { d.spot }
 
 /// Draws it when something changed. `at` is where the pane is, `over` what the pointer is on.
 pub fn Details.draw(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, at: folio.scene.Box, view: folio.scene.Box, epoch: u64, over: u32, keyed: bool, free: i64, chooser: bool, scale: f64) needs { folio.sys.Sys } {
-    if at.w <= 0.0 || d.item.is_none() { l.shown = false; d.drawn = Drawn {}; return }
+    if at.w <= 0.0 || d.item.is_none() { l.empty(); d.drawn = Drawn {}; return }
     let state = Drawn { version: d.version, epoch, w: at.w, h: at.h, over, keyed, free }
     if state != d.drawn {
         d.drawn = state

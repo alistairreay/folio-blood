@@ -12,13 +12,14 @@ pub struct Kit {
     pub thumbs: Map<str, Thumb> = Map.new(),
     pub missing: Vec<Missing> = [],
     pub fresh: u64 = 0,
+    /// Goes up whenever something is drawn without a picture that is to come.
+    pub awaited: u64 = 0,
     priv turn: u64 = 0,
     priv hours: Map<i64, folio.sys.Tm> = Map.new(),
 }
-/// `picture` is its number and one more, or 0 when there is none to be had, or not yet; `none` tells
-/// which.
+/// `picture` is its number and one more, or 0 when there is `none` to be had, or not yet.
 @derive(Copy)
-pub struct Thumb { pub picture: u32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub none: bool = false, pub used: u64 = 0 }
+pub struct Thumb { pub picture: u32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub used: u64 = 0, pub none: bool = false }
 pub struct Missing { pub key: str, pub path: str, pub mime: str, pub size: i32, pub most: i32, pub page: bool = false, pub sharp: bool = false }
 pub fn Kit.new() -> Kit { Kit {} }
 
@@ -65,14 +66,13 @@ pub fn Kit.thumb(mut k: Kit, path: str, mime: str, modified: i64, size: i32, mos
     let key = "$most $modified $path"
     k.turn += 1
     if k.thumbs.lookup(key) is .Some(t) {
-        if t.picture == 0 { return .None }
-        let t = t
-        t.used = k.turn
-        let _ = k.thumbs.insert(key, t)
+        if t.picture == 0 { if !t.none { k.awaited += 1 }; return .None }
+        let _ = k.thumbs.insert(key, Thumb { picture: t.picture, w: t.w, h: t.h, used: k.turn })
         return .Some(t)
     }
     k.missing.push(Missing { key: key.clone(), path: path.clone(), mime: mime.clone(), size, most, page })
     let _ = k.thumbs.insert(key, Thumb { used: k.turn })
+    k.awaited += 1
     .None
 }
 /// A picture as large as it is shown: `size` pixels for one that is read here, and the largest
@@ -96,18 +96,20 @@ pub fn Kit.small(k: Kit, path: str, modified: i64) -> Option<Thumb> {
 }
 /// How many pixels all pictures may have together.
 priv const ROOM: u64 = if folio.sys.WORD == 4 { 6291456 } else { 12582912 }
-/// A picture came. An empty one says that there is none. Those that were not drawn for the longest
-/// time make room.
+/// A picture came. An empty one says that there is none.
 pub fn Kit.pictured(mut k: Kit, key: str, move i: folio.thumbs.Image) {
-    let .Some(was) = k.thumbs.lookup(key) else { return }
-    if i.is_empty() { let _ = k.thumbs.insert(key.clone(), Thumb { none: true, used: was.used }); return }
+    if !(k.thumbs.lookup(key) is .Some(_)) { return }
     k.turn += 1
     let (w, h) = (i.w, i.h)
-    let n = k.ink.pictures.add(w, h, move i.pixels)
-    let _ = k.thumbs.insert(key.clone(), Thumb { picture: n + 1, w, h, used: k.turn })
-    if k.ink.pictures.total <= ROOM { return }
+    let picture = if i.is_empty() { 0 } else { k.ink.pictures.add(w, h, move i.pixels) + 1 }
+    let _ = k.thumbs.insert(key.clone(), Thumb { picture, w, h, used: k.turn, none: picture == 0 })
+}
+/// Whether there are so many pictures that some should go.
+pub fn Kit.is_full(k: Kit) -> bool { k.ink.pictures.total > ROOM }
+/// Lets go of the pictures that were not drawn for the longest time. What is `held` stays.
+pub fn Kit.make_room(mut k: Kit, held: Map<u32, bool>) {
     let all: Vec<(u64, u32, str)> = []
-    k.thumbs.for_each { key, t => if t.picture != 0 { all.push((t.used, t.picture, key.clone())) } }
+    k.thumbs.for_each { key, t => if t.picture != 0 && !(held.lookup(t.picture - 1) is .Some(_)) { all.push((t.used, t.picture, key.clone())) } }
     all.sort_by { a, b => a.0.cmp(b.0) }
     for (_, n, key) in all {
         if k.ink.pictures.total <= ROOM / 4 * 3 { break }
