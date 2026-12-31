@@ -830,3 +830,21 @@ pub fn reap(pid: i32, wait: bool) -> Option<i32> needs { Sys } {
     if r != pid { return .Some(255) }
     .Some(if status & 0x7f == 0 { (status >> 8) & 0xff } else { 256 + (status & 0x7f) })
 }
+
+test "a file that is replaced keeps its permissions, its link and nothing beside it" {
+    provide { std.Unsafe, Sys } {
+        let at = "/tmp/folio-replace-${Sys.getpid()}"
+        let _ = make_dirs("$at/real")
+        assert replace_file("$at/real/a", "one", 0o640) == 0 && chmod("$at/real/a", 0o604) == 0 && symlink("real/a", "$at/a") == 0
+        // Left by one that was killed.
+        assert replace_file("$at/real/a.${Sys.getpid()}-0.part", "half") == 0
+        assert replace_file("$at/a", "two", 0o600, true) == 0 && read_text("$at/real/a") == "two" && read_link("$at/a") == "real/a"
+        assert stat("$at/a").get()?.mode & 0o777 == 0o604
+        assert std.text.join(names("$at/real"), ", ") == "a, a.${Sys.getpid()}-0.part"
+        let error: i64 = 0
+        assert read_whole("$at/real/a", mut error, 3).len() == 3 && error == -EFBIG && read_whole("$at/none", mut error).is_empty() && error == 0
+        assert read_whole(at, mut error).is_empty() && error < 0
+        for n in ["real/a", "real/a.${Sys.getpid()}-0.part", "a"] { let _ = unlink("$at/$n") }
+        for n in ["real", ""] { let _ = rmdir("$at/$n") }
+    }
+}
