@@ -1,0 +1,292 @@
+/// The pages of a PDF, one below the other. Only what is seen of them is drawn, on a thread, in
+/// tiles as wide as a page mostly is; until those of a new size are there, the old ones are shown
+/// stretched. All of it is in interface pixels but for the tiles.
+namespace folio.pages
+
+/// Between two pages.
+priv const GAP: f64 = 6.0
+/// The widest a page is fitted to.
+priv const FITTED: f64 = 960.0
+/// How large tiles are, in the screen's pixels.
+priv const WIDE: i32 = 2048
+priv const HIGH: i32 = 1024
+
+/// A part of a page, `scale` pixels to a point.
+@derive(Copy, Eq)
+pub struct Tile { pub page: u32, pub scale: f64, pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+// ---- the thread's side
+
+pub enum What { Sizes, Draw(Tile), Letters(u32) }
+pub struct Ask { pub path: str, pub what: What }
+pub enum Answer {
+    Opened(Vec<(f64, f64)>),
+    /// Why it can't be shown.
+    Failed(str),
+    Drawn(Tile, Vec<u32>),
+    Letters(u32, folio.pdf.Letters),
+    Nothing,
+}
+/// The document that was asked about last stays open.
+pub struct Open { path: str, doc: folio.pdf.Document }
+
+/// Does what the window asks for: one at a time, as Poppler wants it.
+pub fn perform(a: Ask, mut kept: Option<Open>, job: folio.work.Job) -> Answer needs { folio.sys.Sys } {
+    if !(kept is .Some(o) && o.path == a.path) {
+        if std.mem.take(mut kept) is .Some(old) { old.doc.close() }
+        match folio.pdf.open(a.path) {
+            .Ok(doc) => { kept = .Some(Open { path: a.path.clone(), doc }) },
+            .Err(why) => return .Failed(why),
+        }
+    }
+    let .Some(o) = kept else { return .Nothing }
+    match a.what {
+        .Sizes => .Opened(o.doc.sizes(job)),
+        .Draw(t) => .Drawn(t, o.doc.draw(t.page, t.scale, t.x, t.y, t.w.to_u32(), t.h.to_u32())),
+        .Letters(n) => .Letters(n, o.doc.letters(n)),
+    }
+}
+
+// ---- the window's side
+
+@derive(Copy)
+struct Held { tile: Tile, picture: u32 }
+
+/// Where a selection began and where it goes, in points of a page.
+@derive(Copy)
+struct Marked { page: u32, x0: f64, y0: f64, x1: f64, y1: f64 }
+
+pub enum Wish { Ask(What), Stop(Tile) }
+
+pub struct Pages {
+    /// How large each page is in points, and how high all before it are together.
+    sizes: Vec<(f64, f64)> = [],
+    tops: Vec<f64> = [],
+    widest: f64 = 0.0,
+    /// Why it can't be shown.
+    pub problem: Option<str> = .None,
+    /// Pixels to a point.
+    pub scale: f64 = 0.0,
+    zoomed: bool = false,
+    /// The size of the view, and pixels of the screen for one of the interface's.
+    view: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+    dense: f64 = 1.0,
+    held: Vec<Held> = [],
+    asked: Vec<Tile> = [],
+    pub wanted: Vec<Wish> = [],
+    /// The page that was gone to, and where that was.
+    gone: Option<(u32, f64)> = .None,
+    letters: Vec<(u32, folio.pdf.Letters)> = [],
+    marked: Option<Marked> = .None,
+}
+pub fn Pages.new() -> Pages { Pages { wanted: [.Ask(.Sizes)] } }
+pub fn Pages.count(p: Pages) -> u64 { p.sizes.len() }
+
+/// An answer came. Pictures go to `store`.
+pub fn Pages.came(mut p: Pages, move a: Answer, mut store: folio.pictures.Pictures) {
+    match move a {
+        .Opened(sizes) => {
+            p.sizes = move sizes
+            let sum = 0.0
+            for (w, h) in p.sizes { p.tops.push(sum); sum += h; p.widest = std.num.max(p.widest, w) }
+            p.tops.push(sum)
+            if p.sizes.is_empty() || p.widest <= 0.0 { p.problem = .Some(""); p.sizes = [] }
+        },
+        .Failed(why) => p.problem = .Some(why),
+        .Drawn(tile, pixels) => {
+            p.asked.retain { t => t != tile }
+            if pixels.is_empty() || !p.needed().contains(tile) { return }
+            p.held.push(Held { tile, picture: store.add(tile.w, tile.h, move pixels) })
+            p.tidy(mut store)
+        },
+        .Letters(n, l) => { if p.letters.len() > 7 { let _ = p.letters.try_remove(0) }; p.letters.push((n, l)) },
+        .Nothing => {},
+    }
+}
+/// Another document is shown.
+pub fn Pages.clear(mut p: Pages, mut store: folio.pictures.Pictures) { for h in p.held { store.drop(h.picture) }; p.held = [] }
+
+// ---- where everything is
+
+pub fn Pages.fit(mut p: Pages) { p.zoomed = false; p.scale = std.num.clamp(std.num.min(p.view.w - 48.0, FITTED) / p.widest, 0.1, 10.0) }
+/// The view has this size. Until something else is asked for, a page is as wide as fits.
+pub fn Pages.resize(mut p: Pages, w: f64, h: f64, dense: f64) {
+    p.view = folio.scene.box(0.0, 0.0, w, h)
+    p.dense = dense
+    if !p.sizes.is_empty() && (!p.zoomed || p.scale == 0.0) { p.fit() }
+}
+pub fn Pages.zoom(mut p: Pages, by: f64) { p.zoomed = true; p.scale = std.num.clamp(p.scale * by, 0.1, 10.0) }
+/// How wide and high all of it is.
+pub fn Pages.extent(p: Pages) -> (f64, f64) {
+    if p.sizes.is_empty() { return (0.0, 0.0) }
+    (std.num.max(p.widest * p.scale, p.view.w), p.tops[p.sizes.len()] * p.scale + (p.sizes.len() - 1).to_f64() * GAP)
+}
+priv fn Pages.top(p: Pages, n: u64) -> f64 { p.tops[n] * p.scale + n.to_f64() * GAP }
+priv fn Pages.box(p: Pages, n: u64) -> folio.scene.Box {
+    let (w, h) = p.sizes[n]
+    let wide = std.num.max(p.widest * p.scale, p.view.w)
+    folio.scene.box((wide - w * p.scale) / 2.0, p.top(n), w * p.scale, h * p.scale)
+}
+/// The page at a height, or the one before the gap there.
+priv fn Pages.page_at(p: Pages, y: f64) -> u64 {
+    let low: u64 = 0
+    let high = p.sizes.len()
+    while high - low > 1 { let mid = (low + high) / 2; if p.top(mid) <= y { low = mid } else { high = mid } }
+    low
+}
+/// The page that is looked at: the one gone to last, or, scrolled away from there, the one in the
+/// middle.
+pub fn Pages.current(p: Pages) -> u64 {
+    if p.gone is .Some((n, at)) { if (p.view.y - at).abs() < 1.0 { return n.to_u64() } }
+    p.page_at(p.view.y + p.view.h / 2.0)
+}
+/// Where to scroll to for the page after that one, or before.
+pub fn Pages.turn(mut p: Pages, by: i64) -> f64 {
+    let n = std.num.clamp(p.current().to_i64() + by, 0, p.sizes.len().to_i64() - 1)
+    let y = std.num.clamp(p.top(n.to_u64()), 0.0, std.num.max(p.extent().1 - p.view.h, 0.0))
+    p.gone = .Some((n.to_u32(), y))
+    y
+}
+
+// ---- tiles
+
+@inline
+priv fn px(v: f64, scale: f64) -> i32 { (v * scale + 0.5).floor().to_i32() }
+
+/// The tiles for what is seen, then those for a little more above and below.
+priv fn Pages.needed(p: Pages) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    if p.sizes.is_empty() || p.view.w <= 0.0 { return out }
+    let scale = p.scale * p.dense
+    for spare in [0.0f64, p.view.h / 2.0] {
+        let (from, to) = (p.view.y - spare, p.view.y + p.view.h + spare)
+        let n = p.page_at(std.num.max(from, 0.0))
+        while n < p.sizes.len() && p.top(n) < to {
+            let b = p.box(n)
+            let (w, h) = (px(b.w, p.dense), px(b.h, p.dense))
+            let y = std.num.max(px(from - b.y, p.dense), 0) / HIGH * HIGH
+            while y < h && y < px(to - b.y, p.dense) {
+                let x = std.num.max(px(p.view.x - b.x, p.dense), 0) / WIDE * WIDE
+                while x < w && x < px(p.view.x + p.view.w - b.x, p.dense) {
+                    let t = Tile { page: n.to_u32(), scale, x, y, w: std.num.min(WIDE, w - x), h: std.num.min(HIGH, h - y) }
+                    if !out.contains(t) { out.push(t) }
+                    x += WIDE
+                }
+                y += HIGH
+            }
+            n += 1
+        }
+    }
+    out
+}
+priv fn Pages.holds(p: Pages, tile: Tile) -> bool { p.held.any { h => h.tile == tile } }
+
+/// It is scrolled to there. Asks for what is missing, and no longer for what isn't seen any more.
+pub fn Pages.look(mut p: Pages, x: f64, y: f64, mut store: folio.pictures.Pictures) {
+    p.view.x = x
+    p.view.y = y
+    let need = p.needed()
+    let left: Vec<Tile> = []
+    for t in p.asked { if need.contains(t) { left.push(t) } else { p.wanted.push(.Stop(t)) } }
+    p.asked = left
+    for t in need { if !p.holds(t) && !p.asked.contains(t) { p.asked.push(t); p.wanted.push(.Ask(.Draw(t))) } }
+    p.tidy(mut store)
+}
+/// Lets go of tiles that are not needed. Those of another size stay until all of this one are there.
+priv fn Pages.tidy(mut p: Pages, mut store: folio.pictures.Pictures) {
+    let need = p.needed()
+    let whole = true
+    for t in need { if !p.holds(t) { whole = false } }
+    let scale = p.scale * p.dense
+    let left: Vec<Held> = []
+    for h in p.held { if need.contains(h.tile) || !whole && (h.tile.scale != scale && p.is_near(h.tile)) { left.push(h) } else { store.drop(h.picture) } }
+    p.held = left
+}
+priv fn Pages.is_near(p: Pages, t: Tile) -> bool {
+    let b = p.box(t.page.to_u64())
+    let k = p.scale / t.scale
+    let (from, to) = (b.y + t.y.to_f64() * k, b.y + (t.y + t.h).to_f64() * k)
+    to > p.view.y && from < p.view.y + p.view.h
+}
+
+/// Draws what is seen into a layer whose origin is at (0, `base`).
+pub fn Pages.draw(p: Pages, mut l: folio.scene.Layer, base: f64, accent: u32) {
+    if p.sizes.is_empty() { return }
+    let from = p.view.y - p.view.h / 2.0
+    let first = p.page_at(std.num.max(from, 0.0))
+    let n = first
+    while n < p.sizes.len() && p.top(n) < p.view.y + p.view.h * 1.5 {
+        let b = p.box(n)
+        l.part()
+        l.fill(l.area(folio.scene.box(b.x, b.y - base, b.w, b.h)), 0xffffffff)
+        n += 1
+    }
+    let scale = p.scale * p.dense
+    for own in [false, true] {
+        for h in p.held {
+            let t = h.tile
+            let page = t.page.to_u64()
+            if page < first || page >= n || (t.scale == scale) != own { continue }
+            let b = p.box(page)
+            let (x, y) = (l.px(b.x), l.px(b.y - base))
+            let k = scale / t.scale
+            l.part()
+            l.show(h.picture, folio.scene.Area { x0: x + px(t.x.to_f64(), k), y0: y + px(t.y.to_f64(), k), x1: x + px((t.x + t.w).to_f64(), k), y1: y + px((t.y + t.h).to_f64(), k) }, folio.scene.Area { x0: 0, y0: 0, x1: t.w, y1: t.h })
+        }
+    }
+    if p.chosen() is .Some((_, boxes)) && p.marked is .Some(m) && m.page.to_u64() >= first && m.page.to_u64() < n {
+        let b = p.box(m.page.to_u64())
+        l.lift()
+        for c in boxes { l.part(); l.fill(l.area(folio.scene.box(b.x + c.left * p.scale, b.y - base + c.top * p.scale, (c.right - c.left) * p.scale, (c.bottom - c.top) * p.scale)), folio.theme.fade(accent, 0.4)) }
+    }
+}
+
+// ---- selecting text
+
+/// The page at a point, and the place there in points.
+priv fn Pages.spot(p: Pages, x: f64, y: f64) -> Option<(u32, f64, f64)> {
+    if p.sizes.is_empty() { return .None }
+    let n = p.page_at(y)
+    let b = p.box(n)
+    if !b.has(x, y) { return .None }
+    .Some((n.to_u32(), (x - b.x) / p.scale, (y - b.y) / p.scale))
+}
+priv fn Pages.read(p: Pages, page: u32) -> Option<u64> { p.letters.find_index { l => l.0 == page } }
+
+/// The button goes down at a place: the text there is needed.
+pub fn Pages.press(mut p: Pages, x: f64, y: f64) {
+    p.marked = .None
+    if p.spot(x, y) is .Some((page, x, y)) {
+        p.marked = .Some(Marked { page, x0: x, y0: y, x1: x, y1: y })
+        if p.read(page).is_none() { p.wanted.push(.Ask(.Letters(page))) }
+    }
+}
+pub fn Pages.drag(mut p: Pages, x: f64, y: f64) {
+    if p.marked is .Some(m) {
+        let m = m
+        let b = p.box(m.page.to_u64())
+        m.x1 = (x - b.x) / p.scale
+        m.y1 = (y - b.y) / p.scale
+        p.marked = .Some(m)
+    }
+}
+/// The text that is selected, and where its lines are on the page.
+priv fn Pages.chosen(p: Pages) -> Option<(str, Vec<folio.pdf.Box>)> {
+    let m = p.marked?
+    let i = p.read(m.page)?
+    if m.x0 == m.x1 && m.y0 == m.y1 { return .None }
+    let l = p.letters[i].1
+    let from = l.at(m.x0, m.y0)?
+    let to = l.at(m.x1, m.y1, 100000.0)?
+    if from == to { .None } else { .Some(l.between(from, to)) }
+}
+/// What is to be copied: a selection that isn't seen is left alone.
+pub fn Pages.copied(p: Pages) -> str {
+    let .Some(m) = p.marked else { return "" }
+    let .Some((text, boxes)) = p.chosen() else { return "" }
+    let b = p.box(m.page.to_u64())
+    for c in boxes { if b.y + c.bottom * p.scale > p.view.y && b.y + c.top * p.scale < p.view.y + p.view.h { return text } }
+    ""
+}
+/// Whether there is a page under a point.
+pub fn Pages.is_over(p: Pages, x: f64, y: f64) -> bool { p.spot(x, y).is_some() }
