@@ -245,3 +245,32 @@ test "what moves by itself is drawn at each of its steps, and nothing else is" {
         r.clean()
     }
 }
+
+test "the details slide over the files without sending anything" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        // An iPad 3 held upright, and a phone.
+        let sizes: [(f64, f64); 2] = [(768.0, 1024.0), (400.0, 800.0)]
+        for (wide, high) in sizes {
+            let .Some(g) = driver() else { return }
+            let g = g
+            let r = rig(120, .List, wide, high, 2.0)
+            r.kit.touch = true
+            let item = folio.details.Item { path: "${r.at}/few/a file with a name 1.png", name: "a file with a name 1.png", mime: "image/png", kind: .Image, size: 1234 }
+            r.front.halves[0].details.show(.Some(item), [], r.now)
+            let .Some(t) = g.target(r.front.scene.w, r.front.scene.h) else { assert false; return }
+            // The pictures arrive in the first few frames, and all parts of it are in sight.
+            r.front.sheet.pull(0.5)
+            for step in 0..6 { r.draw(); r.compare(mut g, t, 0, "before it moves, $step") }
+            let (sent, drawn) = (g.sent, r.front.scene.layers[SHEET].version)
+            for step in [6u32, 7, 8, 9, 10, 4, 2, 5, 10] {
+                r.front.sheet.pull(step.to_f64() / 10.0)
+                r.draw()
+                r.compare(mut g, t, 0, "$wide wide, step $step")
+            }
+            assert g.sent == sent && r.front.scene.layers[SHEET].version == drawn
+            g.drop(t)
+            g.close()
+            r.clean()
+        }
+    }
+}
