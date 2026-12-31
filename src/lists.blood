@@ -1,0 +1,127 @@
+/// The lists of files in a window: what of them is drawn, and where it is seen.
+///
+/// A list is cut into blocks of half a view each. The two or three that are seen lie ready, and one
+/// more on either side. Each is a layer, which stays as it is and only moves while the list is
+/// scrolled; and one block at a time is drawn as it comes into reach, so that no frame of scrolling
+/// has much to do, however long the list is.
+namespace folio.front
+
+// The layers of a list: the ground with the line beside it, the blocks, the scroll bar.
+priv const GROUND: u64 = 0
+priv const BLOCKS: u64 = 5
+priv const SLIDER: u64 = 6
+priv const SLOT: u64 = 7
+
+/// Where the layers of a list begin among those of its half.
+priv fn slot(half: u64, n: u64) -> u64 { layer(half, n * SLOT) }
+
+/// Hides a list and lets go of what was drawn for it.
+priv fn leave(mut layers: Vec<folio.scene.Layer>, at: u64) { for n in at..at + SLOT { layers[n].empty() } }
+
+/// Draws what is to be seen of a list and isn't there yet, and moves everything where it belongs.
+/// `fresh` says that its layers belonged to another one.
+priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, mut c: folio.pane.Column, g: folio.pane.Grid, mode: folio.pane.Mode, view: folio.scene.Box, move look: folio.rows.Look, epoch: u64, fresh: bool, scale: f64) needs { folio.sys.Sys } {
+    let line = mode == .Columns
+    if fresh { c.blocks = Vec.filled(BLOCKS, folio.pane.Block {}); c.ground = 0; c.bar_drawn = 0 }
+    look.tree = mode == .List && c.folder.expandable()
+    look.drop = c.drop
+
+    let whole = stir(stir(epoch, (c.box.w * scale).to_u64()), (c.box.h * scale).to_u64()) | 1
+    if c.ground != whole { c.ground = whole; ground(mut layers[at + GROUND], k, c.box, line, scale) }
+    let beside: f64 = if line { 1.0 } else { 0.0 }
+    let clip = folio.scene.box(c.box.x - (if k.words.mirrored { beside } else { 0.0f64 }), c.box.y, c.box.w + beside, c.box.h)
+    let seen = layers[at].area(view)
+    layers[at].shown = true
+    layers[at].at = folio.scene.Spot { x: layers[at].px(c.box.x), y: layers[at].px(c.box.y) }
+    layers[at].box = layers[at].area(clip).and(seen)
+    let area = layers[at].area(c.box).and(seen)
+
+    let high = g.high
+    let lines = ((c.folder.count().to_i64() + g.columns - 1) / g.columns).to_u64()
+    let size = std.num.max((c.box.h / high / 2.0).ceil().to_u64(), 2)
+    let state = folio.pane.Block {
+        version: c.folder.version, wide: (c.box.w * 8.0).to_i32(),
+        look: stir(stir(stir(stir(epoch, if look.cursor { 1 } else { 0 }), look.cut.len()), (high * 64.0).to_u64()), (if look.tree { 4u64 } else { 0u64 }) + (match mode { .Columns => 0u64, .List => 1u64, .Grid => 2u64 })) | 1,
+    }
+    let show: [bool; 5] = [false; 5]
+    if lines > 0 {
+        let all = (lines - 1) / size
+        let first = std.num.min((c.scroll.at / high).floor().to_u64() / size, all)
+        let last = std.num.min(std.num.max(((c.scroll.at + c.box.h) / high).ceil().to_u64(), 1) - 1, lines - 1) / size
+        let drew = false
+        for b in first..last + 1 { drew = block(mut layers, at, mut k, mut c, g, mode, look, state, b * size, std.num.min((b + 1) * size, lines), b, true) || drew; show[b % BLOCKS] = true }
+        // The next ones on either side, the nearer first; but not more work for one frame.
+        let above = c.scroll.at - (first * size).to_f64() * high
+        let below = ((last + 1) * size).to_f64() * high - c.scroll.at - c.box.h
+        let near: [(bool, u64); 2] = [(last < all, last + 1), (first > 0, first - std.num.min(first, 1))]
+        for n in 0u64..2u64 {
+            let (there, b) = near[if above < below { 1 - n } else { n }]
+            if !there { continue }
+            drew = block(mut layers, at, mut k, mut c, g, mode, look, state, b * size, std.num.min((b + 1) * size, lines), b, !drew) || drew
+            show[b % BLOCKS] = c.blocks[b % BLOCKS].from == b * size && c.blocks[b % BLOCKS].version == state.version && c.blocks[b % BLOCKS].look == state.look
+        }
+    }
+    let top = layers[at].px(c.box.y) - layers[at].px(c.scroll.at)
+    for n in 0..BLOCKS {
+        let l = at + 1 + n
+        layers[l].shown = show[n]
+        if !show[n] { continue }
+        layers[l].box = area
+        layers[l].at = folio.scene.Spot { x: layers[at].at.x, y: top + layers[at].px(c.blocks[n].from.to_f64() * high) }
+    }
+    slider(mut layers[at + SLIDER], mut k, mut c, area, scale)
+}
+
+/// The rows `from` to `end` of a list, or lines of tiles, unless they are there already. Answers
+/// whether they had to be drawn; they are not when `now` says that this can wait.
+priv fn block(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, mut c: folio.pane.Column, g: folio.pane.Grid, mode: folio.pane.Mode, look: folio.rows.Look, base: folio.pane.Block, from: u64, end: u64, number: u64, now: bool) -> bool needs { folio.sys.Sys } {
+    let old = c.blocks[number % BLOCKS]
+    let new = base
+    new.from = from
+    new.end = end
+    // Where the pointer is matters to one block only.
+    let rows = (from.to_i64() * g.columns, end.to_i64() * g.columns)
+    if look.hover >= rows.0 && look.hover < rows.1 { new.hover = look.hover; new.arrow = look.hover_arrow }
+    if look.drop >= rows.0 && look.drop < rows.1 { new.drop = look.drop }
+    new.waits = old.waits
+    new.fresh = if old.waits { k.fresh } else { old.fresh }
+    if new == old || !now { return false }
+    let awaited = k.awaited
+    let n = at + 1 + number % BLOCKS
+    layers[n].begin(layers[at].scale)
+    if mode == .Grid { folio.tiles.draw(mut layers[n], mut k, c.folder, look, g, c.box.w, from, end) }
+    else { folio.rows.draw(mut layers[n], mut k, c.folder, look, c.box.w, from, end) }
+    new.waits = k.awaited != awaited
+    new.fresh = k.fresh
+    c.blocks[number % BLOCKS] = new
+    true
+}
+
+/// What is under a list, and the line that parts it from the next.
+priv fn ground(mut l: folio.scene.Layer, k: folio.kit.Kit, b: folio.scene.Box, line: bool, scale: f64) {
+    l.begin(scale)
+    l.ground = k.theme.ground
+    if line {
+        let x = l.px(if k.words.mirrored { 0.0 - 1.0 } else { b.w })
+        l.fill(folio.scene.Area { x0: x, y0: 0, x1: x + l.hair(), y1: l.px(b.h) }, folio.theme.over(k.theme.ground, k.theme.ink, 0.1))
+    }
+    l.end()
+}
+
+/// The scroll bar is drawn once and then only moved.
+priv fn slider(mut l: folio.scene.Layer, mut k: folio.kit.Kit, mut c: folio.pane.Column, area: folio.scene.Area, scale: f64) {
+    let tall = folio.rows.bar_height(c.box.h, c.scroll.most)
+    if tall == 0.0 || c.bar_until == 0 { l.shown = false; return }
+    let state = (tall * scale).to_i32() * 2 + (if c.held { 1 } else { 0 })
+    if c.bar_drawn != state || !l.shown || l.scale != scale {
+        c.bar_drawn = state
+        l.begin(scale)
+        l.ground = 0
+        folio.rows.draw_bar(mut l, mut k, tall, c.held)
+    }
+    let x = if k.words.mirrored { c.box.x } else { c.box.x + c.box.w - 8.0 }
+    let y = c.box.y + 2.0 + (c.box.h - 4.0 - tall) * c.scroll.at / c.scroll.most
+    let spot = folio.scene.Spot { x: l.px(x), y: l.px(y) }
+    l.at = spot
+    l.box = folio.scene.Area { x0: spot.x, y0: spot.y, x1: spot.x + l.px(8.0), y1: spot.y + l.px(tall) + 1 }.and(area)
+}

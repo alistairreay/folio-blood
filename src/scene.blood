@@ -28,6 +28,7 @@ pub fn Area.moved(a: Area, by: Spot) -> Area { Area { x0: a.x0 + by.x, y0: a.y0 
 pub fn Area.has(a: Area, x: i32, y: i32) -> bool { x >= a.x0 && x < a.x1 && y >= a.y0 && y < a.y1 }
 pub fn Area.wide(a: Area) -> i32 { a.x1 - a.x0 }
 pub fn Area.high(a: Area) -> i32 { a.y1 - a.y0 }
+pub fn Area.size(a: Area) -> i64 { a.wide().to_i64() * a.high().to_i64() }
 
 /// A place in the screen's pixels.
 @derive(Copy, Eq)
@@ -107,7 +108,58 @@ pub fn Layer.begin(mut l: Layer, scale: f64) {
     l.part()
 }
 
-pub fn Layer.end(mut l: Layer) { l.lift() }
+/// Lets go of everything in it, and hides it.
+pub fn Layer.empty(mut l: Layer) {
+    l.shown = false
+    if l.parts.is_empty() { return }
+    let version = l.version
+    l = Layer { version }
+}
+
+pub fn Layer.end(mut l: Layer) { l.lift(); l.flatten() }
+
+/// Puts what does not touch into as few sheets as possible. Tiles, say, lift a few times each; but the
+/// first sheets of all of them can be one. Every sheet costs the graphics processor a few changes
+/// of what it draws with.
+priv fn Layer.flatten(mut l: Layer) {
+    let n = l.sheets.len()
+    if n < 3 { return }
+    let levels: Vec<u64> = []
+    let areas: Vec<Area> = []
+    let most: u64 = 0
+    let from: u64 = 0
+    for i in 0..n {
+        let area = NOWHERE
+        for k in from..l.sheets[i].parts { area = area.with(l.parts[k].area) }
+        from = l.sheets[i].parts
+        let level: u64 = 0
+        for j in 0..i { if levels[j] >= level && !areas[j].and(area).empty() { level = levels[j] + 1 } }
+        levels.push(level)
+        areas.push(area)
+        most = std.num.max(most, level)
+    }
+    if most + 1 == n { return }
+    let flats = std.mem.replace(mut l.flats, [])
+    let shots = std.mem.replace(mut l.shots, [])
+    let stamps = std.mem.replace(mut l.stamps, [])
+    let parts = std.mem.replace(mut l.parts, [])
+    let sheets = std.mem.replace(mut l.sheets, [])
+    for level in 0..most + 1 {
+        for i in 0..n {
+            if levels[i] != level { continue }
+            for k in (if i == 0 { 0 } else { sheets[i - 1].parts })..sheets[i].parts {
+                let p = parts[k]
+                if p.hash == 0 { continue }
+                let first = if k == 0 { Part {} } else { parts[k - 1] }
+                for x in first.flats..p.flats { l.flats.push(flats[x]) }
+                for x in first.shots..p.shots { l.shots.push(shots[x]) }
+                for x in first.stamps..p.stamps { l.stamps.push(stamps[x]) }
+                l.parts.push(Part { area: p.area, hash: p.hash, flats: l.flats.len(), shots: l.shots.len(), stamps: l.stamps.len() })
+            }
+        }
+        l.sheets.push(Sheet { parts: l.parts.len(), flats: l.flats.len(), shots: l.shots.len(), stamps: l.stamps.len() })
+    }
+}
 
 /// What follows lies on top of everything so far.
 pub fn Layer.lift(mut l: Layer) {
@@ -242,6 +294,9 @@ pub fn Scene.new(layers: u64) -> Scene {
 
 pub fn Scene.whole(s: Scene) -> Area { Area { x0: 0, y0: 0, x1: s.w, y1: s.h } }
 
+/// Notes which pictures are in a scene, seen or not.
+pub fn Scene.hold(s: Scene, mut held: Map<u32, bool>) { for l in s.layers { for t in l.shots { let _ = held.insert(t.picture, true) } } }
+
 /// What is at a place of the window, in the screen's pixels: the layer, and what was marked there.
 /// A layer that is hit hides those under it, even where nothing is marked.
 pub fn Scene.find(s: Scene, x: i32, y: i32) -> Option<(u64, Option<Hit>)> {
@@ -274,6 +329,8 @@ pub struct Shift { pub box: Area, pub by: i32 }
 /// What has to be done to a buffer: first the shifts, then the areas are to be painted.
 pub struct Changes { pub shifts: Vec<Shift> = [], pub areas: Vec<Area> = [] }
 
+/// How many pixels are to be painted.
+pub fn Changes.size(c: Changes) -> i64 { let sum: i64 = 0; for a in c.areas { sum += a.size() }; sum }
 priv fn Changes.add(mut c: Changes, a: Area) {
     if a.empty() { return }
     // Rows under one another become one area.
@@ -285,14 +342,55 @@ priv fn Changes.add(mut c: Changes, a: Area) {
     c.areas.push(a)
 }
 
-/// Whether another layer lies on that one, now or in the buffer.
-priv fn Scene.covered(s: Scene, old: Shown, n: u64) -> bool {
-    let box = s.layers[n].box
-    for i in n + 1..s.layers.len() {
-        if s.layers[i].shown && !s.layers[i].box.and(box).empty() { return true }
-        if old.layers[i].shown && !old.layers[i].box.and(box).empty() { return true }
+/// Rows that moved together within a buffer, from the layer `base` on: the one with the ground under
+/// them. What lies on them moves with them there and has to be painted anew.
+@derive(Copy)
+struct Roll { box: Area, by: i32, base: u64 }
+
+/// Finds what was scrolled. A list may be several layers with the same box.
+priv fn Scene.rolls(s: Scene, old: Shown) -> Vec<Roll> {
+    let out: Vec<Roll> = []
+    for n in 0..s.layers.len() {
+        let t = old.layers[n]
+        if !s.layers[n].shown || !t.shown || s.layers[n].version != t.version || s.layers[n].at.y == t.at.y || s.layers[n].at.x != t.at.x { continue }
+        let box = s.layers[n].box
+        if box != t.box || box.empty() || box.and(s.whole()) != box { continue }
+        let known = false
+        for r in out { if !r.box.and(box).empty() { known = true } }
+        if known { continue }
+        let base: u64 = 0
+        for m in 0..n + 1 {
+            let l = old.layers[m]
+            if s.layers[m].shown && l.shown && s.layers[m].ground == l.ground && l.ground >> 24 == 255 && s.layers[m].box == l.box && l.box.and(box) == box { base = m }
+        }
+        out.push(Roll { box, by: s.layers[n].at.y - t.at.y, base })
     }
-    false
+    out
+}
+
+/// What has to be painted after rows were moved, or `.None` when that is most of it.
+priv fn Scene.after(s: Scene, old: Shown, r: Roll) -> Option<Changes> {
+    let far = if r.by < 0 { 0 - r.by } else { r.by }
+    if far * 4 > r.box.high() * 3 { return .None }
+    let out = Changes {}
+    out.add(if r.by > 0 { Area { x0: r.box.x0, y0: r.box.y0, x1: r.box.x1, y1: r.box.y0 + r.by } } else { Area { x0: r.box.x0, y0: r.box.y1 + r.by, x1: r.box.x1, y1: r.box.y1 } })
+    for n in r.base..s.layers.len() {
+        let t = old.layers[n]
+        let shown = s.layers[n].shown
+        if !shown && !t.shown { continue }
+        if shown && t.shown && s.layers[n].box == r.box && t.box == r.box && s.layers[n].ground == t.ground && s.layers[n].fade == t.fade { s.compare(n, t, r.by, mut out); continue }
+        // The ground looks the same wherever it is moved to.
+        let plain = n == r.base
+        if t.shown {
+            if t.ground != 0 && !plain { out.add(t.box.and(r.box).moved(Spot { x: 0, y: r.by }).and(r.box)) }
+            else { for p in t.parts { if p.1 != 0 { out.add(p.0.moved(t.at).and(t.box).and(r.box).moved(Spot { x: 0, y: r.by }).and(r.box)) } } }
+        }
+        if shown {
+            let box = s.layers[n].box.and(r.box)
+            if s.layers[n].ground != 0 && !plain { out.add(box) } else if !box.empty() { for p in s.layers[n].parts { if p.hash != 0 { out.add(p.area.moved(s.layers[n].at).and(box)) } } }
+        }
+    }
+    if out.size() * 2 > r.box.size() { .None } else { .Some(out) }
 }
 
 /// What has to be done so that a buffer that shows `old` shows this scene. With `shift`, pixels
@@ -300,50 +398,60 @@ priv fn Scene.covered(s: Scene, old: Shown, n: u64) -> bool {
 pub fn Scene.changes(s: Scene, old: Shown, shift: bool) -> Changes {
     let out = Changes {}
     if old.size.x != s.w || old.size.y != s.h || old.page != s.page || old.layers.len() != s.layers.len() { out.areas.push(s.whole()); return out }
+    let rolls = s.rolls(old)
+    for r in rolls {
+        let some: Option<Changes> = if shift { s.after(old, r) } else { .None }
+        match some {
+            .Some(c) => { out.shifts.push(Shift { box: r.box, by: r.by }); for a in c.areas { out.add(a) } },
+            .None => out.add(r.box),
+        }
+    }
     for n in 0..s.layers.len() {
         let t = old.layers[n]
-        if !s.layers[n].shown && !t.shown { continue }
+        let shown = s.layers[n].shown
+        if !shown && !t.shown { continue }
         let box = s.layers[n].box
-        if s.layers[n].shown != t.shown || box != t.box || s.layers[n].ground != t.ground || s.layers[n].fade != t.fade {
-            if t.shown { out.add(t.box.and(s.whole())) }
-            if s.layers[n].shown { out.add(box.and(s.whole())) }
-            continue
-        }
-        let (dx, dy) = (s.layers[n].at.x - t.at.x, s.layers[n].at.y - t.at.y)
-        if dx != 0 || dy != 0 {
-            let far = if dy < 0 { 0 - dy } else { dy }
-            if !shift || dx != 0 || s.layers[n].ground >> 24 != 255 || far * 4 > box.high() * 3 || s.covered(old, n) { out.add(box); continue }
-            out.shifts.push(Shift { box, by: dy })
-            out.add(if dy > 0 { Area { x0: box.x0, y0: box.y0, x1: box.x1, y1: box.y0 + dy } } else { Area { x0: box.x0, y0: box.y1 + dy, x1: box.x1, y1: box.y1 } })
-        }
-        if s.layers[n].version != t.version { s.compare(n, t, mut out) }
+        let rolled = false
+        for r in rolls { if (!shown || box == r.box) && (!t.shown || t.box == r.box) { rolled = true } }
+        if rolled { continue }
+        if shown != t.shown || s.layers[n].fade != t.fade || s.layers[n].ground != t.ground || t.ground != 0 && box != t.box {
+            if t.shown { out.add_all(t.box.and(s.whole()), t.at, t.ground, t.parts) }
+            if shown { if s.layers[n].ground != 0 { out.add(box.and(s.whole())) } else { for p in s.layers[n].parts { if p.hash != 0 { out.add(p.area.moved(s.layers[n].at).and(box).and(s.whole())) } } } }
+        } else if s.layers[n].version != t.version || s.layers[n].at != t.at || box != t.box { s.compare(n, t, 0, mut out) }
     }
-    if out.areas.len() > 24 {
-        let all = NOWHERE
-        for a in out.areas { all = all.with(a) }
-        out.areas = [all]
-    }
+    // Many small areas, or some that lie on one another, are more work than one.
+    let all = NOWHERE
+    for a in out.areas { all = all.with(a) }
+    if out.areas.len() > 24 || out.size() > all.size() { out.areas = [all] }
     out
 }
+/// Everything a buffer has of a layer.
+priv fn Changes.add_all(mut c: Changes, box: Area, at: Spot, ground: u32, parts: Vec<(Area, u32)>) {
+    if ground != 0 { c.add(box); return }
+    for p in parts { if p.1 != 0 { c.add(p.0.moved(at).and(box)) } }
+}
 
-/// Notes where the contents of a layer differ from what a buffer has. A part that only comes at
-/// another place in the list is the same.
-priv fn Scene.compare(s: Scene, n: u64, t: Trace, mut out: Changes) {
+/// Notes where a layer differs from what a buffer has, after what that has was moved down by `by`.
+/// A part that only comes at another place in the list is the same.
+priv fn Scene.compare(s: Scene, n: u64, t: Trace, by: i32, mut out: Changes) {
     let box = s.layers[n].box
     let at = s.layers[n].at
+    let was = Spot { x: t.at.x, y: t.at.y + by }
+    if s.layers[n].version == t.version && at == was && box == t.box { return }
     // Parts keep their order, as rows do, so what is next in both lists is looked at first.
     let i: u64 = 0
     let had: Vec<bool> = Vec.filled(t.parts.len(), false)
     for p in s.layers[n].parts {
         if p.hash == 0 { continue }
+        let own = p.area.moved(at)
         let found = false
         for k in i..t.parts.len() {
-            if t.parts[k].1 == p.hash && t.parts[k].0 == p.area { had[k] = true; i = k + 1; found = true; break }
+            if t.parts[k].1 == p.hash && t.parts[k].0.moved(was) == own && (box == t.box || own.and(box) == own.and(t.box)) { had[k] = true; i = k + 1; found = true; break }
             if k > i + 64 { break }
         }
-        if !found { out.add(p.area.moved(at).and(box)) }
+        if !found { out.add(own.and(box).and(s.whole())) }
     }
-    for k in 0..t.parts.len() { if !had[k] && t.parts[k].1 != 0 { out.add(t.parts[k].0.moved(at).and(box)) } }
+    for k in 0..t.parts.len() { if !had[k] && t.parts[k].1 != 0 { out.add(t.parts[k].0.moved(was).and(if by == 0 { t.box } else { box }).and(s.whole())) } }
 }
 
 /// Notes that a buffer shows this scene now.

@@ -199,6 +199,9 @@ pub struct Window {
     priv cursor_size: u32,
     priv home: str,
     priv cursor_buffer: u32 = 0,
+    /// Pixels that were painted in software so far, and those that were only moved; for `--bench`.
+    pub painted: u64 = 0,
+    pub moved: u64 = 0,
     /// A frame was given and not yet shown.
     pub waiting: bool = false,
     /// When the compositor last asked for a frame, by its own clock and by ours, and the
@@ -1205,44 +1208,13 @@ priv fn Window.paint(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, ink:
         at = .Some(sheet.buffers.len() - 1)
     }
     let .Some(n) = at else { return false }
-    let map = sheet.buffers[n].map
-    let row = s.w.to_u64() * 4
-    let todo = s.changes(sheet.buffers[n].shown, true)
-    for m in todo.shifts { shift(map, row, m) }
-    for a in todo.areas {
-        // In strips, so that the pixels fit the processor's cache.
-        let y = a.y0
-        while y < a.y1 {
-            let strip = folio.scene.Area { x0: a.x0, y0: y, x1: a.x1, y1: std.num.min(y + STRIP, a.y1) }
-            folio.soft.paint(s, ink, strip, mut w.pixels)
-            let each = a.wide().to_u64()
-            let to = map + y.to_u64() * row + a.x0.to_u64() * 4
-            if a.wide() == s.w { folio.sys.Sys.copy_words(to, w.pixels.view_of()) } else {
-                for k in 0..strip.high().to_u64() { folio.sys.Sys.copy_words(to + k * row, w.pixels.view_of()[k * each..(k + 1) * each]) }
-            }
-            y = strip.y1
-        }
-    }
+    let done = folio.soft.renew(sheet.buffers[n].map, s, ink, s.changes(sheet.buffers[n].shown, true), mut w.pixels)
+    w.painted += done.0
+    w.moved += done.1
     s.note(mut sheet.buffers[n].shown)
     w.attach(mut sheet, n, s, wide, high, damage)
     true
 }
-priv const STRIP: i32 = 32
-
-/// Moves rows of pixels that stay the same within a buffer.
-priv fn shift(map: u64, row: u64, m: folio.scene.Shift) needs { folio.sys.Sys } {
-    let from = std.num.max(m.box.y0, m.box.y0 - m.by)
-    let rows = (m.box.high() - (if m.by < 0 { 0 - m.by } else { m.by })).to_u64()
-    let source = map + from.to_u64() * row + m.box.x0.to_u64() * 4
-    let target = map + (from + m.by).to_u64() * row + m.box.x0.to_u64() * 4
-    let bytes = m.box.wide().to_u64() * 4
-    if bytes == row { folio.sys.Sys.shift(target, source, rows * row); return }
-    for k in 0..rows {
-        let r = if m.by > 0 { rows - 1 - k } else { k }
-        folio.sys.Sys.shift(target + r * row, source + r * row, bytes)
-    }
-}
-
 /// Gives the surface a buffer that was drawn.
 priv fn Window.attach(mut w: Window, mut sheet: Sheet, n: u64, s: folio.scene.Scene, wide: i32, high: i32, damage: Vec<folio.scene.Area>) {
     s.note(mut sheet.shown)

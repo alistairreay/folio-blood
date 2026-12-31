@@ -39,7 +39,7 @@ priv fn is_symbol(kind: folio.mime.Kind) -> bool { match kind { .Archive | .Spre
 pub fn reads_as_text(kind: folio.mime.Kind, mime: str) -> bool { kind == .Text || kind == .Code || mime.starts_with("text/") }
 
 /// Draws the lines `from` to `end` of a grid of tiles.
-pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, look: folio.rows.Look, g: folio.pane.Grid, wide: f64, base: u64, from: u64, end: u64) needs { folio.sys.Sys } {
+pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, look: folio.rows.Look, g: folio.pane.Grid, wide: f64, from: u64, end: u64) needs { folio.sys.Sys } {
     let t = k.theme.clone()
     let n = g.columns.to_u64()
     let z = g.zoom
@@ -51,7 +51,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
     for i in from * n..std.num.min(end * n, f.count()) {
         let at = i.to_i64()
         let r = f.row(i)
-        let cell = k.side(folio.scene.box((i % n).to_f64() * g.wide, folio.rows.top(l, g.high, i / n, base), g.wide, g.high), whole)
+        let cell = k.side(folio.scene.box((i % n).to_f64() * g.wide, folio.rows.top(l, g.high, i / n, from), g.wide, g.high), whole)
         let mood = Mood {
             on: r.selected, ring: look.cursor && f.cursor == at && !r.selected, hover: look.hover == at, drop: look.drop == at,
             cut: !look.cut.is_empty() && look.cut.contains(f.path_of(i)),
