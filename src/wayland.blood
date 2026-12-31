@@ -924,6 +924,9 @@ priv fn Window.drag_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sys
             w.call(w.ids.dragging, 1, [])
             w.ids.dragging = 0
             if w.ids.icon != 0 { w.call(w.ids.icon, 0, []); w.ids.icon = 0 }
+            // sway forgets to redraw where the picture was. Nothing is painted for this.
+            w.call(w.ids.surface, 2, [0, 0, 0x7fffffff, 0x7fffffff])
+            w.call(w.ids.surface, 6, [])
             w.carried = Parcel {}
         },
         _ => {},
@@ -1333,6 +1336,7 @@ pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.In
     if w.waiting { w.skipped = !new && more } else if new || more { w.commit() }
 }
 
+pub fn Window.is_hard(w: Window) -> bool { w.hard }
 /// Whether pictures of the last frame are still to be sent to the graphics processor.
 pub fn Window.is_late(w: Window, gpu: Option<folio.gpu.Gpu>) -> bool { if gpu is .Some(g) { w.hard && g.is_late(w.number) } else { false } }
 

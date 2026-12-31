@@ -60,6 +60,8 @@ pub struct Desk {
     pub wants: Vec<Want> = [],
     /// Drives and other machines by where they are mounted, and what they are called.
     pub mounts: Vec<(str, str)> = [],
+    /// Where GVfs keeps the machines it mounts.
+    pub machines: str = "",
     /// Plugins' views: their paths, titles, and what is said when they are empty.
     pub views: Vec<View> = [],
     priv next: u64 = 0,
@@ -73,8 +75,15 @@ pub fn Desk.number(mut d: Desk) -> u64 { d.next += 1; d.next }
 /// The drive or machine whose files `path` belongs to, and its name.
 pub fn Desk.mount(d: Desk, path: str) -> Option<(str, str)> {
     for (root, name) in d.mounts { if path == root || path.starts_with("$root/") { return .Some((root.clone(), name.clone())) } }
-    .None
+    if !d.is_far(path) { return .None }
+    let folder = path[d.machines.len() + 1..].clone()
+    folder = folio.text.before(folder, "/")
+    .Some(("${d.machines}/$folder", folio.mounter.label(folder)))
 }
+
+/// Whether a path is on another machine. When that one stops answering, whoever looks there waits
+/// for minutes, so the thread that draws leaves it to others where it can.
+pub fn Desk.is_far(d: Desk, path: str) -> bool { !d.machines.is_empty() && path.starts_with("${d.machines}/") }
 
 pub struct Crumb { pub name: str, pub path: str }
 
@@ -144,5 +153,12 @@ test "a path begins at the place people know" {
     let c = d.crumbs(w, "/home/me/a/b")
     assert c.len() == 3 && c[0].name == "~" && c[2].path == "/home/me/a/b"
     assert d.crumbs(w, "/run/media/me/STICK/x")[0].name == "Stick" && d.crumbs(w, "/")[0].path == "/" && d.crumbs(w, "/").len() == 1
+    // A machine goes by what a plugin calls it, or else by its own name.
+    d.machines = "/run/user/1000/gvfs"
+    d.mounts.push(("/run/user/1000/gvfs/sftp:host=studio", "Studio"))
+    assert d.is_far("/run/user/1000/gvfs/sftp:host=nas") && !d.is_far("/run/user/1000/gvfs") && !d.is_far("/run/user/1000/gvfs2/x")
+    let c = d.crumbs(w, "/run/user/1000/gvfs/sftp:host=nas,user=me/srv")
+    assert c.len() == 2 && c[0].name == "nas" && c[0].path == "/run/user/1000/gvfs/sftp:host=nas,user=me" && c[1].name == "srv"
+    assert d.title(w, "/run/user/1000/gvfs/sftp:host=studio") == "Studio" && d.title(w, "/run/user/1000/gvfs/sftp:host=nas") == "nas" && d.mount("/run/user/1000/gvfs").is_none()
     assert d.crumbs(w, d.trash).len() == 1 && d.title(w, "/home/me") == "Home"
 }

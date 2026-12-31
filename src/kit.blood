@@ -20,7 +20,7 @@ pub struct Kit {
 /// `picture` is its number and one more, or 0 when there is `none` to be had, or not yet.
 @derive(Copy)
 pub struct Thumb { pub picture: u32 = 0, pub w: i32 = 0, pub h: i32 = 0, pub used: u64 = 0, pub none: bool = false }
-pub struct Missing { pub key: str, pub path: str, pub mime: str, pub size: i32, pub most: i32, pub page: bool = false, pub sharp: bool = false }
+pub struct Missing { pub key: str, pub path: str, pub modified: i64, pub mime: str, pub size: i32, pub most: i32, pub page: bool = false, pub sharp: bool = false }
 pub fn Kit.new() -> Kit { Kit {} }
 
 /// A length that goes with the size of text.
@@ -70,7 +70,7 @@ pub fn Kit.thumb(mut k: Kit, path: str, mime: str, modified: i64, size: i32, mos
         let _ = k.thumbs.insert(key, Thumb { picture: t.picture, w: t.w, h: t.h, used: k.turn })
         return .Some(t)
     }
-    k.missing.push(Missing { key: key.clone(), path: path.clone(), mime: mime.clone(), size, most, page })
+    k.missing.push(Missing { key: key.clone(), path: path.clone(), modified, mime: mime.clone(), size, most, page })
     let _ = k.thumbs.insert(key, Thumb { used: k.turn })
     k.awaited += 1
     .None
@@ -82,7 +82,7 @@ pub fn Kit.large(mut k: Kit, path: str, mime: str, modified: i64, size: i32, sha
     let key = large_key(path, modified, size, sharp)
     k.turn += 1
     let t = Thumb { used: k.turn }
-    if k.thumbs.lookup(key) is .Some(found) { t = found; t.used = k.turn } else { k.missing.push(Missing { key: key.clone(), path: path.clone(), mime: mime.clone(), size, most: size, sharp }) }
+    if k.thumbs.lookup(key) is .Some(found) { t = found; t.used = k.turn } else { k.missing.push(Missing { key: key.clone(), path: path.clone(), modified, mime: mime.clone(), size, most: size, sharp }) }
     let _ = k.thumbs.insert(key, t)
     t
 }

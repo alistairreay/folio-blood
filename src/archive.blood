@@ -22,7 +22,7 @@ pub fn can_extract(paths: Vec<str>) -> bool needs { folio.sys.Sys } {
 }
 
 /// Makes a folder of its own in `folder` that no other work can take. Answers its path, or `why`.
-priv fn hidden_folder(folder: str, start: str, mut why: str) -> str needs { folio.sys.Sys } {
+fn hidden_folder(folder: str, start: str, mut why: str) -> str needs { folio.sys.Sys } {
     let n = folio.sys.clock().cast_unsigned() ^ folio.sys.Sys.getpid().to_u64() << 40
     while true {
         let path = folio.text.join(folder, "$start${n % 0x1000_0000}")
