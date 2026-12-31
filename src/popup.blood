@@ -223,10 +223,11 @@ priv fn size_of(mut k: folio.kit.Kit, entries: [Entry]) -> (f64, f64) needs { fo
 }
 /// How high a menu with these entries is.
 pub fn tall(mut k: folio.kit.Kit, entries: [Entry]) -> f64 needs { folio.sys.Sys } { size_of(mut k, entries).1 }
-/// Keeps it in the window. In touch mode there is some room around it, for a tap that closes it.
-priv fn place(k: folio.kit.Kit, x: f64, y: f64, w: f64, h: f64, whole: folio.scene.Box) -> folio.scene.Box {
-    let rim = if k.touch { 8.0 } else { 0.0 }
-    let w = if k.touch { std.num.min(w, whole.w - 2.0 * rim) } else { w }
+/// The room that stays free around a menu in touch mode, for a tap that closes it.
+priv fn rim(k: folio.kit.Kit) -> f64 { if k.touch { 8.0 } else { 0.0 } }
+/// Keeps it in the window, and that far from its edges.
+priv fn place(x: f64, y: f64, w: f64, h: f64, whole: folio.scene.Box, rim: f64 = 0.0) -> folio.scene.Box {
+    let w = if rim > 0.0 { std.num.min(w, whole.w - 2.0 * rim) } else { w }
     let h = std.num.min(h, whole.h - 2.0 * rim)
     folio.scene.box(std.num.clamp(x, rim, std.num.max(whole.w - w - rim, rim)).floor(), std.num.clamp(y, rim, std.num.max(whole.h - h - rim, rim)).floor(), w, h)
 }
@@ -236,7 +237,7 @@ pub fn Popup.open(mut p: Popup, mut k: folio.kit.Kit, move entries: Vec<Entry>, 
     let own = tidy(move entries)
     if own.is_empty() { return }
     let (w, h) = size_of(mut k, own)
-    let l = Level { entries: own, box: place(k, if k.words.mirrored { x - w } else { x }, y, w, h, whole), tall: h }
+    let l = Level { entries: own, box: place(if k.words.mirrored { x - w } else { x }, y, w, h, whole, rim(k)), tall: h }
     if first { l.step(1) }
     p.menu = .Some(Menu { levels: [l], waiting: shift })
     p.from = folio.scene.box(0.0, 0.0, 0.0, 0.0)
@@ -287,7 +288,7 @@ priv fn Menu.enter(mut m: Menu, mut k: folio.kit.Kit, whole: folio.scene.Box, fi
     let right = b.x + b.w
     // Beside the entry, on the other side if there is no room.
     let x = if k.words.mirrored { if b.x - w >= 0.0 { b.x - w } else { right } } else if right + w <= whole.w { right } else { b.x - w }
-    let l = Level { entries, box: place(k, x, y, w, h, whole), tall: h }
+    let l = Level { entries, box: place(x, y, w, h, whole, rim(k)), tall: h }
     if first { l.step(1) }
     m.levels.push(l)
 }
@@ -298,7 +299,7 @@ priv fn Menu.drop(mut m: Menu, mut k: folio.kit.Kit, whole: folio.scene.Box, whi
     let (w, h) = size_of(mut k, entries)
     m.levels.truncate(1)
     m.levels[0].current = -1
-    m.levels.push(Level { entries, box: place(k, if k.words.mirrored { b.right() - w } else { b.x }, b.bottom(), w, h, whole), tall: h })
+    m.levels.push(Level { entries, box: place(if k.words.mirrored { b.right() - w } else { b.x }, b.bottom(), w, h, whole, rim(k)), tall: h })
 }
 /// Where one of the buttons in a menu's row is, in the window.
 priv fn quick_at(k: folio.kit.Kit, l: Level, which: u64) -> folio.scene.Box {
