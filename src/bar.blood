@@ -18,7 +18,16 @@ pub struct Bar {
     /// How many crumbs there are.
     pub crumbs: u32 = 0,
     pub fields: (folio.scene.Box, folio.scene.Box) = nowhere(),
+    /// The crumbs that "…" stands for: from the first of these up to the second.
+    pub gap: (u64, u64) = no_gap(),
+    /// The folders that would complete the path, the text they were looked up for, how far their list
+    /// is scrolled, and the first one that is drawn.
+    pub fits: Vec<str> = [],
+    fits_to: Option<str> = .None,
+    pub list: folio.scroll.Scroll = folio.scroll.Scroll.new(),
+    pub fits_from: u64 = 0,
 }
+priv fn no_gap() -> (u64, u64) { (0, 0) }
 priv fn nowhere() -> (folio.scene.Box, folio.scene.Box) { let b = folio.scene.box(0.0, 0.0, 0.0, 0.0); (b, b) }
 pub fn Bar.new() -> Bar { Bar {} }
 
@@ -29,16 +38,78 @@ pub const FORWARD: u32 = 3
 pub const CLOSE: u32 = 4
 pub const PATH: u32 = 5
 pub const SEARCH: u32 = 6
+// Touch mode's own. A crumb keeps its number though others are left out; DOTS stands for those.
+pub const UP: u32 = 7
+/// Brings the sidebar over the files, or takes it away.
+pub const SIDEBAR: u32 = 8
+pub const DOTS: u32 = 9
+/// Right and left of the crumbs, where the path can be written.
+pub const BESIDE: u32 = 10
+pub const LOOK_FOR: u32 = 11
+pub const VIEW: u32 = 12
+pub const SORT: u32 = 13
+pub const HIDDEN: u32 = 14
+pub const DETAILS: u32 = 15
+pub const PICK: u32 = 16
+pub const MORE: u32 = 17
+/// Ends what is typed.
+pub const CANCEL: u32 = 18
+// In select mode.
+pub const ALL: u32 = 19
+pub const DONE: u32 = 20
+
+/// Looks up what would complete the path, unless that is known. `here` is the folder shown.
+pub fn Bar.look_up(mut b: Bar, d: folio.desk.Desk, here: str) needs { folio.sys.Sys } {
+    if b.fits_to is .Some(text) { if text == b.path.text { return } }
+    b.fits = d.completions(b.path.text, here)
+    b.fits_to = .Some(b.path.text.clone())
+    b.list.jump(0.0)
+}
+/// The end of a path that is too long, which says more than its beginning.
+pub fn tail(mut k: folio.kit.Kit, text: str, st: folio.ink.Style, room: f64) -> str needs { folio.sys.Sys } {
+    if k.ink.width(text, st) <= room { return text.clone() }
+    let from: u64 = 0
+    while from < text.len() {
+        from += 1
+        while from < text.len() && text.byte(from) & 0xc0 == 0x80 { from += 1 }
+        let short = "…${text[from..]}"
+        if k.ink.width(short, st) <= room { return short }
+    }
+    ""
+}
 
 pub fn Bar.searching(b: Bar, f: folio.folder.Folder) -> bool { !f.query.is_empty() || !f.narrow.is_empty() || b.on == .Search }
 
 /// Draws the bar into a box. `crumbs` lead to the folder, `hover` is what the pointer is on, `drop`
 /// the crumb that would take what is dragged.
-pub struct Look { pub hover: (u32, u32), pub drop: i64 = -1, pub can_back: bool = false, pub can_forward: bool = false, pub closable: bool = false, pub active: bool = true, pub now: i64 = 0 }
+@derive(Copy)
+pub struct Look { pub hover: (u32, u32), pub drop: i64 = -1, pub can_back: bool = false, pub can_forward: bool = false, pub closable: bool = false, pub active: bool = true, pub now: i64 = 0, pub tools: Tools = Tools {} }
+
+/// What the buttons of touch mode are about.
+@derive(Copy)
+pub struct Tools {
+    pub form: folio.touch.Form = .Wide,
+    /// There is a folder above, the sidebar lies over the files, and files that begin with a dot show.
+    pub up: bool = false,
+    pub drawer: bool = false,
+    pub hidden: bool = false,
+    pub mode: folio.pane.Mode = .Columns,
+    pub sort: folio.icon.Icon = .SortName,
+    /// The button whose menu is open.
+    pub open: u32 = 0,
+    /// Whether the details are beside the files, where they can be.
+    pub details: Option<bool> = .None,
+    /// Several files can be chosen; they are being chosen, and that many are.
+    pub many: bool = false,
+    pub picking: bool = false,
+    pub picked: u64 = 0,
+    /// What is shown can be searched.
+    pub search: bool = false,
+}
 
 pub fn Bar.draw(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, crumbs: Vec<folio.desk.Crumb>, box: folio.scene.Box, s: Look) needs { folio.sys.Sys } {
-    let t = k.theme.clone()
     b.crumbs = crumbs.len().to_u32()
+    if k.touch { b.draw_tools(mut l, mut k, f, crumbs, box, s); return }
     let small = k.at(28.0)
     let high = k.at(36.0)
     let y = box.y + ((box.h - high) / 2.0).floor()
@@ -60,7 +131,18 @@ pub fn Bar.draw(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: f
         right -= 4.0 + 6.0 + 4.0
     }
     let left = box.x + 26.0
-    let tall = k.at(38.0)
+    if b.on == .Path || b.searching(f) { b.draw_field(mut l, mut k, f, crumbs, box, left, right, s) }
+    else {
+        let all: Vec<i64> = []
+        for i in 0..crumbs.len() { all.push(i.to_i64()) }
+        let _ = b.draw_crumbs(mut l, mut k, crumbs, all, box, left, right, s)
+    }
+}
+
+/// What is typed instead of the way to the folder: another path, or what is looked for.
+priv fn Bar.draw_field(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, crumbs: Vec<folio.desk.Crumb>, box: folio.scene.Box, left: f64, right: f64, s: Look) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let tall = k.tall(38.0)
     let field = k.side(folio.scene.box(left, box.y + ((box.h - tall) / 2.0).floor(), std.num.max(right - left, 0.0), tall), box)
     if b.on == .Path {
         folio.controls.field_box(mut l, mut k, field, true)
@@ -71,55 +153,203 @@ pub fn Bar.draw(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: f
         b.path.draw(mut k, mut l, inner, 14.0, hint, true, t.bright)
         return
     }
-    if b.searching(f) {
-        folio.controls.field_box(mut l, mut k, field, b.on == .Search)
-        l.hit(l.area(field), SEARCH)
-        let spins = f.loading && !f.query.is_empty()
-        let turn = if spins { k.at(14.0) + 10.0 } else { 0.0 }
-        let here = if crumbs.is_empty() { "" } else { crumbs[crumbs.len() - 1].name.clone() }
-        let scope = folio.words.said(if b.narrowing || folio.folder.is_plugin_view(f.path) { "Search %1" } else { "Search %1 and below" }, [here])
-        let st = k.style(12.0, t.second)
-        let said = k.words.say(scope)
-        let w = std.num.min(k.ink.width(said, st).ceil(), std.num.max((field.w * 0.5).floor() - 24.0 - turn, 0.0))
-        let end = 12.0
-        if w >= 40.0 {
-            let _ = k.ink.label(mut l, k.side(folio.scene.box(field.x + field.w - 12.0 - w, field.y, w, field.h), field), said, st, k.far())
-            end = w + 24.0
-        }
-        if spins { folio.controls.spinner(mut l, mut k, k.side(folio.scene.box(field.x + field.w - (if w >= 40.0 { w + 22.0 } else { 12.0 }) - k.at(14.0), field.y, k.at(14.0), field.h), field), t.second, s.now) }
-        let inner = k.side(folio.scene.box(field.x + 12.0, field.y + 1.0, std.num.max(field.w - 12.0 - end - turn, 10.0), field.h - 2.0), field)
-        b.fields = (b.fields.0, inner)
-        b.search.draw(mut k, mut l, inner, 14.0, "", b.on == .Search, t.bright)
-        return
+    folio.controls.field_box(mut l, mut k, field, b.on == .Search)
+    l.hit(l.area(field), SEARCH)
+    let spins = f.loading && !f.query.is_empty()
+    let turn = if spins { k.at(14.0) + 10.0 } else { 0.0 }
+    let here = if crumbs.is_empty() { "" } else { crumbs[crumbs.len() - 1].name.clone() }
+    let scope = folio.words.said(if b.narrowing || folio.folder.is_plugin_view(f.path) { "Search %1" } else { "Search %1 and below" }, [here])
+    let st = k.style(12.0, t.second)
+    let said = k.words.say(scope)
+    let w = std.num.min(k.ink.width(said, st).ceil(), std.num.max((field.w * 0.5).floor() - 24.0 - turn, 0.0))
+    let end = 12.0
+    if w >= 40.0 {
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(field.x + field.w - 12.0 - w, field.y, w, field.h), field), said, st, k.far())
+        end = w + 24.0
     }
-    // The crumbs, from their end if they don't fit.
+    if spins { folio.controls.spinner(mut l, mut k, k.side(folio.scene.box(field.x + field.w - (if w >= 40.0 { w + 22.0 } else { 12.0 }) - k.at(14.0), field.y, k.at(14.0), field.h), field), t.second, s.now) }
+    let inner = k.side(folio.scene.box(field.x + 12.0, field.y + 1.0, std.num.max(field.w - 12.0 - end - turn, 10.0), field.h - 2.0), field)
+    b.fields = (b.fields.0, inner)
+    b.search.draw(mut k, mut l, inner, 14.0, "", b.on == .Search, t.bright)
+}
+
+/// The way to the folder, of which `shown` are to be seen, and -1 for some that are left out. If
+/// they don't fit, their end is what is in sight, or in touch mode the last name is shortened, that
+/// the rest stays in reach. Answers where they end.
+priv fn Bar.draw_crumbs(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, crumbs: Vec<folio.desk.Crumb>, shown: Vec<i64>, box: folio.scene.Box, left: f64, right: f64, s: Look) -> f64 needs { folio.sys.Sys } {
+    let t = k.theme.clone()
     let all = 0.0
     let widths: Vec<(f64, bool)> = []
+    let names: Vec<str> = []
     let line = k.style(14.0, 0)
     let slash = k.ink.width("/", line)
-    for i in 0..crumbs.len() {
-        let after = i > 0 && !(i == 1 && crumbs[0].name == "/")
-        let w = k.ink.width(crumbs[i].name, if i + 1 == crumbs.len() { k.bold(14.0, 0) } else { line })
-        all += w + (if i > 0 { 10.0 } else { 0.0 }) + (if after { slash + 10.0 } else { 0.0 })
+    for n in 0..shown.len() {
+        let after = n > 0 && !(n == 1 && shown[0] == 0 && crumbs[0].name == "/")
+        names.push(name_of(crumbs, shown[n]))
+        let w = k.ink.width(names[n], if n + 1 == shown.len() { k.bold(14.0, 0) } else { line })
+        all += w + (if n > 0 { 10.0 } else { 0.0 }) + (if after { slash + 10.0 } else { 0.0 })
         widths.push((w, after))
     }
     let room = std.num.max(right - left, 0.0)
+    if k.touch && all > room && shown.len() > 1 {
+        let n = shown.len() - 1
+        let (old, after) = widths[n]
+        names[n] = k.ink.fit(names[n], k.bold(14.0, 0), std.num.max(room - all + old, 0.0), true)
+        widths[n] = (k.ink.width(names[n], k.bold(14.0, 0)), after)
+        all += widths[n].0 - old
+    }
     b.shift = std.num.max(all - room, 0.0)
     let clip = folio.scene.box(left - 4.0, box.y, room + 8.0, box.h)
     let x = left - b.shift
-    let mid = box.y + ((box.h - k.ink.line_height(line.size)) / 2.0).floor()
-    for i in 0..crumbs.len() {
-        let (w, after) = widths[i]
-        if i > 0 { x += 10.0 }
+    let high = k.ink.line_height(line.size)
+    let mid = box.y + ((box.h - high) / 2.0).floor()
+    // A finger needs more than the letters.
+    let margin = if k.touch { std.num.max(((k.at(44.0) - high) / 2.0).floor(), 4.0) } else { 4.0 }
+    for n in 0..shown.len() {
+        let (w, after) = widths[n]
+        if n > 0 { x += 10.0 }
         if after { let at = k.side(folio.scene.box(x, mid, slash, 1.0), box).x; let _ = k.ink.clipped(mut l, k.side(clip, box), at, mid, "/", k.style(14.0, folio.theme.over(t.ground, t.ink, 0.35))); x += slash + 10.0 }
-        let last = i + 1 == crumbs.len()
-        let own = k.side(folio.scene.box(x, mid, w, k.ink.line_height(line.size)), box)
-        let lit = s.drop == i.to_i64()
+        let last = n + 1 == shown.len()
+        let own = k.side(folio.scene.box(x, mid, w, high), box)
+        let lit = shown[n] >= 0 && s.drop == shown[n]
         if lit && own.x >= clip.x { l.round(mut k.ink.masks, l.area(own.inset(-4.0, -4.0)), k.corner(4.0) * l.scale, folio.theme.over(t.ground, t.accent, 0.16), l.hair(), t.accent); l.lift() }
-        let color = if last || lit { t.bright } else if s.hover.0 == CRUMB && s.hover.1.to_u64() == i { t.ink } else { t.second }
-        let _ = k.ink.clipped(mut l, k.side(clip, box), own.x, mid, crumbs[i].name, if last { k.bold(14.0, color) } else { k.style(14.0, color) })
-        let hit = own.inset(-4.0, -4.0)
-        if x + w > clip.x { l.hit(l.area(hit).and(l.area(k.side(clip, box))), CRUMB, i.to_u32()) }
+        let hover = if shown[n] < 0 { s.hover.0 == DOTS } else { s.hover.0 == CRUMB && s.hover.1.to_i64() == shown[n] }
+        let color = if last || lit { t.bright } else if hover { t.ink } else { t.second }
+        let _ = k.ink.clipped(mut l, k.side(clip, box), own.x, mid, names[n], if last { k.bold(14.0, color) } else { k.style(14.0, color) })
+        let hit = own.inset(0.0 - margin, 0.0 - margin)
+        if x + w > clip.x { l.hit(l.area(hit).and(l.area(k.side(clip, box))), if shown[n] < 0 { DOTS } else { CRUMB }, if shown[n] < 0 { 0 } else { shown[n].to_u32() }) }
         x += w
     }
+    x + margin
+}
+priv fn name_of(crumbs: Vec<folio.desk.Crumb>, n: i64) -> str { if n < 0 { "…" } else { crumbs[n.to_u64()].name.clone() } }
+
+// ---- touch mode
+
+/// The crumbs that fit into `room`: all of them, or the first and as many of the last as there is
+/// room for, and between them -1 for those left out. Without the first, when there is only room for
+/// the last.
+priv fn fitted(widths: Vec<f64>, slash: f64, dots: f64, room: f64) -> Vec<i64> {
+    let n = widths.len()
+    let sum = 0.0
+    let wide: Vec<f64> = []
+    for i in 0..n { wide.push(widths[i] + (if i > 0 { slash } else { 0.0 }) + 10.0); sum += wide[i] }
+    let out: Vec<i64> = []
+    if n < 2 || sum <= room { for i in 0..n { out.push(i.to_i64()) }; return out }
+    let used = dots + slash + 10.0 + wide[n - 1]
+    let first = wide[0] + used <= room
+    if first { used += wide[0]; out.push(0) }
+    let from = n - 1
+    while from > 1 && used + wide[from - 1] <= room { from -= 1; used += wide[from] }
+    out.push(-1)
+    for i in from..n { out.push(i.to_i64()) }
+    out
+}
+/// A button of the bar: a picture, or words.
+struct Tool { what: u32, icon: folio.icon.Icon = .More, text: str = "", on: bool = false, off: bool = false }
+
+/// Before the path: the ways to elsewhere.
+priv fn before(k: folio.kit.Kit, s: Look, folds: bool) -> Vec<Tool> {
+    let t: view Tools = s.tools
+    let out: Vec<Tool> = []
+    if t.form == .Medium && !t.picking { out.push(Tool { what: SIDEBAR, icon: .Sidebar, on: t.drawer }) }
+    if folds && t.picking { return out }
+    // From the first folder on a phone it leads to the places.
+    out.push(Tool { what: BACK, icon: k.backward(), off: !s.can_back && t.form != .Narrow })
+    if t.form == .Wide && !folds { out.push(Tool { what: FORWARD, icon: k.onward(), off: !s.can_forward }) }
+    if t.up { out.push(Tool { what: UP, icon: .Up }) }
+    out
+}
+/// After it: what can be done with the folder, or while files are picked, with those.
+priv fn after(k: folio.kit.Kit, s: Look, folds: bool, searching: bool) -> Vec<Tool> {
+    let t: view Tools = s.tools
+    if t.picking { return [Tool { what: ALL, text: k.tr("Select All") }, Tool { what: DONE, text: k.tr("Done") }] }
+    let out: Vec<Tool> = []
+    if t.search && !searching { out.push(Tool { what: LOOK_FOR, icon: .Search }) }
+    if folds { out.push(Tool { what: MORE, icon: .More, on: t.open == MORE }); return out }
+    if t.form == .Medium {
+        out.push(Tool { what: VIEW, icon: match t.mode { .Columns => .Columns, .List => .List, .Grid => .Grid } })
+        out.push(Tool { what: SORT, icon: t.sort, on: t.open == SORT })
+    }
+    out.push(Tool { what: HIDDEN, icon: .Hidden, on: t.hidden })
+    if t.details is .Some(on) { out.push(Tool { what: DETAILS, icon: .Details, on }) }
+    if t.many { out.push(Tool { what: PICK, text: k.tr("Select") }) }
+    out
+}
+priv fn Tool.width(t: Tool, mut k: folio.kit.Kit) -> f64 needs { folio.sys.Sys } { if t.text.is_empty() { k.at(44.0) } else { folio.controls.button_width(mut k, t.text, .Plain) } }
+/// Puts buttons side by side, beginning at `from`. Answers where the next one would be.
+priv fn row(mut l: folio.scene.Layer, mut k: folio.kit.Kit, tools: Vec<Tool>, box: folio.scene.Box, from: f64, hover: u32) -> f64 needs { folio.sys.Sys } {
+    let high = k.at(44.0)
+    let x = from
+    for t in tools {
+        let w = t.width(mut k)
+        let own = k.side(folio.scene.box(x, box.y + ((box.h - high) / 2.0).floor(), w, high), box)
+        let state = folio.controls.State { hover: hover == t.what, on: t.on, off: t.off }
+        if t.text.is_empty() { folio.controls.icon_button(mut l, mut k, own, t.icon, 18.0, state) } else { folio.controls.button(mut l, mut k, own, t.text, .Plain, state) }
+        l.hit(l.area(own), t.what)
+        x += w + GAP
+    }
+    x
+}
+priv const GAP: f64 = 4.0
+priv const EDGE: f64 = 8.0
+
+/// Touch mode has a button for everything that keys do elsewhere, or a menu of them where there is
+/// little room: on a phone, and beside another pane.
+priv fn Bar.draw_tools(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, crumbs: Vec<folio.desk.Crumb>, box: folio.scene.Box, s: Look) needs { folio.sys.Sys } {
+    let folds = s.tools.form == .Narrow || box.w < k.at(480.0)
+    let searching = b.searching(f)
+    // Whether something is typed, or was looked for; and whether that has the bar to itself, as on a
+    // phone it does for as long as a search lasts.
+    let types = b.on != .Nothing || searching && !(folds && s.tools.picking)
+    let taken = b.on != .Nothing || folds && types
+    let left = box.x + EDGE
+    let right = box.right() - EDGE
+    if !taken { left = row(mut l, mut k, before(k, s, folds), box, left, s.hover.0) }
+    let tools = if taken { [] } else { after(k, s, folds, searching) }
+    if s.closable { tools.push(Tool { what: CLOSE, icon: .Close }) }
+    if !tools.is_empty() {
+        for t in tools { right -= t.width(mut k) + GAP }
+        let _ = row(mut l, mut k, tools, box, right + GAP, s.hover.0)
+    }
+    if s.tools.picking && !taken { right = b.draw_count(mut l, mut k, box, if folds { left } else { -1.0 }, right, s.tools.picked) }
+    if !folds && !taken { right -= 16.0 + GAP }
+    if types {
+        let cancel: Vec<Tool> = [Tool { what: CANCEL, text: k.tr("Cancel") }]
+        right -= cancel[0].width(mut k)
+        let _ = row(mut l, mut k, cancel, box, right, s.hover.0)
+        b.draw_field(mut l, mut k, f, crumbs, box, left, right - GAP, s)
+        return
+    }
+    if folds && s.tools.picking { return }
+    left += EDGE
+    let line = k.style(14.0, 0)
+    let widths: Vec<f64> = []
+    for i in 0..crumbs.len() { widths.push(k.ink.width(crumbs[i].name, if i + 1 == crumbs.len() { k.bold(14.0, 0) } else { line })) }
+    let shown = fitted(widths, k.ink.width("/", line) + 20.0, k.ink.width("…", line), right - left)
+    b.gap = (0, 0)
+    for n in 0..shown.len() { if shown[n] < 0 { b.gap = (n, shown[n + 1].to_u64()) } }
+    let end = b.draw_crumbs(mut l, mut k, crumbs, shown, box, left, right, s)
+    if end < right { l.hit(l.area(k.side(folio.scene.box(end, box.y, right - end, box.h), box)), BESIDE) }
+}
+/// How many files are picked, up to `right`, or from `left` on where nothing else is there. Answers
+/// where it begins.
+priv fn Bar.draw_count(b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, box: folio.scene.Box, left: f64, right: f64, count: u64) -> f64 needs { folio.sys.Sys } {
+    let _ = b.on
+    let st = k.bold(13.0, k.theme.bright)
+    let text = k.words.many("%Ln selected", count.to_i64())
+    let x = if left >= 0.0 { left + EDGE } else { right - EDGE - k.ink.width(text, st).ceil() }
+    let _ = k.ink.label(mut l, k.side(folio.scene.box(x, box.y, std.num.max(right - EDGE - x, 0.0), box.h), box), text, st, k.near())
+    x - EDGE - GAP
+}
+
+test "crumbs are left out in the middle, and then the first one" {
+    let widths: Vec<f64> = [10.0, 50.0, 60.0, 70.0, 80.0]
+    // With 25 for each slash and 10 of air: 20, 85, 95, 105, 115; and 45 for the dots.
+    assert fitted(widths, 25.0, 10.0, 420.0) == [0, 1, 2, 3, 4]
+    assert fitted(widths, 25.0, 10.0, 419.0) == [0, -1, 2, 3, 4]
+    assert fitted(widths, 25.0, 10.0, 290.0) == [0, -1, 3, 4]
+    assert fitted(widths, 25.0, 10.0, 180.0) == [0, -1, 4]
+    assert fitted(widths, 25.0, 10.0, 179.0) == [-1, 4] && fitted(widths, 25.0, 10.0, 20.0) == [-1, 4]
+    assert fitted([50.0], 25.0, 10.0, 20.0) == [0]
 }

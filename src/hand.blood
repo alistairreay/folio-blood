@@ -31,7 +31,7 @@ enum Doing {
 
 /// What scrolls.
 @derive(Copy, Eq)
-enum Rolls { Nothing, Side, List(u64, folio.front.Which), Across(u64) }
+enum Rolls { Nothing, Side, List(u64, folio.front.Which), Across(u64), Completions }
 
 pub struct Hand {
     doing: Doing = .Nothing,
@@ -249,6 +249,7 @@ pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
     if finger >= 0 {
         // A finger on something that moves stops it, and means nothing else.
         if stop(mut f, h.rolls) { h.over = .Nothing }
+        if k.touch && !is_typed_into(f, h.over) { to_files(mut f, mut d) }
         // It shows where it is by pressing, as the pointer does by being there.
         if k.touch { f.over = h.over; f.touch() }
         return
@@ -272,27 +273,37 @@ pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
         },
         .Ask(folio.foot.NAME) => foot_press(mut f, mut h, mut k, d.now),
         .Bar(i, what, _) if what == folio.bar.PATH || what == folio.bar.SEARCH => {
-            activate(mut f, i)
-            let (a, b) = f.halves[i].bar.fields
-            let again = d.now - h.clicked <= TWICE && (x - h.cx).abs() < 5.0 && h.path == "field"
-            if what == folio.bar.PATH {
-                let at = f.halves[i].bar.path.place(mut k, x - a.x, 14.0)
-                f.halves[i].bar.path.press(at, h.shift)
-                if again { f.halves[i].bar.path.pick_word() }
-            } else {
-                f.halves[i].bar.on = .Search
-                let at = f.halves[i].bar.search.place(mut k, x - b.x, 14.0)
-                f.halves[i].bar.search.press(at, h.shift)
-                if again { f.halves[i].bar.search.pick_word() }
-            }
-            h.path = "field"
-            h.clicked = d.now
-            h.cx = x
+            field_press(mut f, mut h, mut k, i, what, d.now)
             h.doing = .Marking
-            f.touch()
         },
         _ => {},
     }
+}
+/// Puts the cursor where the path or the search was pressed. Twice picks a word.
+priv fn field_press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, i: u64, what: u32, now: i64) needs { folio.sys.Sys } {
+    activate(mut f, i)
+    let (a, b) = f.halves[i].bar.fields
+    let again = now - h.clicked <= TWICE && (h.x - h.cx).abs() < (if h.finger >= 0 { 24.0 } else { 5.0 }) && h.path == "field"
+    if what == folio.bar.PATH {
+        let at = f.halves[i].bar.path.place(mut k, h.x - a.x, 14.0)
+        f.halves[i].bar.path.press(at, h.shift)
+        if again { f.halves[i].bar.path.pick_word() }
+    } else {
+        f.halves[i].bar.on = .Search
+        let at = f.halves[i].bar.search.place(mut k, h.x - b.x, 14.0)
+        f.halves[i].bar.search.press(at, h.shift)
+        if again { f.halves[i].bar.search.pick_word() }
+    }
+    h.path = "field"
+    h.clicked = now
+    h.cx = h.x
+    f.touch()
+}
+/// Touch mode: whether something belongs to the field that is written into, if any is. A finger
+/// anywhere else ends the typing; what was looked for stays.
+priv fn is_typed_into(f: folio.front.Front, o: folio.front.Over) -> bool {
+    if f.halves[f.active].bar.on == .Nothing { return true }
+    match o { .Bar(i, what, _) => i == f.active && (what == folio.bar.PATH || what == folio.bar.SEARCH || what == folio.bar.CANCEL), .Complete(_) | .Top(_, _) => true, _ => false }
 }
 
 pub fn release(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
@@ -341,7 +352,8 @@ pub fn cancel(mut f: folio.front.Front, mut h: Hand) {
 pub fn number(f: folio.front.Front) -> u64 { f.halves[f.active].pane.id }
 pub fn activate(mut f: folio.front.Front, i: u64) { if f.active != i { leave_bar(mut f); f.active = i; f.touch() } }
 /// The keyboard goes to the files. What was typed over them stays only if it still narrows them.
-pub fn to_files(mut f: folio.front.Front, mut d: folio.desk.Desk) { f.focus = .Files; leave_bar(mut f); f.touch() }
+/// On a phone that shows its places it stays with those.
+pub fn to_files(mut f: folio.front.Front, mut d: folio.desk.Desk) { f.focus = if f.places { .Side } else { .Files }; leave_bar(mut f); f.touch() }
 priv fn leave_bar(mut f: folio.front.Front) {
     let i = f.active
     let on = f.halves[i].bar.on
@@ -354,6 +366,7 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
     let now = f.under(h.x, h.y)
     if k.touch && h.finger >= 0 {
         match h.over {
+            .Bar(i, what, _) if what == folio.bar.PATH || what == folio.bar.SEARCH => { field_press(mut f, mut h, mut k, i, what, d.now); return },
             .File(i, w, row, false) => { activate(mut f, i); to_files(mut f, mut d); folio.picking.tap(mut f, mut d, i, w, row); return },
             .Empty(i, w) => { activate(mut f, i); to_files(mut f, mut d); folio.picking.tap_beside(mut f, mut d, i, w); return },
             _ => {},
@@ -393,10 +406,10 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
                 let crumbs = d.crumbs(k.words, f.halves[i].pane.path())
                 if n.to_u64() + 1 >= crumbs.len() { activate(mut f, i); edit_path(mut f, d) } else { let to = crumbs[n.to_u64()].path.clone(); f.halves[i].pane.navigate(mut d, to) }
             },
-            folio.bar.BACK if f.halves[i].pane.can_back() => { activate(mut f, i); to_files(mut f, mut d); f.halves[i].pane.back(mut d) },
+            folio.bar.BACK if f.halves[i].pane.can_back() || f.form == .Narrow => { activate(mut f, i); to_files(mut f, mut d); folio.drawer.back(mut f, mut d, i) },
             folio.bar.FORWARD if f.halves[i].pane.can_forward() => { activate(mut f, i); to_files(mut f, mut d); f.halves[i].pane.forward(mut d) },
             folio.bar.CLOSE => d.wants.push(.Do(number(f), .Unsplit)),
-            _ => {},
+            _ => bar_click(mut f, mut d, i, what),
         },
         .Banner(i, what, n) if now == h.over => match what {
             folio.front.DISMISS => { f.halves[i].pane.say(folio.words.nothing()) },
@@ -413,6 +426,8 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
             else { to_files(mut f, mut d); if what == folio.details.MAIN { if f.halves[i].details.press(f.halves[i].pane.id) is .Some(w) { d.wants.push(w) } } }
         },
         .Foot(what) if now == h.over => foot(mut f, mut d, what),
+        .Complete(n) if now == h.over => { let i = f.active; if n.to_u64() < f.halves[i].bar.fits.len() { let path = f.halves[i].bar.fits[n.to_u64()].clone(); f.halves[i].bar.path.put(path); f.touch() } },
+        .Shade if now == h.over => { folio.drawer.show(mut f, false); if f.sheet.open { f.sheet.go(false) }; f.touch() },
         .Act(i, what) if now == h.over => { activate(mut f, i); folio.picking.press_bar(mut f, mut d, i, what) },
         .Ask(what) if now == h.over => foot_click(mut f, mut d, what),
         .Side(what, n) if now == h.over || what == folio.side.ROW && row_under(now) == n.to_i64() => side_click(mut f, mut d, what, n.to_u64()),
@@ -423,6 +438,28 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
 
 /// The sidebar's row that something under the pointer is part of, or -1.
 priv fn row_under(o: folio.front.Over) -> i64 { match o { .Side(what, n) if what != 0 && what <= folio.side.EJECT => n.to_i64(), _ => -1 } }
+
+/// A button that only touch mode has in the bar.
+priv fn bar_click(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, what: u32) needs { folio.sys.Sys } {
+    if what == 0 || what == folio.bar.PATH || what == folio.bar.SEARCH { return }
+    activate(mut f, i)
+    f.touch()
+    match what {
+        folio.bar.SIDEBAR => { let on = !f.drawer.open; folio.drawer.show(mut f, on) },
+        folio.bar.UP => { to_files(mut f, mut d); f.halves[i].pane.up(mut d) },
+        folio.bar.BESIDE => edit_path(mut f, d),
+        folio.bar.LOOK_FOR => { f.focus = .Files; search(mut f, mut d) },
+        folio.bar.CANCEL => if f.halves[i].bar.searching(f.halves[i].pane.here.folder) { end_search(mut f, mut d) } else { to_files(mut f, mut d) },
+        folio.bar.VIEW => cycle(mut f, mut d),
+        folio.bar.HIDDEN => { let on = !f.halves[i].pane.here.folder.hidden; f.halves[i].pane.set_hidden(mut d, on) },
+        folio.bar.DETAILS => f.detailed = !f.detailed,
+        folio.bar.PICK => { to_files(mut f, mut d); folio.picking.pick(mut f, i, true) },
+        folio.bar.DONE => folio.picking.pick(mut f, i, false),
+        folio.bar.ALL => { f.halves[i].pane.here.folder.select_all(); f.halves[i].pane.version += 1 },
+        folio.bar.SORT | folio.bar.MORE | folio.bar.DOTS => d.wants.push(.Do(number(f), .BarMenu(what))),
+        _ => {},
+    }
+}
 
 /// A button under the sidebar.
 priv fn foot(mut f: folio.front.Front, mut d: folio.desk.Desk, what: u32) needs { folio.sys.Sys } {
@@ -454,11 +491,11 @@ pub fn zoom(mut f: folio.front.Front, mut d: folio.desk.Desk, half: u64, by: i64
 }
 
 priv fn side_click(mut f: folio.front.Front, mut d: folio.desk.Desk, what: u32, n: u64) needs { folio.sys.Sys } {
-    if what == folio.side.HOME { go(mut f, mut d, d.home.clone()); return }
+    if what == folio.side.HOME { go(mut f, mut d, d.home.clone()); folio.drawer.chosen(mut f); return }
     if n >= f.side.rows.len() { return }
     let r = f.side.rows[n].clone()
     match what {
-        folio.side.ROW => side_open(mut f, mut d, n),
+        folio.side.ROW => { side_open(mut f, mut d, n); folio.drawer.chosen(mut f, !r.volume.is_empty()) },
         folio.side.DISMISS => d.wants.push(.Do(number(f), if r.sort == .Pin { .Unpin(r.path.clone()) } else { .Forget { plugin: r.plugin.clone(), id: r.id.clone() } })),
         folio.side.EJECT => if r.volume.is_empty() { d.wants.push(.Do(number(f), .Release { path: r.path.clone(), identity: r.identity.clone() })) } else { side_open(mut f, mut d, n) },
         _ => {},
@@ -481,7 +518,7 @@ pub fn go(mut f: folio.front.Front, mut d: folio.desk.Desk, path: str) needs { f
 /// The buttons at a mouse's side go through the history of the pane under the pointer.
 pub fn thumb(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f64, y: f64, back: bool) needs { folio.sys.Sys } {
     points(mut f, mut h)
-    for i in 0..f.halves.len() { if f.halves[i].box.has(x, y) { if back { f.halves[i].pane.back(mut d) } else { f.halves[i].pane.forward(mut d) } } }
+    for i in 0..f.halves.len() { if f.halves[i].box.has(x, y) { if back { folio.drawer.back(mut f, mut d, i) } else { f.halves[i].pane.forward(mut d) } } }
 }
 
 /// The right button. Its menu opens once it's up again: opened before, the menu would take that
@@ -533,12 +570,13 @@ priv fn menu(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f
 // ---- scrolling
 
 priv fn under_finger(f: folio.front.Front, o: folio.front.Over) -> Rolls {
-    match o { .File(i, w, _, _) => .List(i, w), .Empty(i, w) => .List(i, w), .Slider(i, w) => .List(i, w), .Blank(i) => .Across(i), .Below(i) => .Across(i), .Side(_, _) => .Side, _ => .Nothing }
+    match o { .File(i, w, _, _) => .List(i, w), .Empty(i, w) => .List(i, w), .Slider(i, w) => .List(i, w), .Blank(i) => .Across(i), .Below(i) => .Across(i), .Side(_, _) => .Side, .Complete(_) => .Completions, _ => .Nothing }
 }
 /// Stops what moves. Answers whether it did.
 priv fn stop(mut f: folio.front.Front, r: Rolls) -> bool {
     match r {
         .Side => { let on = f.side.scroll.is_moving(); f.side.scroll.stop(); on },
+        .Completions => { let i = f.active; let on = f.halves[i].bar.list.is_moving(); f.halves[i].bar.list.stop(); on },
         .List(i, w) => {
             let on = f.column(i, w).scroll.is_moving() || f.halves[i].pane.across.is_moving()
             f.halves[i].pane.across.stop()
@@ -551,6 +589,7 @@ priv fn stop(mut f: folio.front.Front, r: Rolls) -> bool {
 priv fn roll(mut f: folio.front.Front, r: Rolls, by: f64, at: u32) {
     match r {
         .Side => f.side.scroll.drag(by, at),
+        .Completions => { let i = f.active; f.halves[i].bar.list.drag(by, at) },
         .Across(i) => f.halves[i].pane.across.drag(by, at),
         .List(i, w) => match w {
             .Here => f.halves[i].pane.here.scroll.drag(by, at),
@@ -563,6 +602,7 @@ priv fn roll(mut f: folio.front.Front, r: Rolls, by: f64, at: u32) {
 priv fn let_go(mut f: folio.front.Front, r: Rolls, at: u32, now: f64) {
     match r {
         .Side => f.side.scroll.let_go(at, now),
+        .Completions => { let i = f.active; f.halves[i].bar.list.let_go(at, now) },
         .Across(i) => f.halves[i].pane.across.let_go(at, now),
         .List(i, w) => match w {
             .Here => f.halves[i].pane.here.scroll.let_go(at, now),
@@ -598,6 +638,7 @@ pub fn scroll(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: 
         if clicks_y != 0 {
             match down {
                 .Side => { let _ = f.side.scroll.wheel(clicks_y, seen) },
+                .Completions => { let i = f.active; let _ = f.halves[i].bar.list.wheel(clicks_y, seen) },
                 .List(i, w) => match w {
                     .Here => { let _ = f.halves[i].pane.here.scroll.wheel(clicks_y, seen) },
                     .Inside => { let _ = f.halves[i].pane.inside.scroll.wheel(clicks_y, seen) },
@@ -663,7 +704,7 @@ pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, m
 }
 pub fn touch_up(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk, id: i32, at: u32, seen: f64) needs { folio.sys.Sys } {
     if id != h.finger { return }
-    if h.doing == .Rolling { let_go(mut f, h.rolls, at, seen); h.doing = .Nothing } else { release(mut f, mut h, mut k, mut d); f.over = .Nothing }
+    if h.doing == .Rolling { let_go(mut f, h.rolls, at, seen); h.doing = .Nothing } else { release(mut f, mut h, mut k, mut d); f.over = .Nothing; if k.touch { f.touch() } }
     h.finger = -1
 }
 
@@ -675,6 +716,7 @@ pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: foli
     on = f.sheet.tick(seen) || on
     on = folio.lifted.tick(mut f, mut d, seen) || on
     for i in 0..f.halves.len() {
+        on = f.halves[i].bar.list.tick(seen) || on
         on = f.halves[i].pane.across.tick(seen) || on
         on = f.halves[i].pane.here.scroll.tick(seen) || on
         on = f.halves[i].pane.inside.scroll.tick(seen) || on
@@ -696,6 +738,7 @@ pub fn due(h: Hand) -> i64 { if h.finger >= 0 && rests(h) { h.since + REST } els
 
 /// Begins to write a path.
 pub fn edit_path(mut f: folio.front.Front, d: folio.desk.Desk) {
+    folio.drawer.show(mut f, false)
     let i = f.active
     let folder = f.halves[i].pane.here.folder
     f.halves[i].bar.due = 0
@@ -706,6 +749,7 @@ pub fn edit_path(mut f: folio.front.Front, d: folio.desk.Desk) {
 }
 /// Looks for something here and below.
 pub fn search(mut f: folio.front.Front, mut d: folio.desk.Desk) {
+    folio.drawer.show(mut f, false)
     let i = f.active
     let narrow = f.halves[i].pane.here.folder.narrow.clone()
     f.halves[i].bar.narrowing = false
@@ -752,6 +796,7 @@ pub fn looked(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64) {
 }
 /// Another folder is shown: what narrowed the last one is over.
 pub fn moved_on(mut f: folio.front.Front, i: u64) {
+    if i == f.active { folio.drawer.moved_on(mut f) }
     let pending = f.halves[i].bar.due != 0
     f.halves[i].bar.due = 0
     f.halves[i].band = .None
@@ -892,6 +937,7 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
     let bare = !s.ctrl && !s.other && !s.logo
 
     // Keys for the whole window.
+    if sym == folio.keys.ESCAPE && f.drawer.open { folio.drawer.show(mut f, false); return }
     if !typing && s.text == '?' && !s.ctrl && !s.other { d.wants.push(.Do(me, .Help)); return }
     if s.ctrl && s.other && sym == 'n' && !typing { d.wants.push(.Do(me, .Split)); return }
     if s.ctrl && !s.other && sym == 'w' && f.halves.len() > 1 { d.wants.push(.Do(me, .Unsplit)); return }
@@ -922,13 +968,13 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
     if s.other && !s.ctrl {
         match sym {
             'd' => { edit_path(mut f, d); return },
-            folio.keys.LEFT => { f.halves[i].pane.back(mut d); return },
+            folio.keys.LEFT => { folio.drawer.back(mut f, mut d, i); return },
             folio.keys.RIGHT => { f.halves[i].pane.forward(mut d); return },
             folio.keys.HOME => { let home = d.home.clone(); f.halves[i].pane.navigate(mut d, home); return },
             _ => {},
         }
     }
-    if sym == folio.keys.XF_BACK { f.halves[i].pane.back(mut d); return }
+    if sym == folio.keys.XF_BACK { folio.drawer.back(mut f, mut d, i); return }
     if sym == folio.keys.XF_FORWARD { f.halves[i].pane.forward(mut d); return }
     if sym == folio.keys.F5 && bare || sym == folio.keys.XF_REFRESH { f.halves[i].pane.here.folder.reload(d.now); d.wants.push(.Do(me, .Refresh)); return }
     if typing { return }
@@ -978,7 +1024,8 @@ priv fn move_keyboard(mut f: folio.front.Front, mut d: folio.desk.Desk, step: i6
     let here = if f.focus == .Side { 0 } else if f.focus == .Chooser { count + 1 } else { (stops.find_index({ s => s == (f.active, f.focus == .Details) }) ?? 0).to_i64() + 1 }
     let next = (here + step).rem_floor(count + (if f.chooser { 2 } else { 1 }))
     if next > count { to_foot(mut f); return }
-    if next == 0 { let row = f.side.active(f.halves[f.active].pane.path()); f.side.go(row, f.view_of_side); f.focus = .Side; f.touch() }
+    if f.focus == .Side { folio.drawer.chosen(mut f) }
+    if next == 0 { folio.drawer.show(mut f, true); let row = f.side.active(f.halves[f.active].pane.path()); f.side.go(row, f.view_of_side); f.focus = .Side; f.touch() }
     else {
         let (i, details) = stops[(next - 1).to_u64()]
         activate(mut f, i)
@@ -999,10 +1046,10 @@ priv fn side_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyb
         folio.keys.UP => f.side.go(at - 1, view),
         folio.keys.DOWN => f.side.go(at + 1, view),
         // The keyboard goes along to the files; a click leaves it where it is.
-        folio.keys.RETURN => if some { side_open(mut f, mut d, at.to_u64()); to_files(mut f, mut d) },
-        folio.keys.RIGHT if !f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()); to_files(mut f, mut d) },
-        folio.keys.LEFT if f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()); to_files(mut f, mut d) },
-        folio.keys.ESCAPE => to_files(mut f, mut d),
+        folio.keys.RETURN => if some { side_open(mut f, mut d, at.to_u64()); folio.drawer.chosen(mut f, !f.side.rows[at.to_u64()].volume.is_empty()); to_files(mut f, mut d) },
+        folio.keys.RIGHT if !f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()); folio.drawer.chosen(mut f, !f.side.rows[at.to_u64()].volume.is_empty()); to_files(mut f, mut d) },
+        folio.keys.LEFT if f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()); folio.drawer.chosen(mut f, !f.side.rows[at.to_u64()].volume.is_empty()); to_files(mut f, mut d) },
+        folio.keys.ESCAPE => { folio.drawer.show(mut f, false); to_files(mut f, mut d) },
         folio.keys.DELETE => if some { let r = f.side.rows[at.to_u64()].clone(); if r.sort == .Pin { d.wants.push(.Do(number(f), .Unpin(r.path.clone()))) } else if r.forgettable { d.wants.push(.Do(number(f), .Forget { plugin: r.plugin.clone(), id: r.id.clone() })) } },
         _ => {},
     }

@@ -239,6 +239,9 @@ test "what a drive can be formatted as is offered in the dialog that is open alr
 test "a half that closes under the pointer leaves nothing of it" {
     provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
         let s = stage()
+        // There is no room for two halves in touch mode, which the stage's touchscreen brings.
+        s.app.kit.touch = false
+        s.app.wins[0].front.form = .Wide
         for held in [false, true] {
             let pane = s.app.wins[0].front.halves[0].pane.id
             s.app.act(pane, .Split)

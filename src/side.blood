@@ -76,7 +76,8 @@ pub fn Side.active(s: Side, path: str) -> i64 {
 /// Whether there is a menu for a row.
 pub fn Row.has_menu(r: Row) -> bool { r.sort == .Home || r.sort == .Pin || r.sort == .Drive || r.sort == .View && r.icon == "recent" }
 
-pub struct Look { pub path: str, pub home: str, pub hover: (u32, u32), pub keyed: bool, pub now: i64 = 0 }
+/// `full` where it has a phone's screen to itself.
+pub struct Look { pub path: str, pub home: str, pub hover: (u32, u32), pub keyed: bool, pub now: i64 = 0, pub full: bool = false }
 
 pub fn Side.draw(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, wide: f64, look: Look) needs { folio.sys.Sys } {
     let t = k.theme.clone()
@@ -92,7 +93,8 @@ pub fn Side.draw(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, wi
     let home = k.side(folio.scene.box(26.0, y, w - 14.0, line), whole)
     let color = if look.path == look.home { t.accent } else if look.hover.0 == HOME { t.ink } else { t.second }
     let _ = k.ink.label(mut l, home, std.text.upper(k.tr("Home")), folio.ink.Style { size: label.size, color, spacing: 1.3 }, k.near())
-    l.hit(l.area(folio.scene.box(home.x, y - 6.0, home.w, line + 12.0)), HOME)
+    let margin = if k.touch { 14.0 } else { 6.0 }
+    l.hit(l.area(folio.scene.box(home.x, y - margin, home.w, line + 2.0 * margin)), HOME)
     y += line + 6.0 + 1.0
     let title = "Home"
     let pins = false
@@ -104,7 +106,7 @@ pub fn Side.draw(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, wi
         if s.dragging && !marked && (end || s.rows[i].sort != .Home && s.rows[i].sort != .Pin) {
             marked = true
             if !pins { y = heading(mut l, mut k, y, k.tr("Pinned"), w, whole, label) }
-            let b = folio.scene.box(12.0, y, w, std.num.max(34.0, k.at(28.0)))
+            let b = folio.scene.box(12.0, y, w, high_of(k, false))
             l.part()
             l.round(mut k.ink.masks, l.area(b), radius, folio.theme.over(t.ground, t.accent, if s.drop_pin { 0.22 } else { 0.08 }), (if s.drop_pin { 2 } else { 1 }) * l.hair(), t.accent)
             l.lift()
@@ -117,7 +119,7 @@ pub fn Side.draw(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, wi
             title = s.rows[i].title.clone()
             y = heading(mut l, mut k, y, title, w, whole, label)
         }
-        let high = if s.rows[i].detail.is_empty() { std.num.max(34.0, k.at(28.0)) } else { std.num.max(44.0, k.at(40.0)) }
+        let high = high_of(k, !s.rows[i].detail.is_empty())
         s.spots.push((y, high))
         s.row(mut l, mut k, i, folio.scene.box(12.0, y, w, high), whole, s.rows[i].is_lit(look.path, place), look, radius)
         y += high + 1.0
@@ -125,6 +127,7 @@ pub fn Side.draw(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, wi
     s.tall = y + 28.0
     l.end()
 }
+priv fn high_of(k: folio.kit.Kit, detailed: bool) -> f64 { if k.touch { k.at(44.0) } else if detailed { std.num.max(44.0, k.at(40.0)) } else { std.num.max(34.0, k.at(28.0)) } }
 priv fn heading(mut l: folio.scene.Layer, mut k: folio.kit.Kit, y: f64, text: str, w: f64, whole: folio.scene.Box, st: folio.ink.Style) -> f64 needs { folio.sys.Sys } {
     let line = k.ink.line_height(st.size)
     l.part()
@@ -138,9 +141,11 @@ priv fn Side.row(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i:
     let n = i.to_i64()
     let keyed = look.keyed && s.cursor == n
     let hover = look.hover.0 != 0 && look.hover.0 <= EJECT && look.hover.1.to_i64() == n
+    // A finger leaves its mark while it presses; what buttons do is in the menu it gets by resting.
+    let aimed = keyed || hover && !k.touch
     let lit = s.drop == n
     l.part()
-    let ground = if active || lit { folio.theme.over(t.ground, t.accent, 0.16) } else if hover { folio.theme.over(t.ground, t.ink, 0.06) } else { 0 }
+    let ground = if active || lit { folio.theme.over(t.ground, t.accent, 0.16) } else if hover { folio.theme.over(t.ground, t.ink, if k.touch { 0.10 } else { 0.06 }) } else { 0 }
     let line = if lit { 2 * l.hair() } else if keyed { l.hair() } else { 0 }
     if ground != 0 || line != 0 { l.round(mut k.ink.masks, l.area(b), radius, if ground == 0 { t.ground } else { ground }, line, if line == 0 { 0 } else { t.accent }) }
     if line != 0 { l.lift() }
@@ -153,7 +158,7 @@ priv fn Side.row(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i:
     let left = b.x + 14.0
     let sign = k.side(folio.scene.box(left, b.y, size, b.h), whole)
     let button = k.at(28.0)
-    let lets_go = r.sort == .Drive && !r.spins && (!r.volume.is_empty() || !r.release.is_empty()) && (hover || keyed)
+    let lets_go = r.sort == .Drive && !r.spins && (!r.volume.is_empty() || !r.release.is_empty()) && aimed
     if r.spins { folio.controls.spinner(mut l, mut k, sign, t.ink, look.now) }
     else if lets_go {
         let own = sign.middle(button, button)
@@ -162,11 +167,15 @@ priv fn Side.row(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i:
     } else if !r.icon.is_empty() { k.icon(mut l, folio.icon.named(r.icon), sign, size, if dim { folio.theme.over(base, ink, 0.65) } else { ink }) }
     let right = b.x + b.w - 14.0
     let leaves = r.sort == .Pin || r.forgettable
-    if leaves && (hover || keyed) {
+    if leaves && aimed {
         let own = k.side(folio.scene.box(b.x + b.w - button, b.y + ((b.h - button) / 2.0).floor(), button, button), whole)
         folio.controls.icon_button(mut l, mut k, own, .Close, 18.0, folio.controls.State { hover: look.hover.0 == DISMISS, under: base })
         l.hit(l.area(own), DISMISS, i.to_u32())
         right = b.x + b.w - button - 6.0
+    } else if look.full {
+        let size = k.at(12.0)
+        k.icon(mut l, k.onward(), k.side(folio.scene.box(right - size, b.y, size, b.h), whole), size, t.second)
+        right -= size + 14.0
     }
     let x = left + size + 14.0
     if !r.status.is_empty() {

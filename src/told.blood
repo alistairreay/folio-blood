@@ -21,7 +21,7 @@ pub fn front(f: folio.front.Front, k: folio.kit.Kit) -> Vec<folio.access.Thing> 
     // A question or the list of keys has everything to itself, and an open menu the keyboard.
     let shut = f.pop.dialog.is_some() || f.pop.help
     let free = !f.pop.is_open()
-    let l = f.scene.layers[folio.front.SIDE]
+    let l = f.scene.layers[f.side_layer()]
     if l.shown { for h in l.hits {
         let b = place(l, h)
         match h.what {
@@ -32,8 +32,10 @@ pub fn front(f: folio.front.Front, k: folio.kit.Kit) -> Vec<folio.access.Thing> 
             _ => {},
         }
     } }
-    let l = f.scene.layers[folio.front.FOOT]
-    if l.shown { for h in l.hits { out.push(button("foot_${h.what}", folio.tips.words(f, w, .Foot(h.what)), place(l, h), shut)) } }
+    // On a phone the places are all there is.
+    if f.places { pop(f.pop, w, f.scene, folio.front.TOP, mut out); return out }
+    let l = f.scene.layers[f.foot_layer()]
+    if l.shown { for h in l.hits { if h.what != 0 { out.push(button("foot_${h.what}", folio.tips.words(f, w, .Foot(h.what)), place(l, h), shut)) } } }
     for i in 0..f.halves.len() {
         let l = f.scene.layers[folio.front.layer(i, folio.front.FRAME)]
         if l.shown { for h in l.hits { bar(f, w, i, h, place(l, h), shut, free, mut out) } }
@@ -46,6 +48,8 @@ pub fn front(f: folio.front.Front, k: folio.kit.Kit) -> Vec<folio.access.Thing> 
         let l = f.scene.layers[folio.front.acts(i)]
         if l.shown { for h in l.hits { out.push(button("act_${i}_${h.what}", w.tr(folio.picking.word(f, i, h.what)), place(l, h), shut || folio.picking.is_off(f, i, h.what))) } }
     }
+    let l = f.scene.layers[folio.front.COMPLETE]
+    if l.shown { for h in l.hits { if h.which.to_u64() < f.halves[f.active].bar.fits.len() { out.push(button("complete_${h.which}", f.halves[f.active].bar.fits[h.which.to_u64()], place(l, h), shut)) } } }
     let l = f.scene.layers[folio.front.ASK]
     if f.chooser && l.shown { for h in l.hits {
         match h.what {
@@ -73,12 +77,16 @@ priv fn bar(f: folio.front.Front, w: folio.words.Words, i: u64, h: folio.scene.H
     }
     let on = free && f.active == i
     match h.what {
-        folio.bar.BACK => out.push(button("back_$i", w.tr("Back"), b, shut || !half.pane.can_back())),
+        folio.bar.BACK => out.push(button("back_$i", w.tr("Back"), b, shut || !half.pane.can_back() && f.form != .Narrow)),
         folio.bar.FORWARD => out.push(button("forward_$i", w.tr("Forward"), b, shut || !half.pane.can_forward())),
         folio.bar.CLOSE => out.push(button("close_$i", w.tr("Close this pane"), b, shut)),
         folio.bar.PATH => out.push(field("path_$i", "", w.tr("A folder, or a server's address like sftp://host/"), half.bar.path, b, on && half.bar.on == .Path, shut)),
         folio.bar.SEARCH => out.push(field("search_$i", w.tr("Search"), "", half.bar.search, b, on && half.bar.on == .Search, shut)),
-        _ => {},
+        folio.bar.PICK => out.push(button("select_$i", w.tr("Select"), b, shut)),
+        folio.bar.CANCEL => out.push(button("cancel_$i", w.tr("Cancel"), b, shut)),
+        folio.bar.ALL => out.push(button("all_$i", w.tr("Select All"), b, shut)),
+        folio.bar.DONE => out.push(button("done_$i", w.tr("Done"), b, shut)),
+        _ => { let name = folio.tips.words(f, w, .Bar(i, h.what, h.which)); if !name.is_empty() { out.push(button("bar_${h.what}_$i", name, b, shut)) } },
     }
 }
 

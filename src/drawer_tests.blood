@@ -1,0 +1,308 @@
+/// Touch mode's three layouts, the sidebar over the files, and the bar with its buttons, after the
+/// tests of the Folio with touch mode.
+namespace folio.ui_tests
+
+/// A window with a touchscreen, of that size.
+priv fn touched(at: str, wide: f64, high: f64, path: str = "", mode: folio.pane.Mode = .List) -> Win needs { folio.sys.Sys } {
+    let w = shows(at, mode, path)
+    w.wide = wide
+    w.high = high
+    w.kit.touch = true
+    w.side("Documents Downloads Pictures")
+    w.settle()
+    w
+}
+priv fn Win.finger(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } { w.desk.now += 1000; folio.hand.press(mut w.front, mut w.hand, mut w.kit, mut w.desk, p.0, p.1, 1); w.settle() }
+priv fn Win.goes(mut w: Win, x: f64, y: f64) needs { folio.sys.Sys } { w.desk.now += 16; folio.hand.touch_move(mut w.front, mut w.hand, mut w.kit, mut w.desk, 1, x, y, w.desk.now.to_u32()); w.settle() }
+priv fn Win.lifts(mut w: Win) needs { folio.sys.Sys } { folio.hand.touch_up(mut w.front, mut w.hand, mut w.kit, mut w.desk, 1, w.desk.now.to_u32(), w.desk.now.to_f64()); w.settle() }
+/// Lets what slides come to rest.
+priv fn Win.rests(mut w: Win) needs { folio.sys.Sys } { while folio.hand.tick(mut w.front, mut w.hand, w.kit, mut w.desk, w.desk.now.to_f64()) { w.desk.now += 16 }; w.settle() }
+priv fn Win.poke(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } { w.finger(p); w.lifts(); w.rests() }
+priv fn Win.poke_on(mut w: Win, over: folio.front.Over) needs { folio.sys.Sys } { let p = w.on(over); w.poke(p) }
+priv fn Win.button(mut w: Win, what: u32) needs { folio.sys.Sys } { w.poke_on(.Bar(0, what, 0)) }
+priv fn Win.place(mut w: Win, name: str) needs { folio.sys.Sys } {
+    for i in 0..w.front.side.rows.len() { if w.front.side.rows[i].name == name { w.poke_on(.Side(folio.side.ROW, i.to_u32())); return } }
+    assert name == "in the sidebar"
+}
+priv fn Win.swipe(mut w: Win, from: (f64, f64), to: (f64, f64)) needs { folio.sys.Sys } {
+    w.finger(from)
+    for i in 1..=8 { let part = i.to_f64() / 8.0; w.goes(from.0 + (to.0 - from.0) * part, from.1 + (to.1 - from.1) * part) }
+    w.lifts()
+    w.rests()
+}
+priv fn Win.resize(mut w: Win, wide: f64, high: f64) needs { folio.sys.Sys } { w.wide = wide; w.high = high; w.settle() }
+/// Whether a button is in the bar, and big enough for a finger.
+priv fn Win.has(w: Win, what: u32) -> bool {
+    let b = w.front.box_of(.Bar(0, what, 0))
+    assert b.w == 0.0 || b.w >= 44.0 && b.h == 44.0 || what == folio.bar.DOTS || what == folio.bar.BESIDE
+    b.w > 0.0
+}
+priv fn Win.typed(mut w: Win, text: str) needs { folio.sys.Sys } { folio.hand.type_text(mut w.front, mut w.desk, text); w.settle() }
+
+const PLACES: [str; 6] = ["Documents/a.txt", "Documents/board.txt", "Downloads/", "Pictures/Lisbon/Alfama/arch.png", "Pictures/b.png", "z.txt"]
+
+test "the window is laid out by its width" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made(PLACES), 1024.0, 768.0, "Pictures/Lisbon")
+        assert w.front.form == .Wide && !w.has(folio.bar.SIDEBAR) && w.has(folio.bar.FORWARD) && w.has(folio.bar.HIDDEN) && w.has(folio.bar.DETAILS) && w.has(folio.bar.PICK) && !w.has(folio.bar.VIEW) && !w.has(folio.bar.MORE)
+        assert w.front.box_of(.Foot(folio.front.SORT)).h == 44.0 && w.front.box_of(.Side(folio.side.ROW, 0)).h == 44.0
+
+        // Upright, the sidebar comes over the files, and goes when a place is opened.
+        w.resize(768.0, 1024.0)
+        assert w.front.form == .Medium && !w.front.shows_side() && w.has(folio.bar.SIDEBAR) && !w.has(folio.bar.FORWARD) && w.has(folio.bar.VIEW) && w.has(folio.bar.SORT) && !w.has(folio.bar.DETAILS)
+        w.button(folio.bar.SIDEBAR)
+        assert w.front.drawer.open && w.front.drawer.at == 1.0 && w.front.side_area().w == 260.0 && w.front.over == .Nothing
+        assert w.front.under(100.0, 700.0) == .Side(0, 0) && w.front.under(20.0, 1010.0) == .Foot(0) && w.front.under(400.0, 500.0) == .Shade
+        w.place("Downloads")
+        assert w.here() == "Downloads" && !w.front.drawer.open && !w.front.shows_side()
+
+        // A tap beside it puts it away, and so do its button and Escape.
+        w.button(folio.bar.SIDEBAR)
+        w.poke((500.0, 600.0))
+        assert !w.front.shows_side() && w.here() == "Downloads"
+        w.button(folio.bar.SIDEBAR)
+        w.button(folio.bar.SIDEBAR)
+        assert !w.front.shows_side()
+        w.button(folio.bar.SIDEBAR)
+        w.keys("Escape")
+        w.rests()
+        assert !w.front.shows_side()
+
+        // A phone: Back from the first folder is the places.
+        w.resize(375.0, 667.0)
+        assert w.front.form == .Narrow && !w.front.places && w.has(folio.bar.MORE) && !w.has(folio.bar.HIDDEN) && !w.has(folio.bar.PICK)
+        w.button(folio.bar.BACK)
+        assert w.here() == "Pictures/Lisbon" && !w.front.places
+        w.button(folio.bar.BACK)
+        assert w.front.places && w.front.side_area().w == 375.0 && w.front.box_of(.Foot(folio.front.HELP)).w == 0.0 && w.front.under(200.0, 30.0) == .Side(0, 0)
+        w.place("Documents")
+        assert w.here() == "Documents" && !w.front.places
+        w.button(folio.bar.BACK)
+        assert w.front.places && w.here() == "Documents"
+        // Wide again, everything is back.
+        w.resize(1024.0, 768.0)
+        assert !w.front.places && w.front.shows_side() && w.has(folio.bar.FORWARD)
+        w.gone()
+    }
+}
+
+test "a phone at home begins with the places" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made(PLACES), 400.0, 800.0)
+        assert w.front.places && w.front.focus == .Side
+        // The home itself is behind the heading, and Back leads out of it.
+        w.poke_on(.Side(folio.side.HOME, 0))
+        assert !w.front.places && w.here() == "~"
+        w.button(folio.bar.BACK)
+        assert w.front.places
+        // Further in, Back goes as far as the place that was opened.
+        w.place("Pictures")
+        w.front.halves[0].pane.navigate(mut w.desk, "${w.at}/Pictures/Lisbon")
+        w.settle()
+        w.keys("Alt+Left")
+        assert w.here() == "Pictures" && !w.front.places
+        w.keys("Alt+Left")
+        assert w.front.places
+        w.keys("Alt+Left")
+        assert w.front.places && w.here() == "Pictures"
+        w.gone()
+    }
+}
+
+test "the sidebar follows a finger from the edge" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made(PLACES), 768.0, 1024.0, "Pictures")
+        w.swipe((6.0, 500.0), (220.0, 505.0))
+        assert w.front.drawer.open && w.front.drawer.at == 1.0
+        w.swipe((200.0, 700.0), (20.0, 705.0))
+        assert !w.front.drawer.open && !w.front.shows_side()
+        // Not far enough, it goes back to where it was.
+        w.swipe((6.0, 500.0), (80.0, 500.0))
+        assert !w.front.drawer.open && !w.front.shows_side()
+        w.swipe((6.0, 500.0), (90.0, 500.0))
+        assert w.front.drawer.open
+        w.swipe((200.0, 700.0), (130.0, 700.0))
+        assert w.front.drawer.open && w.front.drawer.at == 1.0
+        w.poke((700.0, 500.0))
+        // From elsewhere, or up and down, it is the files that move.
+        w.swipe((60.0, 500.0), (300.0, 500.0))
+        w.swipe((6.0, 500.0), (10.0, 300.0))
+        assert !w.front.shows_side()
+
+        // Only layers move while it slides: nothing is drawn again.
+        w.finger((6.0, 500.0))
+        w.goes(40.0, 500.0)
+        let drawn: Vec<u32> = []
+        for l in w.front.scene.layers { drawn.push(l.version) }
+        let x = w.front.scene.layers[folio.front.DRAWER].at.x
+        w.goes(100.0, 500.0)
+        assert w.front.scene.layers[folio.front.DRAWER].at.x == x + 60 && w.front.scene.layers[folio.front.DRAWER_FOOT].at.x == x + 60 && w.front.scene.layers[folio.front.SHADE].fade == (94.0f64 / 260.0 * 256.0).to_u32()
+        for n in 0..drawn.len() { assert w.front.scene.layers[n].version == drawn[n] }
+        // What is on its way out doesn't take the next touch.
+        w.lifts()
+        w.rests()
+        w.finger((500.0, 500.0))
+        w.lifts()
+        assert w.front.shows_side() && !w.front.drawer.open && w.front.under(100.0, 400.0) is .Empty(_, _) | .File(_, _, _, _)
+        w.rests()
+        assert !w.front.shows_side()
+
+        // Read from the right, it lives there.
+        w.kit.words.mirrored = true
+        w.front.renew()
+        w.settle()
+        w.swipe((762.0, 500.0), (500.0, 500.0))
+        assert w.front.drawer.open && w.front.side_area().x == 508.0
+        w.swipe((600.0, 500.0), (760.0, 500.0))
+        assert !w.front.drawer.open
+        w.gone()
+    }
+}
+
+test "the keyboard reaches the sidebar in every layout" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made(PLACES), 768.0, 1024.0, "Pictures")
+        w.keys("Tab")
+        assert w.front.focus == .Side && w.front.drawer.open
+        w.keys("Tab")
+        w.rests()
+        assert w.front.focus == .Files && !w.front.shows_side()
+        w.keys("Tab Up Up Return")
+        w.rests()
+        assert w.here() == "Documents" && w.front.focus == .Files && !w.front.shows_side()
+        w.resize(400.0, 800.0)
+        w.keys("Tab")
+        assert w.front.places && w.front.focus == .Side
+        w.keys("Down Return")
+        assert w.here() == "Downloads" && !w.front.places && w.front.focus == .Files
+        // Searching is about files, so these come to be seen.
+        w.keys("Tab /")
+        assert !w.front.places && w.front.halves[0].bar.on == .Search
+        w.gone()
+    }
+}
+
+test "a split goes where there is no room for it" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made(PLACES), 1300.0, 768.0, "Pictures")
+        w.front.split(mut w.desk)
+        w.front.halves[1].pane.navigate(mut w.desk, w.at)
+        w.settle()
+        assert w.deeds.is_empty() && !w.has(folio.bar.DETAILS)
+        w.resize(768.0, 1024.0)
+        assert w.deeds.len() == 1 && w.deeds[0] is .Unsplit
+        w.gone()
+    }
+}
+
+test "crumbs that don't fit are behind the dots" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made(["1/2/3/4/5/6/7/8/9/", "1/a name that is longer than the whole bar of a phone/"]), 1024.0, 768.0, "1/2/3/4/5/6/7/8/9")
+        assert !w.has(folio.bar.DOTS) && w.front.halves[0].bar.crumbs == 10
+        w.resize(400.0, 800.0)
+        assert w.has(folio.bar.DOTS) && w.front.halves[0].bar.gap.0 == 1
+        w.button(folio.bar.DOTS)
+        assert w.deeds.len() == 1 && w.deeds[0] is .BarMenu(folio.bar.DOTS)
+        // Those that are left keep their numbers.
+        let from = w.front.halves[0].bar.gap.1.to_u32()
+        w.poke_on(.Bar(0, folio.bar.CRUMB, from))
+        assert w.here() == "1/2/3/4/5/6/7/8/9"[0..from.to_u64() * 2 - 1]
+        // However long the last one is, the others stay in reach.
+        w.front.halves[0].pane.navigate(mut w.desk, "${w.at}/1/a name that is longer than the whole bar of a phone")
+        w.settle()
+        assert w.front.halves[0].bar.shift == 0.0 && w.has(folio.bar.DOTS) && w.front.box_of(.Bar(0, folio.bar.CRUMB, 2)).w > 44.0
+        w.gone()
+    }
+}
+
+test "a path is written and completed by taps" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made(PLACES), 1024.0, 768.0, "Pictures")
+        w.button(folio.bar.BESIDE)
+        assert w.front.halves[0].bar.on == .Path && w.has(folio.bar.CANCEL) && !w.has(folio.bar.BACK) && !w.has(folio.bar.PICK)
+        w.typed("~/Do")
+        assert w.front.halves[0].bar.fits == ["~/Documents/", "~/Downloads/"]
+        assert w.front.box_of(.Complete(1)).h == 44.0
+        w.poke_on(.Complete(1))
+        assert w.front.halves[0].bar.on == .Path && w.front.halves[0].bar.path.text == "~/Downloads/"
+        w.keys("Return")
+        assert w.here() == "Downloads" && w.front.halves[0].bar.on == .Nothing
+
+        // A finger anywhere else is done typing, and still does what it does there.
+        w.button(folio.bar.BESIDE)
+        w.poke((450.0, 500.0))
+        assert w.front.halves[0].bar.on == .Nothing && w.here() == "Downloads"
+        w.button(folio.bar.BESIDE)
+        w.button(folio.bar.CANCEL)
+        assert w.front.halves[0].bar.on == .Nothing
+        // The field itself keeps it.
+        w.button(folio.bar.BESIDE)
+        w.button(folio.bar.PATH)
+        assert w.front.halves[0].bar.on == .Path && w.front.halves[0].bar.path.chosen().is_empty()
+        w.gone()
+    }
+}
+
+test "what was searched for stays when the typing ends" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made(PLACES), 1024.0, 768.0)
+        w.button(folio.bar.LOOK_FOR)
+        w.typed("arch")
+        w.desk.now += 200
+        folio.hand.looked(mut w.front, mut w.desk, 0)
+        w.settle()
+        assert w.folder().count() == 1 && !w.has(folio.bar.PICK) && w.has(folio.bar.CANCEL)
+        w.poke((450.0, 500.0))
+        assert w.front.halves[0].bar.on == .Nothing && w.folder().query == "arch" && w.has(folio.bar.PICK) && w.has(folio.bar.CANCEL) && !w.has(folio.bar.UP) && !w.has(folio.bar.LOOK_FOR)
+        w.button(folio.bar.CANCEL)
+        assert w.folder().query.is_empty() && !w.has(folio.bar.CANCEL) && w.has(folio.bar.LOOK_FOR)
+        w.gone()
+    }
+}
+
+test "the buttons in the bar do what keys do" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made([".hidden", "Pictures/Lisbon/a.png", "b"]), 768.0, 1024.0, "Pictures/Lisbon")
+        w.button(folio.bar.UP)
+        assert w.here() == "Pictures"
+        w.button(folio.bar.BACK)
+        assert w.here() == "Pictures/Lisbon"
+        w.button(folio.bar.UP)
+        w.button(folio.bar.UP)
+        w.button(folio.bar.HIDDEN)
+        assert w.here() == "~" && w.folder().hidden
+        w.button(folio.bar.VIEW)
+        assert w.pane().mode == .Grid
+        w.button(folio.bar.SORT)
+        assert w.deeds.len() == 1 && w.deeds[0] is .BarMenu(folio.bar.SORT)
+        w.button(folio.bar.PICK)
+        assert w.front.halves[0].picking && w.has(folio.bar.DONE) && w.has(folio.bar.ALL) && !w.has(folio.bar.SIDEBAR) && !w.has(folio.bar.VIEW)
+        w.button(folio.bar.ALL)
+        assert w.folder().selected == w.folder().count()
+        w.button(folio.bar.DONE)
+        assert !w.front.halves[0].picking
+        w.front.halves[0].pane.navigate(mut w.desk, "/")
+        w.settle()
+        assert !w.has(folio.bar.UP)
+        w.gone()
+    }
+}
+
+test "a finger on a place that rests gets its menu, and no buttons" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touched(made(PLACES), 1024.0, 768.0)
+        let p = w.on(.Side(folio.side.ROW, 1))
+        w.finger(p)
+        assert w.front.over == .Side(folio.side.ROW, 1) && w.front.box_of(.Side(folio.side.DISMISS, 1)).w == 0.0
+        w.desk.now += 600
+        let _ = folio.hand.tick(mut w.front, mut w.hand, w.kit, mut w.desk, w.desk.now.to_f64())
+        w.settle()
+        assert w.deeds.len() == 1 && w.deeds[0] is .SideMenu { row: 1, .. }
+        w.lifts()
+        assert w.here() == "~"
+        // The keyboard still has them.
+        w.keys("Tab")
+        assert w.front.box_of(.Side(folio.side.DISMISS, 0)).w > 0.0
+        w.gone()
+    }
+}

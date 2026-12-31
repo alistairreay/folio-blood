@@ -140,9 +140,12 @@ priv fn Pane.go(mut p: Pane, mut d: folio.desk.Desk, path: str, record: bool, ar
 priv fn items_of(d: folio.desk.Desk, path: str) -> Vec<folio.listing.Item> { for v in d.views { if v.path == path { return v.items.clone() } }; [] }
 
 pub fn Pane.navigate(mut p: Pane, mut d: folio.desk.Desk, path: str, first: bool = true) needs { folio.sys.Sys } { let _ = p.go(mut d, path, true, if first { .First } else { .Unselected }) }
+priv fn is_top(d: folio.desk.Desk, path: str) -> bool { folio.folder.is_view(path) || path == d.trash || path == "/" }
+/// Whether there is a folder above what is shown. What was searched for has none.
+pub fn Pane.can_up(p: Pane, d: folio.desk.Desk) -> bool { p.here.folder.query.is_empty() && !is_top(d, p.path()) }
 pub fn Pane.up(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
     let path = p.path()
-    if folio.folder.is_view(path) || path == d.trash || path == "/" { return }
+    if is_top(d, path) { return }
     // The folder that is left stays selected, so that up and down again is a key each.
     let _ = p.go(mut d, folio.text.parent_of(path), true, .LeftBehind, folio.text.name_of(path))
 }

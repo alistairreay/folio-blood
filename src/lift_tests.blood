@@ -91,6 +91,35 @@ test "a list on surfaces of its own looks as it does in the window" {
     }
 }
 
+test "what lies over the files keeps their list in the window" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let r = folio.front.rig(300, .List, 768.0, 600.0, 1.0)
+        r.kit.touch = true
+        r.draw()
+        let c = screen()
+        let at: f64 = 0.0
+        for step in 0u32..14u32 {
+            at += 30.0
+            r.front.halves[0].pane.here.scroll.jump(at)
+            // The sidebar at the edge and further in, the details, and what completes a path.
+            r.front.drawer.pull(match step { 2 => 0.01, 3 => 0.6, 4 => 1.0, _ => 0.0 })
+            r.front.sheet.pull(match step { 6 => 0.01, 7 => 1.0, _ => 0.0 })
+            if step == 9 { r.front.halves[0].bar.path.put("${r.at}/few/fold"); r.front.halves[0].bar.on = .Path; r.front.touch() }
+            if step == 11 { r.front.halves[0].bar.on = .Nothing; r.front.touch() }
+            r.draw()
+            let have = c.show(mut r.front.scene, mut r.kit.ink)
+            let whole: Vec<u32> = []
+            folio.soft.paint(r.front.scene, r.kit.ink, r.front.scene.whole(), mut whole)
+            for i in 0..whole.len() { if have[i] != whole[i] { assert "step $step" == "wrong at ${i.to_i32() % r.front.scene.w}, ${i.to_i32() / r.front.scene.w}"; break } }
+            let covered = step >= 2 && step <= 4 || step == 6 || step == 7 || step == 9 || step == 10
+            if c.window.lift.list.is_some() != (step > 0 && !covered) { assert "step $step" == "lifted: ${c.window.lift.list.is_some()}" }
+        }
+        let _ = folio.sys.Sys.close(c.far)
+        c.window.close(mut Option<folio.gpu.Gpu>.None)
+        r.clean()
+    }
+}
+
 test "a scroll bar of its own lets as much shine through" {
     provide { std.Unsafe, folio.sys.Sys } {
         let r = folio.front.rig(300, .List, 700.0, 450.0, 1.0)
