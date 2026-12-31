@@ -128,7 +128,7 @@ struct Unpacked { item: str, into: str, archive: str }
 
 /// Why bsdtar couldn't unpack an archive, from what it said.
 priv fn why_not(name: str, said: str) -> folio.words.Said {
-    let low = std.text.ascii_lower_str(said.clone())
+    let low = std.text.ascii_lower_str(said)
     folio.words.said(
         if low.contains("passphrase") || low.contains("encrypt") { "Couldn't extract %1: it's protected by a password." }
         else if said.contains("Path contains '..'") || said.contains("through symlink") { "Couldn't extract %1: it would put files outside its folder." }

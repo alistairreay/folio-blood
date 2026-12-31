@@ -47,25 +47,27 @@ priv fn mount_of(id: u64) -> Mount needs { folio.sys.Sys } {
     for m in move mounts() { if m.id == id { return m } }
     Mount {}
 }
-/// Whether a drive begins at this folder. Only the drive named there is asked: asking all of them
-/// would wait for one that doesn't answer.
+/// Whether a drive begins at this folder, or a part of one that nothing can be renamed out of, as a
+/// btrfs subvolume is. Only the drive named there is asked: asking all of them would wait for one
+/// that doesn't answer.
 priv fn is_top(folder: str) -> bool needs { folio.sys.Sys } {
     if folder == "/" { return true }
     let .Some(s) = folio.sys.stat(folder) else { return false }
     let .Some(up) = folio.sys.stat(folio.text.parent_of(folder)) else { return false }
-    s.mount != up.mount
+    s.mount != up.mount || s.device != up.device
 }
 
-/// The parts of a system where other file managers keep no trash either.
-priv fn is_internal(m: Mount) -> bool {
+/// The parts of a system where other file managers keep no trash either: the drive that begins at
+/// `top`, given its kind.
+priv fn is_internal(top: str, kind: str) -> bool {
     let kinds = ["tmpfs", "ramfs", "devtmpfs", "overlay", "ecryptfs", "autofs", "proc", "sysfs", "rootfs", "fusectl", ""]
     let tops = [
         "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/mnt", "/net", "/opt", "/root", "/sbin", "/srv", "/sys", "/tmp",
         "/usr", "/usr/local", "/var", "/var/crash", "/var/local", "/var/log", "/var/log/audit", "/var/mail", "/var/run", "/var/tmp",
     ]
-    for k in kinds { if m.kind == k { return true } }
-    for t in tops { if m.root == t { return true } }
-    m.root.starts_with("/dev/") || m.root.starts_with("/proc/") || m.root.starts_with("/sys/")
+    for k in kinds { if kind == k { return true } }
+    for t in tops { if top == t { return true } }
+    top.starts_with("/dev/") || top.starts_with("/proc/") || top.starts_with("/sys/")
 }
 
 // ---- where things are
@@ -159,22 +161,25 @@ priv fn seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second:
 pub fn trash_one(home: Home, path: str, mut why: str) -> str needs { folio.sys.Sys } {
     let path = folio.text.clean(path)
     why = ""
-    let error = -folio.sys.EXDEV
-    if !folio.sys.exists(path) { error = -folio.sys.ENOENT }
-    else if folio.sys.make_dirs("${home.trash}/files") == 0 && folio.sys.make_dirs("${home.trash}/info") == 0 && same_drive(path, home.trash) {
+    let .Some(item) = look(path) else { why = folio.sys.reason(folio.sys.ENOENT); return "" }
+    let error = folio.sys.make_dirs("${home.trash}/files")
+    if error == 0 { error = folio.sys.make_dirs("${home.trash}/info") }
+    if error == 0 && same_drive(path, home.trash) {
         let there = put_in(home, home.trash, path, path, mut error)
-        if !there.is_empty() { return there }
+        if error != -folio.sys.EXDEV { if error < 0 { why = folio.sys.reason(error) }; return there }
     }
-    if error != -folio.sys.EXDEV { why = folio.sys.reason(error); return "" }
-    // Another drive, or another part of this one that can't be renamed into: its own trash.
+    let near = home.trash.clone()
+    while !folio.sys.exists(near) { near = folio.text.parent_of(near) }
+    if drive_of(near).device == item.device { why = folio.sys.reason(error); return "" }
+    // Another drive, or a part of this one that can't be renamed out of: its own trash.
     let parent = folio.sys.real_path(folio.text.parent_of(path))
     let top = top_of(parent)
-    if is_internal(if folio.sys.stat(top) is .Some(s) { mount_of(s.mount) } else { Mount {} }) { why = "Trashing on system internal mounts is not supported"; return "" }
+    if is_internal(top, mount_of(item.mount).kind) { why = "Trashing on system internal mounts is not supported"; return "" }
     let trash = drive_trash(top)
     if trash.is_empty() { why = "Unable to find or create a trash directory in $top"; return "" }
     let real = folio.text.join(parent, folio.text.name_of(path))
     let there = put_in(home, trash, path, real[if top == "/" { 1 } else { top.len() + 1 }..], mut error)
-    if there.is_empty() { why = if error == -folio.sys.EXDEV { "Unable to trash across filesystem boundaries" } else { folio.sys.reason(error) } }
+    if there.is_empty() { why = folio.sys.reason(error) }
     there
 }
 

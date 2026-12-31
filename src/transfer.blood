@@ -43,6 +43,7 @@ pub enum Mode { Copy, Move, Drop }
 pub enum Choice { KeepBoth, Skip, Replace }
 
 /// Something that was made again and is another item to the drive now.
+@derive(Copy)
 struct Renumbered { was: Item, now: Item }
 
 /// One piece of work while it runs: what it was told, and what has come of it so far.
@@ -131,8 +132,7 @@ priv fn is_folder(path: str) -> bool needs { folio.sys.Sys } { if look(path) is 
 /// up is copied as a link and not gone into, so what was picked beyond it stays, and goes first:
 /// once the link had moved it would be out of reach.
 pub fn outermost(paths: Vec<str>) -> Vec<str> needs { folio.sys.Sys } {
-    let picked: Set<str> = Set.with_capacity(paths.len())
-    for p in paths { let _ = picked.insert(folio.text.clean(p)) }
+    let picked = gathered(paths.map { p => folio.text.clean(p) })
     let beyond: Vec<str> = []
     let outer: Vec<str> = []
     let seen: Set<str> = Set.with_capacity(paths.len())
@@ -149,6 +149,7 @@ pub fn outermost(paths: Vec<str>) -> Vec<str> needs { folio.sys.Sys } {
     beyond
 }
 
+@derive(Copy)
 enum Above { Nothing, Folder, Link }
 /// What a path has above it among those that were picked.
 priv fn above(path: str, picked: Set<str>) -> Above needs { folio.sys.Sys } {
@@ -189,6 +190,7 @@ priv fn clashing(path: str, there: str) -> bool needs { folio.sys.Sys } {
 }
 
 /// The drive a folder is on. The answer for another device is remembered, as asking has a price.
+@derive(Copy)
 struct Drive { device: u64, mount: u64, other: u64 = 0, same: bool = false }
 priv fn drive_of(folder: str) -> Drive needs { folio.sys.Sys } {
     if folio.sys.stat(folder) is .Some(s) { Drive { device: s.device, mount: s.mount } } else { Drive { device: 0, mount: 0 } }
@@ -394,12 +396,11 @@ priv fn copy_folder(mut r: Run, from: str, to: str, was: folio.sys.Stat, moving:
     let counts = !r.count_in.is_empty() && r.count_in == folio.text.clean(from)
     if counts { r.expect(names.len(), job) }
     let inside: Vec<Step> = []
-    let whole = true
-    for name in names {
+    let whole = for name in names {
         let ignored = false
-        if job.stopped() || !copy_tree(mut r, folio.text.join(from, name), folio.text.join(to, name), moving, mut ignored, mut inside, job) { whole = false; break }
+        if job.stopped() || !copy_tree(mut r, folio.text.join(from, name), folio.text.join(to, name), moving, mut ignored, mut inside, job) { break false }
         if counts { r.count(job) }
-    }
+    } else { true }
     if whole {
         copy_attributes(from, to)
         if moving { let _ = folio.sys.set_times(to, was.accessed, was.modified) }

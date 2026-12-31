@@ -328,6 +328,8 @@ test "a copy is what its original is" {
         let r = carry(home, t.paths(["from/project", "from/private", "from/locked", "from/run.sh"]), to, .Copy)
         assert r.error.is_empty() && folio.sys.read_link(t.path("to/project/link")) == "data.txt" && t.read("to/locked/a.txt") == "a"
         assert t.mode("to/private") == 0o700 && t.mode("to/locked") == 0o555 && t.mode("to/run.sh") == 0o751
+        // What has no size until it is read is read.
+        assert carry(home, ["/proc/version"], to, .Drop).error.is_empty() && t.read("to/version") == folio.sys.read_text("/proc/version") && t.read("to/version") != ""
         // Notes other programs made come along, and holes stay holes.
         let sparse = t.write("from/sparse", "start")
         let noted = folio.sys.set_attribute(sparse, "user.origin", "somewhere") == 0
@@ -505,11 +507,12 @@ priv fn moving(home: Home, move paths: Vec<str>, folder: str, mode: Mode = .Move
 
 test "what arrives in a folder while it moves away stays" {
     provide { std.Unsafe, folio.sys.Sys, std.sys.Threads.Live } {
-        let .Some(other) = elsewhere() else { return }
         let t = temp()
         let home = t.home()
         let _ = t.folder("box")
         let pipe = t.pipe("box/pipe")
+        assert t.list("box") == "pipe"
+        let .Some(other) = elsewhere() else { t.gone(); return }
         let live = moving(home, [t.path("box")], other.at)?
         let end = writer(pipe)
         let _ = t.write("box/new.txt", "new")
@@ -1228,12 +1231,12 @@ test "undo makes again the folders a merge emptied" {
 
 test "undo follows a file from drive to drive" {
     provide { std.Unsafe, folio.sys.Sys } {
-        let .Some(other) = elsewhere() else { return }
         let t = temp()
         let h = History.new(t.home())
         let o = Ops {}
         let _ = t.write("box/a.txt", "a")
         assert o.rename(mut h, t.path("box/a.txt"), "b.txt").is_empty()
+        let .Some(other) = elsewhere() else { t.gone(); return }
         o.paste(mut h, [t.path("box")], true, other.at)
         settle(mut o, mut h)
         assert other.read("box/b.txt") == "a"

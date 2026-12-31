@@ -236,9 +236,20 @@ fn History.touched(h: History, id: u64) -> Vec<str> { for a in h.active { if a.i
 
 /// Whether any of these is, holds or lies in something work is under way with.
 fn History.overlaps(h: History, paths: Vec<str>) -> bool {
+    if h.active.is_empty() { return false }
+    let mine = gathered(paths)
     for a in h.active {
-        for one in a.paths { for other in paths { if folio.text.inside(one, other) || folio.text.inside(other, one) { return true } } }
+        let theirs = gathered(a.paths)
+        for p in a.paths { if within(mine, p) { return true } }
+        for p in paths { if within(theirs, p) { return true } }
     }
+    false
+}
+priv fn gathered(paths: Vec<str>) -> Set<str> { let out: Set<str> = Set.with_capacity(paths.len()); for p in paths { let _ = out.insert(p.clone()) }; out }
+/// Whether a clean path or a folder above it is one of these.
+priv fn within(folders: Set<str>, path: str) -> bool {
+    let at = path.clone()
+    while at.len() > 1 { if folders.contains(at) { return true }; at = folio.text.parent_of(at) }
     false
 }
 
