@@ -157,14 +157,14 @@ priv fn Side.row(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i:
     if r.spins { folio.controls.spinner(mut l, mut k, sign, t.ink, look.now) }
     else if lets_go {
         let own = sign.middle(button, button)
-        folio.controls.icon_button(mut l, mut k, own, if r.volume.is_empty() { .Eject } else { .Mount }, 18.0, folio.controls.State { hover: look.hover.0 == EJECT })
+        folio.controls.icon_button(mut l, mut k, own, if r.volume.is_empty() { .Eject } else { .Mount }, 18.0, folio.controls.State { hover: look.hover.0 == EJECT, under: base })
         l.hit(l.area(own), EJECT, i.to_u32())
     } else if !r.icon.is_empty() { k.icon(mut l, folio.icon.named(r.icon), sign, size, if dim { folio.theme.over(base, ink, 0.65) } else { ink }) }
     let right = b.x + b.w - 14.0
     let leaves = r.sort == .Pin || r.forgettable
     if leaves && (hover || keyed) {
         let own = k.side(folio.scene.box(b.x + b.w - button, b.y + ((b.h - button) / 2.0).floor(), button, button), whole)
-        folio.controls.icon_button(mut l, mut k, own, .Close, 18.0, folio.controls.State { hover: look.hover.0 == DISMISS })
+        folio.controls.icon_button(mut l, mut k, own, .Close, 18.0, folio.controls.State { hover: look.hover.0 == DISMISS, under: base })
         l.hit(l.area(own), DISMISS, i.to_u32())
         right = b.x + b.w - button - 6.0
     }

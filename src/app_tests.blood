@@ -208,3 +208,30 @@ test "a window has something to show, whatever it was opened for" {
         s.done()
     }
 }
+
+/// What the dialog offers a drive to be formatted as: how much, which is picked, how long a name may be.
+priv fn offered(a: App) -> (u64, u64, u64) {
+    let .Some(d) = a.wins[0].front.pop.dialog else { return (0, 0, 0) }
+    let .Some(v) = d.drive else { return (0, 0, 0) }
+    (v.kinds.len(), v.kind, d.inputs[0].most)
+}
+
+test "what a drive can be formatted as is offered in the dialog that is open already" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let s = stage()
+        let stick = folio.disks.Disk { identity: "stick", label: "a name of sixteen" }
+        s.app.wins[0].front.pop.ask(s.app.ask_format(0, stick))
+        assert offered(s.app) == (1, 0, 11)
+        s.app.drives.kinds = folio.disks.kinds()
+        s.app.drives.told.push(.Kinds)
+        s.app.tidings()
+        assert offered(s.app) == (3, 0, 11)
+        // What was picked stays picked, though its place may be another one.
+        s.app.wins[0].front.pop.set_system(2, 16)
+        let _ = s.app.drives.kinds.try_remove(0)
+        s.app.drives.told.push(.Kinds)
+        s.app.tidings()
+        assert offered(s.app) == (2, 1, 16)
+        s.done()
+    }
+}

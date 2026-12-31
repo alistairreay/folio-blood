@@ -182,6 +182,8 @@ pub enum Told {
     Failed(folio.words.Said),
     /// What is said in passing.
     Notice(folio.words.Said),
+    /// It is known what drives can be formatted as.
+    Kinds,
     /// Said on the desktop, in case Folio isn't looked at.
     Note(folio.notify.Note),
     /// What was asked to be mounted is at `root` now, or isn't anywhere when that is empty.
@@ -317,7 +319,7 @@ pub fn Drives.done(mut s: Drives, move a: Answer) {
             if s.rows != rows { s.rows = move rows; s.told.push(.Changed) }
             if s.again { s.again = false; s.refresh() }
         },
-        .Kinds => { s.kinds = move kinds; s.told.push(.Changed) },
+        .Kinds => { s.kinds = move kinds; s.told.push(.Kinds) },
         .Mount(d) => { s.mounting.retain({ m => m.volume != d.volume }); s.told.push(.Changed); s.refresh() },
         .LetGo(d) => { s.leaving.retain({ l => l != d.identity && l != d.path }); s.refresh() },
         .Format { .. } | .Burn { .. } => { s.writing = ""; s.drive = ""; s.image = ""; s.refresh() },
@@ -554,7 +556,7 @@ priv fn heard(mut s: Drives) -> Vec<str> {
     let out: Vec<str> = []
     for t in std.mem.replace(mut s.told, []) {
         match t {
-            .Changed => {},
+            .Changed | .Kinds => {},
             .Leave(p) => out.push("leave $p"),
             .Failed(m) => out.push("failed ${w.say(m)}"),
             .Notice(m) => out.push("notice ${w.say(m)}"),
