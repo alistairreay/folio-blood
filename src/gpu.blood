@@ -739,3 +739,21 @@ priv fn Gpu.picture(mut g: Gpu, n: u32, mut all: folio.pictures.Pictures) -> Pla
     g.pictures[i] = p
     p
 }
+
+test "a picture comes back from the driver as it was" {
+    provide { std.Unsafe, folio.sys.Sys, Gl } {
+        // Where there is no driver there is nothing to fetch either.
+        let .Ok(g) = open(-1, []) else { return }
+        g.budget = BUDGET
+        let all = folio.pictures.Pictures.new()
+        let (w, h): (i32, i32) = (SMALL + 1, 3)
+        let pixels: Vec<u32> = []
+        for n in 0..(w * h).to_u32() { pixels.push(0xff000000 | n * 0x010203) }
+        let n = all.add(w, h, pixels.clone())
+        let _ = g.picture(n, mut all)
+        assert all.list[n.to_u64()].pixels.is_empty()
+        g.recall(n, mut all)
+        assert all.list[n.to_u64()].pixels == pixels && !g.failed()
+        g.close()
+    }
+}
