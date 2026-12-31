@@ -1,0 +1,116 @@
+/// Puts together what a compositor would show of a window and the surfaces on it, and compares that
+/// with the same scene painted whole.
+namespace folio.wayland
+
+/// The screen, and the pixels that the window's own surface shows of it.
+struct Screen { window: Window, far: i32, own: Vec<u32> = [] }
+
+priv fn screen() -> Screen needs { folio.sys.Sys } {
+    let ends = folio.sys.pair()
+    folio.sys.set_blocking(ends.first, false)
+    let w = Window { fd: ends.first, number: 1, page: folio.sys.pages(DATA + ROOM), mouse: (0.0, 0.0), want: (0, 0), measured: (0, 0, 0), cursor_theme: "", cursor_size: 24, home: "" }
+    w.ids.compositor = 2
+    w.ids.shm = 3
+    w.ids.viewporter = 4
+    w.ids.subcompositor = 5
+    w.ids.surface = 6
+    w.ids.viewport = 7
+    w.last_id = 7
+    Screen { window: w, far: ends.second }
+}
+priv fn words(map: u64, count: u64) -> Vec<u32> needs { folio.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    b.resize(count * 4, 0)
+    folio.sys.Sys.copy_from(mut b.slice_mut(0, count * 4), map)
+    let out: Vec<u32> = []
+    for i in 0..count { out.push(std.bytes.load_u32_le(b.view_of(), i * 4)) }
+    out
+}
+/// Shows a scene, and gives back what is not on the screen any more. Answers the pixels then on it.
+priv fn Screen.show(mut c: Screen, mut s: folio.scene.Scene, mut ink: folio.ink.Ink) -> Vec<u32> needs { folio.sys.Sys, folio.gpu.Gl } {
+    let gpu: Option<folio.gpu.Gpu> = .None
+    let one = s.scale.to_i32()
+    c.window.waiting = true
+    c.window.next = 0
+    c.window.present(mut s, mut ink, mut gpu, s.w / one, s.h / one, false)
+    c.window.flush()
+    let b: [u8; 4096] = [0; 4096]
+    while folio.sys.wait(c.far, 0) { if folio.sys.Sys.read(c.far, mut b) <= 0 { break } }
+    for i in 0..c.window.sheet.buffers.len() {
+        let own = c.window.sheet.buffers[i]
+        if own.id == c.window.next { c.own = words(own.map, (own.w * own.h).to_u64()) }
+        c.window.sheet.buffers[i].busy = own.id == c.window.next
+    }
+    let out = c.own.clone()
+    for i in 0..c.window.lift.spare.len() { c.window.lift.spare[i].busy = false }
+    for i in 0..c.window.lift.pieces.len() {
+        let put = c.window.lift.pieces[i].put
+        if c.window.lift.pieces[i].buffer is .Some(b) {
+            if !c.window.lift.pieces[i].on { let _ = c.window.lift.release(b.id); continue }
+            assert put.x % one == 0 && put.y % one == 0 && put.wide % one == 0 && put.high % one == 0 && put.from >= 0 && put.from + put.high <= b.h && put.wide <= b.w
+            let from = words(b.map, (b.w * b.h).to_u64())
+            for y in 0..put.high { for x in 0..put.wide { out[((put.y + y) * s.w + put.x + x).to_u64()] = from[((put.from + y) * b.w + x).to_u64()] } }
+        }
+    }
+    out
+}
+
+test "a list on surfaces of its own looks as it does in the window" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        for (mode, scale) in [(folio.pane.Mode.Columns, 1.0f64), (folio.pane.Mode.List, 1.0), (folio.pane.Mode.List, 2.0), (folio.pane.Mode.Grid, 2.0)] {
+            let r = folio.front.rig(300, mode, 700.0, 450.0, scale)
+            let c = screen()
+            let at: f64 = 0.0
+            for step in 0u32..50u32 {
+                let by = match step % 7 { 0 => 3.0, 1 => 17.5, 2 => 0.5, 3 => 283.0, 4 => 0.0 - 30.0, 5 => 0.0 - 1.0, _ => 5.0 }
+                at = std.num.max(at + by, 0.0)
+                r.front.halves[0].pane.here.scroll.jump(at)
+                if step % 11 == 5 { r.front.over = .File(0, .Here, (at / 32.0).to_i64() + 3, false); r.front.keyboard = false }
+                if step == 30 { r.front.pop.show_help() }
+                if step == 34 { r.front.pop = folio.popup.Popup.new() }
+                if step == 45 { assert c.window.rest(.None) }
+                r.draw()
+                let moved = c.window.moved
+                let have = c.show(mut r.front.scene, mut r.kit.ink)
+                let whole: Vec<u32> = []
+                folio.soft.paint(r.front.scene, r.kit.ink, r.front.scene.whole(), mut whole)
+                for i in 0..whole.len() { if have[i] != whole[i] { assert "${mode.name()} at scale $scale, step $step" == "wrong at ${i.to_i32() % r.front.scene.w}, ${i.to_i32() / r.front.scene.w}"; break } }
+                // It lies on its own from the first pixel it is scrolled, but not under the help.
+                let lifted = step > 0 && (step < 30 || step >= 34) && step != 45
+                if c.window.lift.list.is_some() != lifted || lifted && c.window.moved != moved { assert "${mode.name()} at scale $scale, step $step" == "lifted: ${c.window.lift.list.is_some()}, moved ${c.window.moved - moved}" }
+            }
+            // At rest it goes back, and then the memory is free but for the window's own.
+            assert c.window.rest(.None)
+            let _ = c.show(mut r.front.scene, mut r.kit.ink)
+            assert c.window.rest(.None) == false && c.window.lift.spare.is_empty() && c.window.sheet.buffers.len() == 1
+            for p in c.window.lift.pieces { assert !p.on && p.buffer.is_none() }
+            let _ = folio.sys.Sys.close(c.far)
+            c.window.close(mut Option<folio.gpu.Gpu>.None)
+            r.clean()
+        }
+    }
+}
+
+test "a scroll bar of its own lets as much shine through" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let r = folio.front.rig(300, .List, 700.0, 450.0, 1.0)
+        let s = folio.scene.Scene { layers: [folio.scene.Layer {}], w: 20, h: 30 }
+        s.layers[0].begin(1.0)
+        folio.rows.draw_bar(mut s.layers[0], mut r.kit, 28.0, false)
+        s.layers[0].fill(folio.scene.Area { x0: 10, y0: 3, x1: 18, y1: 20 }, 0x80ff8000)
+        s.layers[0].end()
+        s.layers[0].box = s.whole()
+        s.page = 0xff203040
+        let whole: Vec<u32> = []
+        folio.soft.paint(s, r.kit.ink, s.whole(), mut whole)
+        let glass = folio.soft.glass(mut s, r.kit.ink)
+        for i in 0..whole.len() {
+            let through = 255 - (glass[i] >> 24)
+            for shift in [0u32, 8, 16] {
+                let sum = (glass[i] >> shift & 255) + (0x203040u32 >> shift & 255) * through / 255
+                assert sum <= (whole[i] >> shift & 255) + 2 && sum + 2 >= whole[i] >> shift & 255
+            }
+        }
+        r.clean()
+    }
+}
