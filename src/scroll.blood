@@ -1,0 +1,150 @@
+/// Scrolling along one axis: with fingers on the screen or a touchpad, which goes on when they let
+/// go; with a wheel, which glides; and to a place that is to be seen. Speeds come from the times
+/// the device gave its events, not from when this program came to read them.
+namespace folio.scroll
+
+@derive(Copy, Eq)
+enum Moving { Still, Held, Gliding, Coasting }
+
+@derive(Copy)
+struct Sample { at: u32, by: f64 }
+
+pub struct Scroll {
+    /// How far the contents are scrolled, in interface pixels, and how far they can be.
+    pub at: f64 = 0.0,
+    pub most: f64 = 0.0,
+    priv moving: Moving = .Still,
+    priv from: f64 = 0.0,
+    priv to: f64 = 0.0,
+    priv began: f64 = 0.0,
+    priv speed: f64 = 0.0,
+    priv samples: Vec<Sample> = [],
+}
+pub fn Scroll.new() -> Scroll { Scroll {} }
+
+/// How long fingers are looked back at, in ms; and speeds in pixels a second.
+priv const WINDOW: u32 = 80
+priv const LEAST: f64 = 120.0
+priv const FASTEST: f64 = 5000.0
+priv const SLOWING: f64 = 1800.0
+priv const NOTCH: f64 = 96.0
+priv const GLIDE: f64 = 110.0
+
+/// The contents or the view have another size.
+pub fn Scroll.fit(mut s: Scroll, contents: f64, view: f64) {
+    s.most = std.num.max(contents - view, 0.0)
+    if s.at > s.most { s.at = s.most }
+    if s.to > s.most { s.to = s.most }
+}
+priv fn Scroll.put(mut s: Scroll, at: f64) { s.at = std.num.clamp(at, 0.0, s.most) }
+
+pub fn Scroll.is_moving(s: Scroll) -> bool { s.moving == .Gliding || s.moving == .Coasting }
+/// Stops where it is, as a finger put on it does.
+pub fn Scroll.stop(mut s: Scroll) { s.moving = .Still; s.samples.clear() }
+pub fn Scroll.jump(mut s: Scroll, at: f64) { s.stop(); s.put(at) }
+
+/// Fingers moved the contents by that much. `at` is the event's own time.
+pub fn Scroll.drag(mut s: Scroll, by: f64, at: u32) {
+    s.moving = .Held
+    s.put(s.at + by)
+    s.samples.push(Sample { at, by })
+    while s.samples.len() > 8 || !s.samples.is_empty() && since(at, s.samples[0].at) > WINDOW { let _ = s.samples.try_remove(0) }
+}
+/// Fingers let go. `now` is in the program's time, `at` in the device's.
+pub fn Scroll.let_go(mut s: Scroll, at: u32, now: f64) {
+    if s.moving != .Held { return }
+    s.moving = .Still
+    let n = s.samples.len()
+    if n > 0 && since(at, s.samples[n - 1].at) <= WINDOW {
+        let sum = 0.0
+        for k in s.samples { sum += k.by }
+        // The first one says how far it came until then, not how fast.
+        let span = std.num.max(since(at, s.samples[0].at), 16).to_f64() / 1000.0
+        s.speed = std.num.clamp(sum / span, 0.0 - FASTEST, FASTEST)
+        if s.speed.abs() >= LEAST && (s.speed > 0.0 && s.at < s.most || s.speed < 0.0 && s.at > 0.0) {
+            s.moving = .Coasting
+            s.from = s.at
+            s.began = now
+        }
+    }
+    s.samples.clear()
+}
+@overflow(wrap)
+priv fn since(now: u32, then: u32) -> u32 { let d = now - then; if d > 0x7fff_ffff { 0 } else { d } }
+
+/// A wheel turned by that many 120ths of a notch. Answers whether there was anywhere to go.
+pub fn Scroll.wheel(mut s: Scroll, clicks: i32, now: f64) -> bool {
+    let by = clicks.to_f64() / 120.0 * NOTCH
+    let left = s.to - s.at
+    let on = s.moving == .Gliding && (left > 0.0 && by > 0.0 || left < 0.0 && by < 0.0)
+    let to = std.num.clamp((if on { s.to } else { s.at }) + by, 0.0, s.most)
+    if (to - s.at).abs() < 0.01 && !on { return false }
+    s.glide(to, now)
+    true
+}
+priv fn Scroll.glide(mut s: Scroll, to: f64, now: f64) {
+    s.samples.clear()
+    s.moving = .Gliding
+    s.from = s.at
+    s.to = std.num.clamp(to, 0.0, s.most)
+    s.began = now
+}
+
+/// Brings `from` to `end` into a view that is `view` large, with no more movement than it takes.
+pub fn Scroll.reveal(mut s: Scroll, from: f64, end: f64, view: f64) {
+    if from < s.at || end - from > view { s.jump(from) } else if end > s.at + view { s.jump(end - view) }
+}
+
+/// Where the contents are at `now`, which may be when the next frame will be seen. Answers whether
+/// it goes on.
+pub fn Scroll.tick(mut s: Scroll, now: f64) -> bool {
+    let t = std.num.max(now - s.began, 0.0)
+    match s.moving {
+        .Gliding => {
+            if t >= GLIDE { s.at = s.to; s.moving = .Still; return false }
+            let left = 1.0 - t / GLIDE
+            s.put(s.from + (s.to - s.from) * (1.0 - left * left * left))
+            true
+        },
+        .Coasting => {
+            let full = s.speed.abs() / SLOWING
+            let t = std.num.min(t / 1000.0, full)
+            let way = s.speed.abs() * t - 0.5 * SLOWING * t * t
+            let to = s.from + (if s.speed < 0.0 { 0.0 - way } else { way })
+            s.put(to)
+            if t >= full || to <= 0.0 || to >= s.most { s.moving = .Still; return false }
+            true
+        },
+        _ => false,
+    }
+}
+
+test "a flick goes on as fast as the fingers were" {
+    let s = Scroll.new()
+    s.fit(10000.0, 500.0)
+    // 10 pixels every 10 ms by the device's clock, though they were all read at once.
+    for i in 0..10u32 { s.drag(10.0, 1000 + i * 10) }
+    assert s.at == 100.0
+    s.let_go(1095, 5000.0)
+    assert s.is_moving() && s.speed > 900.0 && s.speed < 1200.0
+    assert s.tick(5100.0) && s.at > 180.0 && s.at < 215.0
+    let _ = s.tick(9000.0)
+    assert !s.is_moving() && s.at > 350.0 && s.at < 500.0
+    // Fingers that rested before they let go throw nothing.
+    s.drag(10.0, 2000)
+    s.let_go(2200, 6000.0)
+    assert !s.is_moving()
+}
+test "a wheel glides, and notches add up" {
+    let s = Scroll.new()
+    s.fit(1000.0, 500.0)
+    assert !s.wheel(-120, 0.0) && s.wheel(120, 0.0)
+    assert s.tick(50.0) && s.at > 60.0 && s.wheel(120, 50.0)
+    assert !s.tick(200.0) && s.at == 192.0
+    s.reveal(100.0, 130.0, 500.0)
+    assert s.at == 100.0
+    s.reveal(700.0, 730.0, 500.0)
+    assert s.at == 230.0
+    s.fit(600.0, 500.0)
+    assert s.at == 100.0
+}

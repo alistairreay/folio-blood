@@ -1,0 +1,56 @@
+/// What every view draws with: text, icons, the theme and the user's language.
+namespace folio.kit
+
+pub struct Kit {
+    pub ink: folio.ink.Ink = folio.ink.Ink.new(),
+    pub theme: folio.theme.Theme = folio.theme.Theme.new(),
+    pub words: folio.words.Words = folio.words.Words.english(),
+    /// The home directory, which paths are shortened by.
+    pub home: str = "/",
+}
+pub fn Kit.new() -> Kit { Kit {} }
+
+/// A length that goes with the size of text.
+@inline
+pub fn Kit.at(k: Kit, v: f64) -> f64 { (v * k.theme.text + 0.5).floor() }
+/// The style of text of a size that goes with the system's.
+@inline
+pub fn Kit.style(k: Kit, size: f64, color: u32) -> folio.ink.Style { folio.ink.Style { size: (size * k.theme.text + 0.5).floor(), color } }
+pub fn Kit.bold(k: Kit, size: f64, color: u32) -> folio.ink.Style { folio.ink.Style { size: (size * k.theme.text + 0.5).floor(), color, bold: true } }
+/// Corners are never rounder than the theme's.
+@inline
+pub fn Kit.corner(k: Kit, most: f64) -> f64 { std.num.min(most, k.theme.radius) }
+pub fn Kit.tr(k: Kit, key: str) -> str { k.words.tr(key) }
+
+/// An icon in the middle of a box, `size` interface pixels large.
+pub fn Kit.icon(mut k: Kit, mut l: folio.scene.Layer, icon: folio.icon.Icon, b: folio.scene.Box, size: f64, color: u32, line: f64 = 1.6, quarters: i32 = 0) {
+    let px = std.num.max(l.px(size), 1)
+    let round = k.theme.radius > 0.0
+    let i = icon.number()
+    let d = folio.icon.PATHS[i.to_u64()]
+    // The line grows with the drawing, as in the original.
+    let n = k.ink.masks.icon(i, if round && !d.round.is_empty() { d.round } else { d.square }, px, line * px.to_f64() / 24.0, round, quarters)
+    let m = k.ink.masks.list[n.to_u64()]
+    l.stamp(m, n, l.px(b.x) + (l.px(b.x + b.w) - l.px(b.x) - px) / 2, l.px(b.y) + (l.px(b.y + b.h) - l.px(b.y) - px) / 2, color)
+}
+
+/// The icon for a kind of file.
+pub fn icon_of(kind: folio.mime.Kind) -> folio.icon.Icon {
+    match kind {
+        .Folder => .Folder,
+        .Image => .Pictures,
+        .Video => .Videos,
+        .Audio => .Music,
+        .Pdf | .Text | .Document => .Documents,
+        .Code => .Code,
+        .Archive => .Archive,
+        .Disc => .Disc,
+        .Spreadsheet => .Spreadsheet,
+        .Presentation => .Presentation,
+        .Font => .Font,
+        .Database => .Database,
+        .Package => .Package,
+        .Executable => .Executable,
+        _ => .File,
+    }
+}

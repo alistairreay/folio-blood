@@ -125,6 +125,7 @@ pub shareable extern service Sys {
     priv fn copy_range_c(from: i32, a: std.ffi.CSize, to: i32, b: std.ffi.CSize, n: std.ffi.CSize, flags: u32) -> std.ffi.CSsize fails { std.os.Errno } = "copy_file_range"
     priv fn ioctl_c(fd: i32, request: std.ffi.CLong, ...arg: i32) -> i32 fails { std.os.Errno } = "ioctl"
     priv fn fsync_c(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    priv fn flock_c(fd: i32, how: i32) -> i32 = "flock"
     priv fn listxattr_c(@ptr path: [u8], @ptr mut list: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "llistxattr"
     priv fn getxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr mut value: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "lgetxattr"
     priv fn setxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], n: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
@@ -640,6 +641,14 @@ pub fn watched(fd: i32) -> Vec<(i32, u32, str)> needs { Sys } {
 }
 
 // ---- time and the user
+
+/// Takes a lock that other programs of this kind take too, and waits for it. The file stays.
+pub fn lock(path: str) -> i32 needs { Sys } {
+    let fd = Sys.openat(AT_FDCWD, path, O_WRONLY | O_CREAT, 0o600)
+    if fd >= 0 { let _ = Sys.flock_c(fd, 2) }
+    fd
+}
+pub fn unlock(fd: i32) needs { Sys } { if fd >= 0 { let _ = Sys.close(fd) } }
 
 /// Milliseconds on a clock that only moves forward.
 pub fn now_ms() -> i64 { (std.perf.now_ns() / 1_000_000).to_i64() }

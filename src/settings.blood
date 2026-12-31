@@ -1,0 +1,201 @@
+/// ~/.config/folio/folio.conf, in the original's own form, so that both read the same one.
+namespace folio.settings
+
+pub struct Settings {
+    path: str = "",
+    /// What the file is known to say: section, key and value.
+    known: Vec<(str, str, str)> = [],
+    stamp: (i64, u64) = zero(),
+}
+fn zero() -> (i64, u64) { (-1, 0) }
+
+pub fn Settings.new(home: str) -> Settings needs { std.sys.Env } {
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    Settings { path: "$config/folio/folio.conf" }
+}
+
+/// Reads the file again if it has changed: a file chooser is a Folio of its own.
+pub fn Settings.refresh(mut s: Settings) needs { folio.sys.Sys } {
+    let stamp: (i64, u64) = match folio.sys.stat(s.path) { .Some(t) => (t.modified, t.size), .None => (0, 0) }
+    if stamp == s.stamp { return }
+    s.stamp = stamp
+    s.known = parse(folio.sys.read_text(s.path))
+}
+
+pub fn Settings.get(s: Settings, section: str, key: str, fallback: str = "") -> str {
+    for (a, b, v) in s.known { if a == section && b == key { return v.clone() } }
+    fallback.clone()
+}
+
+/// Changes the file, whole and under a lock, so that another Folio doing the same loses nothing.
+priv fn Settings.change(mut s: Settings, change: |mut Vec<(str, str, str)>| -> ()) needs { folio.sys.Sys } {
+    let _ = folio.sys.make_dirs(folio.text.parent_of(s.path))
+    let lock = folio.sys.lock("${s.path}.lock")
+    s.known = parse(folio.sys.read_text(s.path))
+    change(mut s.known)
+    let _ = folio.sys.replace_file(s.path, written(s.known))
+    folio.sys.unlock(lock)
+    s.stamp = match folio.sys.stat(s.path) { .Some(t) => (t.modified, t.size), .None => (0, 0) }
+}
+pub fn Settings.set(mut s: Settings, section: str, key: str, value: str) needs { folio.sys.Sys } {
+    if s.get(section, key, "\u{0}") == value { return }
+    s.change() { mut k => put(mut k, section, key, value) }
+}
+priv fn put(mut known: Vec<(str, str, str)>, section: str, key: str, value: str) {
+    for i in 0..known.len() { if known[i].0 == section && known[i].1 == key { known[i] = (section.clone(), key.clone(), value.clone()); return } }
+    known.push((section.clone(), key.clone(), value.clone()))
+}
+
+// ---- the order of each folder
+
+pub fn Settings.folders_first(s: Settings) -> bool { s.get("General", "foldersFirst") == "true" }
+
+priv fn sorts(known: [(str, str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (a, b, path) in known {
+        if a != "sorts" || !b.ends_with("\\path") { continue }
+        let at = b[0..b.len() - 5].clone()
+        for (c, d, sort) in known { if c == "sorts" && d == "$at\\sort" { out.push((path.clone(), sort.clone())) } }
+    }
+    out
+}
+/// What a folder takes from those above it. Views have nothing above them.
+priv fn inherited(sorts: [(str, str)], path: str) -> str {
+    if !path.starts_with("/") { return "name" }
+    let p = path.clone()
+    while p != "/" {
+        p = folio.text.parent_of(p)
+        for (q, sort) in sorts { if q == p { return sort.clone() } }
+    }
+    "name"
+}
+pub fn Settings.sort_of(s: Settings, path: str) -> folio.listing.Sort {
+    let all = sorts(s.known)
+    let name = ""
+    for (p, sort) in all { if p == path { name = sort.clone() } }
+    if name.is_empty() { name = inherited(all, path) }
+    folio.listing.sort_named(name) ?? .Name
+}
+/// An order that a folder would take anyway is left to those above it, so that changing theirs
+/// later changes this one too.
+pub fn Settings.set_sort(mut s: Settings, path: str, sort: folio.listing.Sort) needs { folio.sys.Sys } {
+    s.change() { mut k =>
+        let all = sorts(k)
+        all.retain { x => x.0 != path }
+        if sort.name() != inherited(all, path) { all.push((path.clone(), sort.name())) }
+        std.slice.sort_by(mut all.view_of_mut(), { a, b => a.0.cmp(b.0) })
+        k.retain { x => x.0 != "sorts" }
+        for i in 0..all.len() {
+            k.push(("sorts", "${i + 1}\\path", all[i].0.clone()))
+            k.push(("sorts", "${i + 1}\\sort", all[i].1.clone()))
+        }
+        k.push(("sorts", "size", "${all.len()}"))
+    }
+}
+
+// ---- the form
+
+priv fn parse(text: str) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let section = "General"
+    for line in std.text.split(text, "\n") {
+        let line = std.text.trim(line)
+        if line.is_empty() || line.starts_with(";") { continue }
+        if line.starts_with("[") && line.ends_with("]") { section = line[1..line.len() - 1].clone(); continue }
+        let .Some(at) = folio.text.first(line, "=") else { continue }
+        out.push((section.clone(), key_of(std.text.trim(line[0..at].clone())), value_of(std.text.trim(line[at + 1..].clone()))))
+    }
+    out
+}
+priv fn digit(b: u8) -> i32 { if b >= '0' && b <= '9' { (b - '0').to_i32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_i32() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_i32() + 10 } else { -1 } }
+
+/// Keys have `%20` for what isn't a letter, a digit or one of "_-.".
+priv fn key_of(s: str) -> str {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 2 < d.len() && digit(d[i + 1]) >= 0 && digit(d[i + 2]) >= 0 { out.push_byte((digit(d[i + 1]) * 16 + digit(d[i + 2])).to_u8()); i += 3 }
+        else { out.push_byte(d[i]); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn written_key(s: str) -> str {
+    let d: [u8] = s
+    let hex: [u8] = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for b in d {
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' || b == '\\' || b >= 128
+        if plain { out.push_byte(b) } else { out.push_byte('%'); out.push_byte(hex[(b >> 4).to_u64()]); out.push_byte(hex[(b & 15).to_u64()]) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Values are in quotes when they need to be, and have `\x1f` for control characters.
+priv fn value_of(s: str) -> str {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        i += 1
+        if b == '"' { continue }
+        if b != '\\' || i >= d.len() { out.push_byte(b); continue }
+        let e = d[i]
+        i += 1
+        if e == 'x' {
+            let v: u32 = 0
+            while i < d.len() && digit(d[i]) >= 0 { v = (v << 4 | digit(d[i]).to_u32()) & 0xffff; i += 1 }
+            out.push_str(std.text.from_scalar(v))
+        } else { out.push_byte(if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'r' { '\r' } else { e }) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn written_value(s: str) -> str {
+    let d: [u8] = s
+    let out = ""
+    let quotes = s.starts_with(" ") || s.ends_with(" ") || s.is_empty()
+    let from: u64 = 0
+    for i in 0..d.len() {
+        let b = d[i]
+        if b == ';' || b == ',' || b == '=' { quotes = true }
+        if b >= 32 && b != '"' && b != '\\' { continue }
+        out.push(s[from..i])
+        from = i + 1
+        out.push(if b == '\n' { "\\n" } else if b == '\t' { "\\t" } else if b == '\r' { "\\r" } else if b == '"' { "\\\"" } else if b == '\\' { "\\\\" } else { "\\x${b.to_u32()}" })
+        if b < 32 { quotes = true }
+    }
+    out.push(s[from..])
+    if quotes { "\"$out\"" } else { out }
+}
+priv fn written(known: [(str, str, str)]) -> str {
+    let out = ""
+    let sections: Vec<str> = []
+    for (s, _, _) in known { if !sections.contains(s) { sections.push(s.clone()) } }
+    for s in sections {
+        if !out.is_empty() { out.push("\n") }
+        out.push("[$s]\n")
+        for (a, k, v) in known { if a == s { out.push("${written_key(k)}=${written_value(v)}\n") } }
+    }
+    out
+}
+
+test "settings are read and written as the original does" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let at = "/tmp/folio-settings-${folio.sys.Sys.getpid()}"
+        let s = Settings { path: "$at/folio.conf" }
+        s.refresh()
+        assert s.sort_of("/home/x") == .Name && !s.folders_first()
+        s.set("General", "viewMode", "list")
+        s.set_sort("/home/x", .Newest)
+        assert s.sort_of("/home/x/a/b") == .Newest && s.sort_of("/home") == .Name
+        s.set_sort("/home/x/a = b", .Size)
+        assert folio.sys.read_text("$at/folio.conf") == "[General]\nviewMode=list\n\n[sorts]\n1\\path=/home/x\n1\\sort=modified\n2\\path=\"/home/x/a = b\"\n2\\sort=size\nsize=2\n"
+        s.set_sort("/home/x/a = b", .Newest)
+        let other = Settings { path: "$at/folio.conf" }
+        other.refresh()
+        assert other.known == s.known && other.known.len() == 4 && other.get("General", "viewMode") == "list"
+        let _ = folio.sys.unlink("$at/folio.conf")
+        let _ = folio.sys.unlink("$at/folio.conf.lock")
+        let _ = folio.sys.rmdir(at)
+    }
+}
