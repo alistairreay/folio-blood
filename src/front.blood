@@ -22,6 +22,8 @@ pub enum Over {
     /// A file's row, and whether it is on the arrow that opens a folder in place.
     File(u64, Which, i64, bool),
     Empty(u64, Which),
+    /// Beside the last column.
+    Blank(u64),
     Slider(u64, Which),
     Details(u64, u32, u32),
     Top(u32, u32),
@@ -120,6 +122,8 @@ pub struct Front {
     pub pop: folio.popup.Popup = folio.popup.Popup.new(),
     /// Where the pointer was last on it.
     pub pop_x: f64 = 0.0,
+    /// The button under the sidebar whose menu was opened last.
+    pub opened: u32 = 0,
     /// The pane that a menu is about, or a question; its half is covered by the latter.
     pub about: u64 = 0,
     drawn: [u64; 2] = [0; 2],
@@ -144,7 +148,7 @@ pub fn Front.cursor_spot(f: Front) -> (f64, f64) {
     let c = p.here.box
     if p.here.folder.cursor < 0 { return (c.x + std.num.min(c.w / 2.0, 120.0), c.y + 16.0) }
     let (y, h) = p.place_of(p.here.folder.cursor)
-    let x = if p.mode == .Grid { (p.here.folder.cursor % p.grid.columns).to_f64() * p.grid.wide + p.grid.wide / 2.0 } else { std.num.min(c.w / 2.0, 120.0) }
+    let x = if p.mode == .Grid { (p.here.folder.cursor % p.grid.columns).to_f64() * p.grid.wide + std.num.min(p.grid.wide / 2.0, 120.0) } else { std.num.min(c.w / 2.0, 120.0) }
     (c.x + (if f.mirrored { c.w - x } else { x }), c.y + y + h / 2.0 - p.here.scroll.at)
 }
 
@@ -196,7 +200,7 @@ pub fn Front.arrange(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk,
     }
 }
 
-priv fn Half.shows_empty_trash(h: Half) -> bool { h.pane.here.folder.path == h.pane.here.folder.trash && h.pane.here.folder.count() > 0 }
+priv fn Half.shows_empty_trash(h: Half) -> bool { h.pane.trashed && h.pane.here.folder.count() > 0 }
 /// What the banner says, if anything, and whether it is about something that went wrong.
 priv fn Half.saying(h: Half, w: folio.words.Words) -> (str, bool) {
     if !h.pane.message.is_empty() { return (w.say(h.pane.message), true) }
@@ -227,7 +231,8 @@ priv fn stir(h: u64, v: u64) -> u64 { let a = folio.scene.stir(low(h), low(v)); 
 pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
     if k.ink.full() { k.ink.forget(); f.epoch += 1; f.version += 1 }
     let scale = f.scene.scale
-    let state: [u64; 2] = [f.epoch, f.version]
+    // While its menu is open, a button looks like it.
+    let state: [u64; 2] = [f.epoch, f.version * 2 + (if f.pop.menu.is_some() { 1 } else { 0 })]
     let again = state != f.drawn
     f.drawn = state
     let whole = folio.scene.box(0.0, 0.0, f.wide, f.high)
@@ -245,7 +250,13 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
     f.pop = pop
 }
 pub fn Front.top_motion(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box) needs { folio.sys.Sys } { f.pop_x = x; f.pop.motion(f.scene, TOP, mut k, x, y, whole) }
-pub fn Front.top_press(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box, now: i64, shift: bool) -> bool needs { folio.sys.Sys } { f.keyboard = false; f.pop_x = x; f.pop.press(f.scene, TOP, mut k, x, y, whole, now, shift) }
+pub fn Front.top_press(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box, now: i64, shift: bool) -> bool needs { folio.sys.Sys } {
+    f.keyboard = false
+    f.pop_x = x
+    // Another click on the button that opened a menu only closes it.
+    let own = f.pop.menu.is_some() && f.opened != 0 && f.under(x, y) == Over.Foot(f.opened)
+    f.pop.press(f.scene, TOP, mut k, x, y, whole, now, shift) || own
+}
 pub fn Front.top_release(mut f: Front, x: f64, y: f64) { f.pop.release(f.scene, TOP, x, y) }
 /// Where text is typed, if a field takes any.
 pub fn Front.caret(f: Front) -> Option<folio.scene.Box> {
@@ -259,7 +270,6 @@ pub fn Front.split(mut f: Front, mut d: folio.desk.Desk) {
     let p = folio.pane.Pane.new(mut d)
     p.mode = f.halves[f.active].pane.mode
     p.zoom = f.halves[f.active].pane.zoom
-    p.here.folder.hidden = f.halves[f.active].pane.here.folder.hidden
     p.here.folder.filter = f.halves[f.active].pane.here.folder.filter.clone()
     p.answers = f.halves[f.active].pane.answers
     p.small = f.chooser
@@ -321,9 +331,10 @@ priv fn Front.draw_side(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
     let some: Vec<(u32, folio.icon.Icon, bool)> = []
     let pane = f.halves[f.active].pane.here.folder.sort
     if !f.chooser { some.push((HELP, .File, false)) }
-    if f.filters.len() > 1 { some.push((FILTER, .Filter, false)) }
+    let open = if f.pop.menu.is_some() { f.opened } else { 0 }
+    if f.filters.len() > 1 { some.push((FILTER, .Filter, open == FILTER)) }
     some.push((VIEW, match f.halves[f.active].pane.mode { .Columns => .Columns, .List => .List, .Grid => .Grid }, false))
-    some.push((SORT, sort_icon(pane), false))
+    some.push((SORT, sort_icon(pane), open == SORT))
     let n = some.len().to_f64()
     let x = ((left - n * size - (n - 1.0) * 4.0) / 2.0).floor()
     let y = 28.0 + 12.0
@@ -615,9 +626,11 @@ priv fn Front.draw_pill(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
     let st = k.style(14.0, t.tip_ink)
     let text = k.words.say(said)
     let size = k.at(18.0)
-    let line = k.ink.line_height(st.size)
     let w = std.num.min(size + 10.0 + k.ink.width(text, st).ceil() + 32.0, std.num.max(view.w - 24.0, 0.0))
-    let h = std.num.max(size, line) + 18.0
+    // In a narrow pane the words wrap.
+    let words = std.num.max(w - 42.0 - size, 0.0)
+    let high = k.ink.paragraph_height(words, text, st, false, 2)
+    let h = std.num.max(size, high) + 18.0
     let own = folio.scene.box(view.x + ((view.w - w) / 2.0).floor(), view.y + view.h - 24.0 - h, w, h)
     f.scene.layers[n].begin(scale)
     f.scene.layers[n].ground = 0
@@ -626,7 +639,7 @@ priv fn Front.draw_pill(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
     f.scene.layers[n].round(mut k.ink.masks, f.scene.layers[n].area(own), (if t.radius > 0.0 { std.num.min(h / 2.0, k.at(16.0)) } else { 0.0 }) * scale, t.tip, f.scene.layers[n].hair(), folio.theme.over(t.tip, t.ink, 0.16))
     f.scene.layers[n].lift()
     k.icon(mut f.scene.layers[n], icon, k.side(folio.scene.box(own.x + 16.0, own.y, size, h), own), size, t.tip_ink)
-    let _ = k.ink.label(mut f.scene.layers[n], k.side(folio.scene.box(own.x + 16.0 + size + 10.0, own.y, w - 42.0 - size, h), own), text, st, k.near())
+    let _ = k.ink.paragraph(mut f.scene.layers[n], k.side(folio.scene.box(own.x + 16.0 + size + 10.0, own.y, words, h), own).x, own.y + ((h - high) / 2.0).floor(), words, text, st, false, 2)
     f.scene.layers[n].end()
     if age > SAID { f.scene.layers[n].fade = (256 - (age - SAID) * 256 / GOING).to_u32() }
 }
@@ -672,7 +685,7 @@ pub fn Front.under(f: Front, x: f64, y: f64) -> Over {
             for c in 0..f.halves[i].pane.trail.len() { if f.halves[i].pane.trail[c].box.has(x, y) { return f.in_list(i, .Trail(c), x, y) } }
             if f.halves[i].pane.inside.box.has(x, y) { return f.in_list(i, .Inside, x, y) }
         }
-        return if f.halves[i].pane.here.box.has(x, y) { f.in_list(i, .Here, x, y) } else { .Empty(i, .Here) }
+        return if f.halves[i].pane.here.box.has(x, y) { f.in_list(i, .Here, x, y) } else { .Blank(i) }
     }
     .Nothing
 }

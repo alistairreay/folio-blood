@@ -20,15 +20,21 @@ pub const F5: u32 = 0xffc2
 pub const F10: u32 = 0xffc7
 pub const F11: u32 = 0xffc8
 pub const DELETE: u32 = 0xffff
+pub const INSERT: u32 = 0xff63
+pub const XF_COPY: u32 = 0x1008ff57
+pub const XF_PASTE: u32 = 0x1008ff6d
 pub const XF_BACK: u32 = 0x1008ff26
 pub const XF_FORWARD: u32 = 0x1008ff27
 pub const XF_REFRESH: u32 = 0x1008ff29
+
+/// Shift, Control and the like, which mean nothing by themselves, and keys without a name.
+pub fn is_modifier(sym: u32) -> bool { sym == 0 || sym >= 0xffe1 && sym <= 0xffee || sym >= 0xfe01 && sym <= 0xfe13 || sym == 0xff7f || sym == 0xff14 || sym == 0xff7e }
 
 /// The same key on the number pad, and letters without Shift or Caps Lock.
 pub fn plain(sym: u32) -> u32 {
     if sym == 0xff8d { return RETURN }
     if sym >= 0xff95 && sym <= 0xff9f {
-        let on: [u32; 11] = [HOME, LEFT, UP, RIGHT, DOWN, PAGE_UP, PAGE_DOWN, END, 0xff58, 0xff63, DELETE]
+        let on: [u32; 11] = [HOME, LEFT, UP, RIGHT, DOWN, PAGE_UP, PAGE_DOWN, END, 0xff58, INSERT, DELETE]
         return on[(sym - 0xff95).to_u64()]
     }
     if sym >= 'A' && sym <= 'Z' { sym + 32 } else { sym }

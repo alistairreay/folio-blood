@@ -277,7 +277,7 @@ priv fn remove_at(dir: i32, name: str) -> bool needs { folio.sys.Sys } {
     let _ = folio.sys.Sys.close(fd)
     folio.sys.unlink_at(dir, name, true) == 0
 }
-priv fn remove(path: str) -> bool needs { folio.sys.Sys } { remove_at(folio.sys.AT_FDCWD, path) }
+fn remove(path: str) -> bool needs { folio.sys.Sys } { remove_at(folio.sys.AT_FDCWD, path) }
 
 /// Deletes an item for good, in the trash or anywhere. A note goes once its item is gone, so that
 /// what is left of it can still be restored.
