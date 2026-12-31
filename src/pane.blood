@@ -80,6 +80,8 @@ pub struct Pane {
 pub fn Pane.new(mut d: folio.desk.Desk) -> Pane { Pane { id: d.number(), here: Column.new(mut d), inside: Column.new(mut d) } }
 
 pub fn Pane.path(p: Pane) -> str { p.here.folder.path.clone() }
+/// Whether the list and its cursor are those of the folder that is shown, not of the last one.
+pub fn Pane.is_settled(p: Pane) -> bool { p.here.folder.path == p.loaded }
 pub fn Pane.can_back(p: Pane) -> bool { p.at > 0 }
 pub fn Pane.can_forward(p: Pane) -> bool { p.at + 1 < p.history.len().to_i64() }
 
