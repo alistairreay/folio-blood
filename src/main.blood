@@ -96,7 +96,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         return 1
     }
     a.serve(mut jobs)
-    a.looks.take_fonts(mut a.kit)
+    let _ = a.looks.take_fonts(mut a.kit)
     let _ = a.looks.ask_hyprland(mut a.kit)
 
     let gpu_wanted = if o.renderer.is_empty() { PREFERS_GPU } else { o.renderer == "gpu" }
