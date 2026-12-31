@@ -620,7 +620,7 @@ pub fn Popup.press(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.
     p.last_press = now
     if p.menu.is_some() {
         let at = find(s, first, x, y)
-        if beside(at) { p.menu = .None; p.version += 1; return k.touch || p.dialog.is_some() || p.help || p.from.has(x, y) }
+        if beside(at) { p.menu = .None; p.version += 1; return p.dialog.is_some() || p.help || k.touch || p.from.has(x, y) }
         p.motion(s, first, mut k, x, y, now)
         let _ = p.tend(mut k, whole, now + RESTS)
         p.pressed = at

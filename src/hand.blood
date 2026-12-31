@@ -694,10 +694,12 @@ pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: foli
         on = f.halves[i].pane.inside.scroll.tick(seen) || on
         for t in 0..f.halves[i].pane.trail.len() { on = f.halves[i].pane.trail[t].scroll.tick(seen) || on }
     }
+    if k.touch && h.finger >= 0 && is_button(h.over) && rests(h) && d.now - h.since >= REST {
+        // One without a glyph says what it is for all the time, and can still be let go of.
+        if folio.tips.tell(mut f, k.words, d.now) { h.doing = .Telling } else { h.rested = true }
+    }
     if h.finger >= 0 && rests(h) && d.now - h.since >= REST {
-        // In touch mode a file is lifted, and has its menu beside it. A button without a glyph has
-        // said what it is for already, and can still be let go of.
-        if k.touch && is_button(h.over) { if folio.tips.tell(mut f, k.words, d.now) { h.doing = .Telling } else { h.rested = true }; return on }
+        // In touch mode a file is lifted, and has its menu beside it.
         if k.touch && h.over is .File(i, w, row, _) { h.doing = .Lifting; activate(mut f, i); to_files(mut f, mut d); folio.lifted.lift(mut f, mut d, i, w, row, h.x, h.y) }
         else { h.doing = .Resting; menu(mut f, mut h, mut d, h.x, h.y) }
     }
