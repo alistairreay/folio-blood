@@ -1,0 +1,290 @@
+/// What was done, so that it can be undone and redone. A change is a list of steps; undo takes them
+/// back from the last to the first, and each step turns around as it goes.
+namespace folio.ops
+
+/// Only the latest changes are kept, and only while Folio runs.
+const HISTORY: u64 = 50
+
+/// Which item it is, wherever it goes on its drive. Drives give the number of one that is gone to a
+/// new one, so when it was made counts too, where the drive knows (`born`, else 0).
+@derive(Copy, Eq, Hash)
+struct Item { device: u64 = 0, inode: u64 = 0, born: i64 = 0, kind: u32 = 0 }
+fn Item.of(s: folio.sys.Stat) -> Item { Item { device: s.device, inode: s.inode, born: s.born, kind: s.mode & 0o170000 } }
+fn Item.is_known(i: Item) -> bool { i.inode != 0 }
+
+/// One change to the disk. A move: the item is at `path` and came from `other`. Into or out of the
+/// trash (`trash`): it belongs at `path`, and lies in the trash at `other`, which is empty while
+/// it is at `path`.
+struct Step {
+    trash: bool = false,
+    path: str,
+    other: str = "",
+    /// So that undo never takes another put there since for it.
+    item: Item = Item {},
+    /// A folder a merge emptied and removed, which undo makes again with the mode and time it had,
+    /// or one a move that stopped partway made, which undo removes. It is `gone` while removed.
+    folder: bool = false, gone: bool = false,
+    mode: u32 = 0,
+    modified: i64 = 0,
+    /// What an undo stopped partway had moved of an item: put back before the item goes again,
+    /// and never redone.
+    back: bool = false,
+}
+
+/// Where a step's item is, and where turning the step takes it; nothing for the trash, where its
+/// name is only found then. A folder that is gone is nowhere, and comes back where it was.
+fn Step.ends(s: Step) -> (str, str) {
+    if s.folder { if s.gone { ("", s.path.clone()) } else { (s.path.clone(), "") } }
+    else if !s.trash { (s.path.clone(), s.other.clone()) }
+    else if s.other.is_empty() { (s.path.clone(), "") }
+    else { (s.other.clone(), s.path.clone()) }
+}
+priv fn found(path: str) -> Item needs { folio.sys.Sys } { if look(path) is .Some(s) { Item.of(s) } else { Item {} } }
+/// The step, knowing which item is where it leaves it.
+priv fn identified(move s: Step) -> Step needs { folio.sys.Sys } {
+    let now = s.ends().0
+    s.item = if now.is_empty() { Item {} } else { found(now) }
+    s
+}
+/// Whether the item at `path` is the one the step left there, as far as that is known.
+fn Step.left(s: Step, path: str) -> bool needs { folio.sys.Sys } {
+    !s.item.is_known() || found(path) == s.item
+}
+
+@derive(Copy, Eq)
+enum Kind { Renaming, Moving, Copying, Duplicating, MakingFolder, Compressing, Extracting, Trashing }
+/// What undo names: the kind of change, and the item or how many there were.
+struct Change { kind: Kind, name: str, count: i64, steps: Vec<Step> }
+
+/// Whether everything is where the steps left it, so that turning them does what it says: each item
+/// where it was put, and nothing in the place it goes back to. A sentence when not.
+priv fn unchanged(home: Home, steps: Vec<Step>, undoing: bool) -> folio.words.Said needs { folio.sys.Sys } {
+    // What the steps before have moved by then, which isn't on the disk yet.
+    let after: Map<str, bool> = Map.new()
+    let n = steps.len()
+    while n > 0 {
+        n -= 1
+        let step: view Step = steps[n]
+        let (now, next) = step.ends()
+        if !now.is_empty() {
+            let moved = after.lookup(now)
+            // What lies in the trash is the item that was trashed only while its note says so: once
+            // that was deleted for good, its name can have gone to another.
+            let stale = step.trash && !step.other.is_empty() && original_path(home, now) != step.path
+            if !(moved ?? folio.sys.exists(now)) || stale || moved.is_none() && !step.left(now) {
+                return folio.words.said(if undoing { "Can't undo that: %1 isn't where it was left." } else { "Can't redo that: %1 isn't where it was left." }, [folio.text.name_of(step.path)])
+            }
+        }
+        if !next.is_empty() && (after.lookup(next) ?? folio.sys.exists(next)) {
+            return folio.words.said(if undoing { "Can't undo that: %1 already exists in %2." } else { "Can't redo that: %1 already exists in %2." }, [folio.text.name_of(next), folio.text.name_of(folio.text.parent_of(next))])
+        }
+        if !now.is_empty() { let _ = after.insert(move now, false) }
+        if !next.is_empty() { let _ = after.insert(move next, true) }
+    }
+    folio.words.nothing()
+}
+
+/// Makes a step's change the other way and turns the step around. A move that doesn't all go leaves
+/// in `moved` the steps that put back what did.
+priv fn flip(mut r: Run, mut step: Step, mut moved: Vec<Step>, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    if step.folder { return flip_folder(mut r, mut step) }
+    if !step.trash {
+        // The folder it came from may have gone with it, as a merge's does.
+        let _ = folio.sys.make_dirs(folio.text.parent_of(step.other), 0o777)
+        let made = false
+        let went: Vec<Step> = []
+        if !put(mut r, step.path, step.other, true, true, mut made, mut went, job) { moved = move went; return false }
+        step = identified(Step { path: step.other.clone(), other: step.path.clone(), back: step.back })
+        return true
+    }
+    if step.other.is_empty() {
+        let why = ""
+        step.other = trash_writable(r.home, step.path, mut why)
+        if step.other.is_empty() { return r.fail("Couldn't move %1 to the trash: %2", [folio.text.name_of(step.path), why]) }
+    } else {
+        let back = restore_one(mut r, step.other, job)
+        if back.is_empty() { return false }
+        step.path = move back
+        step.other = ""
+    }
+    step = identified(step.clone())
+    true
+}
+
+/// Makes a folder again, or removes it.
+priv fn flip_folder(mut r: Run, mut step: Step) -> bool needs { folio.sys.Sys } {
+    let name = folio.text.name_of(step.path)
+    if step.gone {
+        // Open to its owner, so that what goes back in can; `settle` gives it its own mode then.
+        if folio.sys.mkdir(step.path, step.mode & 0o7777 | 0o700) < 0 { return r.fail("Couldn't create %1.", [name]) }
+        let was = step.item
+        step.gone = false
+        step = identified(step.clone())
+        if was.is_known() && step.item.is_known() { r.renumbered.push(Renumbered { was, now: step.item }) }
+        return true
+    }
+    if look(step.path) is .Some(now) { step.mode = now.mode }
+    if folio.sys.rmdir(step.path) < 0 { return r.fail("Couldn't remove %1.", [name]) }
+    // Removed, it stays known as the item it was.
+    step.gone = true
+    true
+}
+
+/// Trashes an item. A copy in a folder that was copied read-only, as its original was, can go only
+/// while its folder lets it, which then gets its permissions back.
+priv fn trash_writable(home: Home, path: str, mut why: str) -> str needs { folio.sys.Sys } {
+    let folder = folio.text.parent_of(path)
+    let locked: Option<folio.sys.Stat> = if folio.sys.access(folder, 2) { .None } else { folio.sys.stat(folder) }
+    if locked is .Some(s) { let _ = folio.sys.chmod(folder, s.mode & 0o7777 | 0o200) }
+    let there = trash_one(home, path, mut why)
+    if locked is .Some(s) { let _ = folio.sys.chmod(folder, s.mode & 0o7777) }
+    there
+}
+
+/// Undoes or redoes the steps from the last to the first. `r.steps` gets what is left to do and
+/// then what is done, turned around; the answer is how many are left.
+priv fn flip_all(mut r: Run, move steps: Vec<Step>, undoing: bool, job: folio.work.Job) -> u64 needs { folio.sys.Sys } {
+    let left = steps.len()
+    r.error = unchanged(r.home, steps, undoing)
+    r.expect(left, job)
+    let moved: Vec<Step> = []
+    while left > 0 && r.error.is_empty() && !job.stopped() {
+        let step = steps[left - 1].clone()
+        let whole = flip(mut r, mut step, mut moved, job)
+        steps[left - 1] = move step
+        if !whole { break }
+        left -= 1
+        r.count(job)
+    }
+    let done = steps.len()
+    // What went back into a folder that was made again changed it.
+    for i in left..done {
+        if steps[i].folder && !steps[i].gone {
+            let _ = folio.sys.chmod(steps[i].path, steps[i].mode & 0o7777)
+            let _ = folio.sys.set_times(steps[i].path, steps[i].modified, steps[i].modified)
+        }
+    }
+    for m in mut moved { m.back = true }
+    let out: Vec<Step> = Vec.with_capacity(done + moved.len())
+    let after = left + moved.len()
+    for i in 0..done {
+        // What was put back is done with.
+        if i < left || !steps[i].back { out.push(steps[i].clone()) }
+        if i + 1 == left { for m in moved { out.push(m.clone()) } }
+    }
+    r.steps = move out
+    after
+}
+
+// ---- what all panes share
+
+/// What work takes part in beside that of other panes: changing files, an undo or redo, or changing
+/// a drive. The last two run alone, so that nothing changes what they haven't reached yet.
+@derive(Copy, Eq)
+pub enum Lane { Files, History, Drive }
+
+/// The changes made in this Folio, whichever window made them, and the work under way in it.
+pub struct History {
+    pub home: Home,
+    undo: Vec<Change> = [],
+    redo: Vec<Change> = [],
+    working: u64 = 0,
+    alone: Option<Lane> = .None,
+    /// The paths each piece of work touches, and each clash that waits for an answer.
+    active: Vec<Active> = [],
+    next: u64 = 1,
+}
+struct Active { id: u64, paths: Vec<str> }
+
+pub fn History.new(move home: Home) -> History { History { home } }
+
+/// What the next undo does, "Undo Rename"; nothing when there is nothing to undo.
+pub fn History.undo_name(h: History) -> folio.words.Said {
+    if h.undo.is_empty() { return folio.words.nothing() }
+    folio.words.said(match h.undo[h.undo.len() - 1].kind {
+        .Renaming => "Undo Rename", .Moving => "Undo Move", .Copying => "Undo Copy", .Duplicating => "Undo Duplicate",
+        .MakingFolder => "Undo New Folder", .Compressing => "Undo Compress", .Extracting => "Undo Extract", .Trashing => "Undo Delete",
+    })
+}
+pub fn History.can_redo(h: History) -> bool { !h.redo.is_empty() }
+/// Whether any work is under way. Folio stays until it isn't, also without a window.
+pub fn History.is_working(h: History) -> bool { h.working > 0 }
+
+/// Whether work may start beside what is under way in every pane.
+pub fn History.can_start(h: History, lane: Lane) -> bool { if lane == .Files { h.alone.is_none() } else { h.working == 0 } }
+/// Counts work as under way. Answers its number, by which it is let go of.
+pub fn History.claim(mut h: History, lane: Lane, move paths: Vec<str>) -> u64 {
+    h.working += 1
+    if lane != .Files { h.alone = .Some(lane) }
+    h.note(move paths)
+}
+pub fn History.release(mut h: History, id: u64, lane: Lane) {
+    h.working -= 1
+    if lane != .Files { h.alone = .None }
+    let _ = h.forget(id)
+}
+fn History.note(mut h: History, move paths: Vec<str>) -> u64 {
+    let id = h.next
+    h.next += 1
+    h.active.push(Active { id, paths })
+    id
+}
+/// Answers the paths that were noted.
+fn History.forget(mut h: History, id: u64) -> Vec<str> { let paths = h.touched(id); h.active.retain { a => a.id != id }; paths }
+/// The paths a piece of work touches.
+fn History.touched(h: History, id: u64) -> Vec<str> { for a in h.active { if a.id == id { return a.paths.clone() } }; [] }
+
+/// Whether any of these is, holds or lies in something work is under way with.
+fn History.overlaps(h: History, paths: Vec<str>) -> bool {
+    for a in h.active {
+        for one in a.paths { for other in paths { if folio.text.inside(one, other) || folio.text.inside(other, one) { return true } } }
+    }
+    false
+}
+
+priv fn keep(mut list: Vec<Change>, move c: Change) {
+    list.push(move c)
+    if list.len() > HISTORY { let _ = list.try_remove(0) }
+}
+fn History.remember(mut h: History, move c: Change) {
+    keep(mut h.undo, move c)
+    h.redo.clear()
+}
+
+/// Has every change follow the items that were made again.
+fn History.renumber(mut h: History, list: Vec<Renumbered>) {
+    if list.is_empty() { return }
+    // An item made again more than once goes from what it was at first to what it is at last.
+    let now: Map<Item, Item> = Map.new()
+    let before: Map<Item, Item> = Map.new()
+    for r in list {
+        let first = before.lookup(r.was) ?? r.was
+        let _ = before.remove(r.was)
+        let _ = now.insert(first, r.now)
+        let _ = before.insert(r.now, first)
+    }
+    for i in 0..h.undo.len() { follow(mut h.undo[i], now) }
+    for i in 0..h.redo.len() { follow(mut h.redo[i], now) }
+}
+priv fn follow(mut c: Change, now: Map<Item, Item>) {
+    for i in 0..c.steps.len() {
+        if now.lookup(c.steps[i].item) is .Some(is) { c.steps[i].item = is }
+    }
+}
+
+/// What undoing or redoing a change did, in a sentence.
+fn Change.did(c: Change, undoing: bool) -> folio.words.Said {
+    let several = c.kind == .Extracting && c.count > 1
+    let key = match c.kind {
+        .Renaming => if undoing { "Undid renaming %1." } else { "Redid renaming %1." },
+        .Moving => if undoing { "Undid moving %Ln items." } else { "Redid moving %Ln items." },
+        .Copying => if undoing { "Undid copying %Ln items." } else { "Redid copying %Ln items." },
+        .Duplicating => if undoing { "Undid duplicating %1." } else { "Redid duplicating %1." },
+        .MakingFolder => if undoing { "Undid making %1." } else { "Redid making %1." },
+        .Compressing => if undoing { "Undid compressing into %1." } else { "Redid compressing into %1." },
+        .Extracting => if several { if undoing { "Undid extracting %Ln archives." } else { "Redid extracting %Ln archives." } }
+            else if undoing { "Undid extracting %1." } else { "Redid extracting %1." },
+        .Trashing => if undoing { "Undid moving %Ln items to the trash." } else { "Redid moving %Ln items to the trash." },
+    }
+    folio.words.Said { key, args: [c.name.clone()], count: if key.contains("%Ln") { c.count } else { -1 } }
+}

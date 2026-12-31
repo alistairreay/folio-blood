@@ -1,0 +1,695 @@
+/// What can be done to files, and how far it has got. A pane has an `Ops`, and all of them share a
+/// `History`. Neither ever waits: what is to be done stands in `Ops.wanted`. The main loop has
+/// `perform` do each on a thread, tells the pane how far it is with `Ops.told`, and hands the answer
+/// to `Ops.done`. Nothing is ever overwritten: a name that is taken is asked about first, and what
+/// is replaced goes to the trash.
+namespace folio.ops
+
+// ---- work
+
+/// A piece of work to be done on a thread. `id` finds the pane again.
+pub struct Ask { pub id: u64, home: Home, what: What }
+/// What came of it.
+pub struct Answer { pub id: u64, run: Run, left: u64 = 0, stopped: bool }
+
+enum What {
+    /// `sure` once the clashes have been asked about.
+    Transfer { paths: Vec<str>, folder: str, mode: Mode, choices: Map<str, Choice>, sure: bool }
+    Compress { paths: Vec<str> }
+    Extract { archives: Vec<str> }
+    Place { unpacked: Vec<Unpacked>, hidden: Vec<str>, choices: Map<str, Choice> }
+    /// Lets go of what was unpacked and isn't wanted after all.
+    Drop { hidden: Vec<str> }
+    Trash { paths: Vec<str> }
+    Restore { paths: Vec<str> }
+    Delete { paths: Vec<str> }
+    Empty
+    Flip { steps: Vec<Step>, undoing: bool }
+}
+
+/// Does what was asked, and only then returns. Runs on any thread.
+pub fn perform(move ask: Ask, job: folio.work.Job) -> Answer needs { folio.sys.Sys } {
+    let Ask { id, home, what } = move ask
+    let r = Run.new(home)
+    let left: u64 = 0
+    match move what {
+        .Transfer { paths, folder, mode, choices, sure } => {
+            if !sure { r.clashes = clashes(paths, folder) }
+            if r.clashes.is_empty() { transfer(mut r, paths, folder, mode, choices, job); r.into = move folder }
+        },
+        .Compress { paths } => compress(mut r, paths, job),
+        .Extract { archives } => extract(mut r, archives, job),
+        .Place { unpacked, hidden, choices } => { r.unpacked = move unpacked; r.hidden = move hidden; place(mut r, choices, job) },
+        .Drop { hidden } => { r.hidden = move hidden; clear_hidden(mut r) },
+        .Trash { paths } => each(mut r, paths, job) { mut r, path =>
+            let why = ""
+            let there = trash_one(r.home, path, mut why)
+            if there.is_empty() { r.failures.push(folio.words.said("%1 (%2)", [folio.text.name_of(path), why])) }
+            else { r.steps.push(identified(Step { trash: true, path: path.clone(), other: there })) }
+        },
+        .Restore { paths } => each(mut r, paths, job) { mut r, path =>
+            let to = restore_one(mut r, path, job)
+            if !to.is_empty() { r.made = [to] }
+            else if !r.error.is_empty() { r.failures.push(std.mem.replace(mut r.error, folio.words.nothing())) }
+        },
+        .Delete { paths } => each(mut r, paths, job) { mut r, path =>
+            if !delete_item(r.home, path) { r.failures.push(folio.words.said(path)) }
+        },
+        .Empty => {
+            r.expect(trash_count(home).to_u64(), job)
+            for dir in trash_dirs(home) { left += empty_trash(mut r, dir, job).to_u64() }
+        },
+        .Flip { steps, undoing } => { left = flip_all(mut r, move steps, undoing, job) },
+    }
+    Answer { id, run: move r, left, stopped: job.stopped() }
+}
+
+/// Does `one` with each of the outermost paths until it is stopped, and counts them.
+@inline
+priv fn each(mut r: Run, paths: Vec<str>, job: folio.work.Job, one: |mut Run, str| -> ()) needs { folio.sys.Sys } {
+    let outer = outermost(paths)
+    r.expect(outer.len(), job)
+    for path in outer {
+        if job.stopped() { break }
+        one(mut r, path)
+        r.count(job)
+    }
+}
+
+// ---- a pane
+
+/// What a pane has to say or show, in its order.
+pub enum Event {
+    /// Work was asked for and nothing is in its way: what was said about the work before has been
+    /// read.
+    Asked
+    Failed { why: folio.words.Said }
+    Notice { text: folio.words.Said }
+    /// Work ended: drives, folders and counts may be others now.
+    Finished
+    /// `folder` holds `name` now, which is to be selected.
+    Select { folder: str, name: str }
+    /// For pins and hidden folders to follow.
+    Renamed { from: str, to: str }
+    /// The permissions of these files changed.
+    Modes { paths: Vec<str> }
+    /// What was cut has moved. The clipboard lets go of it, if it still holds exactly these, cut.
+    LetGo { paths: Vec<str> }
+}
+
+@derive(Copy, Eq)
+enum Task { Copying, Moving, Duplicating, Compressing, Extracting, Placing, Trashing, Restoring, Deleting, Emptying, Undoing, Redoing, Foreign }
+
+/// Work under way, and what is needed to say how it ended.
+struct Doing {
+    id: u64,
+    task: Task,
+    lane: Lane = .Files,
+    /// Of the first item.
+    name: str = "",
+    count: i64 = 0,
+    /// Goes on beside the pane's main work, and isn't shown.
+    beside: bool = false,
+    paths: Vec<str> = [],
+    folder: str = "",
+    mode: Mode = .Copy,
+    cut: bool = false,
+    /// What is undone or redone; taken out of the history meanwhile.
+    change: Option<Change> = .None,
+}
+
+/// Work that waits for answers about the names it would take.
+struct Pending { note: u64, doing: Doing, clashes: Vec<Clash>, choices: Map<str, Choice> = Map.new(), unpacked: Vec<Unpacked>, hidden: Vec<str> }
+
+/// A copy or a move that waits for its turn.
+struct Queued { paths: Vec<str>, folder: str, mode: Mode, cut: bool, label: folio.words.Said }
+
+pub struct Ops {
+    /// For the main loop to take and have done.
+    pub wanted: Vec<Ask> = [],
+    /// For the window to take.
+    pub events: Vec<Event> = [],
+    /// What the work under way is doing, "Copying a.mov…"; nothing without any.
+    pub busy: folio.words.Said = folio.words.nothing(),
+    /// How far it has got, from 0 to 1; -1 when that isn't known.
+    pub progress: f64 = -1.0,
+    /// The number of the work that is to stop: the main loop stops its job. 0 for none.
+    pub stop: u64 = 0,
+    /// What letting go of the files dragged over a folder would do, "Copy to Pictures".
+    pub hint: folio.words.Said = folio.words.nothing(),
+    doing: Vec<Doing> = [],
+    pending: Option<Pending> = .None,
+    queue: Vec<Queued> = [],
+    hover: Hover = Hover {},
+    closed: bool = false,
+}
+struct Hover { paths: Vec<str> = [], folder: str = "", unkeyed: DropAction = .Copies }
+
+priv const WAIT: str = "Try again once the work under way is done."
+
+pub fn Ops.is_busy(o: Ops) -> bool { for d in o.doing { if !d.beside { return true } }; false }
+/// Whether a pane that was closed can go: nothing is under way in it, and nothing waits.
+pub fn Ops.at_rest(o: Ops) -> bool { o.doing.is_empty() && o.pending.is_none() && o.queue.is_empty() && o.wanted.is_empty() }
+
+fn Ops.fail(mut o: Ops, why: str) { o.events.push(.Failed { why: folio.words.said(why) }) }
+fn Ops.notice(mut o: Ops, move text: folio.words.Said) { o.events.push(.Notice { text }) }
+
+/// Whether nothing else runs or waits for an answer here, nor anything in another pane that this
+/// has to wait for. Says so when not, so that what is refused doesn't just do nothing.
+fn Ops.is_idle(mut o: Ops, h: History, lane: Lane = .Files) -> bool {
+    let idle = !o.is_busy() && o.pending.is_none() && h.can_start(lane)
+    if idle { o.events.push(.Asked) } else { o.fail(WAIT) }
+    idle
+}
+
+/// Counts work as under way and wants it done. `paths` are what it touches.
+fn Ops.begin(mut o: Ops, mut h: History, move doing: Doing, move what: What, move paths: Vec<str>) {
+    doing.id = h.claim(doing.lane, move paths)
+    o.wanted.push(Ask { id: doing.id, home: h.home.clone(), what })
+    if !doing.beside { o.show(doing, folio.work.Progress { done: 0, total: 0, items: 0, all: 0, note: "" }, folio.words.Words.english()) }
+    o.doing.push(move doing)
+}
+
+/// How far a job has got, for the main loop to tell a few times a second. `words` writes the sizes.
+pub fn Ops.told(mut o: Ops, id: u64, p: folio.work.Progress, words: folio.words.Words) {
+    for d in o.doing.clone() { if d.id == id && !d.beside && d.task != .Foreign { o.show(d, p, words) } }
+}
+fn Ops.show(mut o: Ops, d: Doing, p: folio.work.Progress, words: folio.words.Words) {
+    o.busy = d.label(p, words)
+    o.progress = if p.total < 0 { -1.0 } else if p.total > 0 { share(p.done, p.total) } else if p.all > 1 { share(p.items, p.all) } else { -1.0 }
+}
+priv fn share(done: i64, all: i64) -> f64 { std.num.clamp(done.to_f64() / all.to_f64(), 0.0, 1.0) }
+
+/// "Restoring 3 of 120 items…" once there are several, `one` before that.
+priv fn counting(p: folio.work.Progress, several: str, one: str, count: i64) -> folio.words.Said {
+    if p.all > 1 { folio.words.Said { key: several.clone(), args: ["${std.num.min(p.items + 1, p.all)}"], count: p.all } } else { folio.words.Said { key: one.clone(), count } }
+}
+fn Doing.named(d: Doing, key: str) -> folio.words.Said { folio.words.said(key, [d.name.clone()]) }
+/// What work says while it runs.
+fn Doing.label(d: Doing, p: folio.work.Progress, w: folio.words.Words) -> folio.words.Said {
+    let of_one = d.count == 1
+    match d.task {
+        .Copying | .Moving | .Duplicating => {
+            let moving = d.task == .Moving
+            if p.total > 0 && p.done > 0 {
+                let sizes: Vec<str> = [w.size(std.num.min(p.done, p.total)), w.size(p.total)]
+                if !of_one { return folio.words.Said { key: if moving { "Moving %Ln items: %1 of %2…" } else { "Copying %Ln items: %1 of %2…" }, args: sizes, count: d.count } }
+                let args: Vec<str> = [d.name.clone()]
+                args.append_move(move sizes)
+                return folio.words.said(if d.task == .Duplicating { "Duplicating %1: %2 of %3…" } else if moving { "Moving %1: %2 of %3…" } else { "Copying %1: %2 of %3…" }, move args)
+            }
+            if p.total == 0 && p.all > 1 { return counting(p, if moving { "Moving %L1 of %Ln items…" } else { "Copying %L1 of %Ln items…" }, "", 0) }
+            if of_one { d.named(if d.task == .Duplicating { "Duplicating %1…" } else if moving { "Moving %1…" } else { "Copying %1…" }) }
+            else { folio.words.Said { key: if moving { "Moving %Ln items…" } else { "Copying %Ln items…" }, count: d.count } }
+        },
+        .Compressing => {
+            let archive = if p.note.is_empty() { d.name.clone() } else { p.note.clone() }
+            if p.items > 0 && d.count > 1 { folio.words.Said { key: "Compressing %L1 of %Ln items into %2…", args: ["${std.num.min(p.items, d.count)}", archive], count: d.count } }
+            else { folio.words.said("Compressing into %1…", [archive]) }
+        },
+        .Extracting | .Placing => {
+            if !of_one { return if d.task == .Placing { folio.words.Said { key: "Extracting %Ln archives…", count: d.count } } else { counting(p, "Extracting %L1 of %Ln archives…", "Extracting %Ln archives…", d.count) } }
+            if d.task == .Extracting && p.items > 0 { folio.words.Said { key: "Extracting %1: %Ln items…", args: [d.name.clone()], count: p.items } } else { d.named("Extracting %1…") }
+        },
+        .Trashing => counting(p, "Moving %L1 of %Ln items to the trash…", "Moving %Ln items to the trash…", d.count),
+        .Restoring => counting(p, "Restoring %L1 of %Ln items…", "Restoring %Ln items…", d.count),
+        .Deleting => counting(p, "Deleting %L1 of %Ln items…", "Deleting %Ln items…", d.count),
+        .Emptying => counting(p, "Emptying the trash: %L1 of %Ln items…", "Emptying the trash…", -1),
+        .Undoing => counting(p, "Undoing %L1 of %Ln items…", "Undoing…", -1),
+        .Redoing => counting(p, "Redoing %L1 of %Ln items…", "Redoing…", -1),
+        .Foreign => folio.words.nothing(),
+    }
+}
+
+/// Stops the work under way at the next file; what is done stays done. What waits behind it still
+/// goes ahead: each of those is let go of on its own.
+pub fn Ops.cancel(mut o: Ops) { for d in o.doing { if !d.beside { o.stop = d.id } } }
+
+// ---- copies and moves
+
+/// What a transfer touches: the items, and what they become.
+priv fn touched(paths: Vec<str>, folder: str) -> Vec<str> {
+    let out = cleaned(paths)
+    for p in paths { out.push(folio.text.clean(folio.text.join(folder, folio.text.name_of(p)))) }
+    out
+}
+priv fn cleaned(paths: Vec<str>) -> Vec<str> { paths.map { p => folio.text.clean(p) } }
+
+/// Pastes what the clipboard holds. What was cut moves, and the clipboard then lets go of it, as
+/// pasting it again would find nothing.
+pub fn Ops.paste(mut o: Ops, mut h: History, paths: Vec<str>, cut: bool, folder: str) needs { folio.sys.Sys } {
+    if paths.is_empty() { return }
+    // Only Delete puts things in the trash, with the note Restore needs.
+    if !folio.sys.is_dir(folder) || in_trash(h.home, folder) { o.fail("Files can't be pasted here."); return }
+    let _ = o.transfer_or_wait(mut h, paths, folder, if cut { .Move } else { .Copy }, cut)
+}
+
+/// Takes files that were dropped. Answers what to tell the program they came from: only a move that
+/// starts right away is one, as a program that hears "moved" may remove its originals, and one that
+/// waits can still be taken out of the queue. `.None` when they can't be dropped here.
+pub fn Ops.drop(mut o: Ops, mut h: History, paths: Vec<str>, folder: str, mode: Mode) -> Option<DropAction> needs { folio.sys.Sys } {
+    if !can_drop(h.home, paths, folder) { return .None }
+    let action = drop_action(paths, folder, mode)
+    let started = o.transfer_or_wait(mut h, paths, folder, mode, false)
+    .Some(if started && action == .Moves { .Moves } else { .Copies })
+}
+
+fn Ops.can_transfer(o: Ops, h: History, paths: Vec<str>, folder: str) -> bool { !o.is_busy() && o.pending.is_none() && h.can_start(.Files) && !h.overlaps(touched(paths, folder)) }
+
+/// Starts a copy or a move, or has it wait its turn while other work is under way, as other file
+/// managers do. Answers whether it started.
+fn Ops.transfer_or_wait(mut o: Ops, mut h: History, paths: Vec<str>, folder: str, mode: Mode, cut: bool) -> bool needs { folio.sys.Sys } {
+    o.events.push(.Asked)
+    // A drop says what its first item does; each is moved or copied by its own drive.
+    let moving = mode == .Move || mode == .Drop && same_drive(paths[0], folder)
+    if o.queue.is_empty() && o.can_transfer(h, paths, folder) { o.start_transfer(mut h, paths, folder, mode, cut, moving); return true }
+    let label = if paths.len() == 1 { folio.words.said(if moving { "Move %1 to %2" } else { "Copy %1 to %2" }, [folio.text.name_of(paths[0]), title(folder)]) }
+        else { folio.words.Said { key: if moving { "Move %Ln items to %1" } else { "Copy %Ln items to %1" }, args: [title(folder)], count: paths.len().to_i64() } }
+    o.queue.push(Queued { paths: paths.clone(), folder: folder.clone(), mode, cut, label })
+    false
+}
+fn Ops.start_transfer(mut o: Ops, mut h: History, paths: Vec<str>, folder: str, mode: Mode, cut: bool, moving: bool) {
+    let d = Doing { id: 0, task: if moving { .Moving } else { .Copying }, name: folio.text.name_of(paths[0]), count: paths.len().to_i64(), paths: paths.clone(), folder: folder.clone(), mode, cut }
+    o.begin(mut h, move d, .Transfer { paths: paths.clone(), folder: folder.clone(), mode, choices: Map.new(), sure: false }, touched(paths, folder))
+}
+
+/// Starts what waited, once nothing is in its way. For the main loop to call for every pane after
+/// work ended, a clash was answered or dropped, or a pane was closed, in whichever pane.
+pub fn Ops.wake(mut o: Ops, mut h: History) needs { folio.sys.Sys } {
+    // Nobody is left to answer in a closed pane: what it asked about is let go of.
+    if o.closed { o.drop_clash(mut h) }
+    while !o.queue.is_empty() && o.can_transfer(h, o.queue[0].paths, o.queue[0].folder) {
+        let .Some(q) = o.queue.try_remove(0) else { return }
+        let moving = q.mode == .Move || q.mode == .Drop && same_drive(q.paths[0], q.folder)
+        o.start_transfer(mut h, q.paths, q.folder, q.mode, q.cut, moving)
+    }
+}
+/// The copies and moves that wait, each said as what it will do.
+pub fn Ops.waiting(o: Ops) -> Vec<folio.words.Said> { o.queue.map { q => q.label.clone() } }
+/// Lets go of one that waits.
+pub fn Ops.dequeue(mut o: Ops, mut h: History, i: u64) needs { folio.sys.Sys } { let _ = o.queue.try_remove(i); o.wake(mut h) }
+/// Lets go of all that wait; the work under way goes on.
+pub fn Ops.clear_queue(mut o: Ops) { o.queue.clear() }
+/// The pane is closed: its work and what waits still finish, and `at_rest` says when it can go.
+pub fn Ops.close(mut o: Ops, mut h: History) needs { folio.sys.Sys } { o.closed = true; o.wake(mut h) }
+
+/// A copy beside the original. That never clashes, so there is nothing to ask.
+pub fn Ops.duplicate(mut o: Ops, mut h: History, path: str) {
+    if !o.is_idle(h) { return }
+    let folder = folio.text.parent_of(path)
+    let d = Doing { id: 0, task: .Duplicating, name: folio.text.name_of(path), count: 1, folder: folder.clone() }
+    o.begin(mut h, move d, .Transfer { paths: [path.clone()], folder: folder.clone(), mode: .Copy, choices: Map.new(), sure: true }, touched([path.clone()], folder))
+}
+
+// ---- clashes
+
+/// The clash that is asked about, and how many come after it.
+pub fn Ops.clash(o: Ops) -> Option<Clash> {
+    if o.pending is .Some(p) {
+        let c = p.clashes[p.choices.len()].clone()
+        c.others = p.clashes.len() - p.choices.len() - 1
+        return .Some(c)
+    }
+    .None
+}
+/// Answers it, and with `for_all` the ones after it. The last answer starts the work.
+pub fn Ops.answer_clash(mut o: Ops, mut h: History, choice: Choice, for_all: bool) {
+    let .Some(p) = std.mem.take(mut o.pending) else { return }
+    while p.choices.len() < p.clashes.len() {
+        let _ = p.choices.insert(p.clashes[p.choices.len()].path.clone(), choice)
+        if !for_all { break }
+    }
+    if p.choices.len() < p.clashes.len() { o.pending = .Some(move p); return }
+    let Pending { note, doing, choices, unpacked, hidden, .. } = move p
+    let paths = h.forget(note)
+    if !h.can_start(.Files) {
+        o.fail(WAIT)
+        o.let_go(mut h, move hidden)
+        return
+    }
+    let what: What = if doing.task == .Extracting { doing.task = .Placing; .Place { unpacked, hidden, choices } }
+        else { .Transfer { paths: doing.paths.clone(), folder: doing.folder.clone(), mode: doing.mode, choices, sure: true } }
+    o.begin(mut h, move doing, move what, move paths)
+}
+/// Cancels the whole piece of work the clash was asked for.
+pub fn Ops.drop_clash(mut o: Ops, mut h: History) {
+    let .Some(p) = std.mem.take(mut o.pending) else { return }
+    let _ = h.forget(p.note)
+    let Pending { hidden, .. } = move p
+    o.let_go(mut h, move hidden)
+}
+/// Has the hidden folders removed whose contents aren't wanted after all.
+fn Ops.let_go(mut o: Ops, mut h: History, move hidden: Vec<str>) {
+    if !hidden.is_empty() { o.begin(mut h, Doing { id: 0, task: .Foreign, beside: true }, .Drop { hidden }, []) }
+}
+
+// ---- everything else
+
+pub fn Ops.compress(mut o: Ops, mut h: History, paths: Vec<str>) {
+    if paths.is_empty() || !o.is_idle(h) { return }
+    let name = if paths.len() == 1 { folio.text.name_of(paths[0]) } else { h.home.names.archive.clone() }
+    o.begin(mut h, Doing { id: 0, task: .Compressing, name: "$name.zip", count: paths.len().to_i64() }, .Compress { paths: paths.clone() }, cleaned(paths))
+}
+
+/// Unpacks each archive beside itself: one that holds one item gives that, one of several a folder
+/// named after it.
+pub fn Ops.extract(mut o: Ops, mut h: History, archives: Vec<str>) {
+    if archives.is_empty() || !o.is_idle(h) { return }
+    o.begin(mut h, Doing { id: 0, task: .Extracting, name: folio.text.name_of(archives[0]), count: archives.len().to_i64() }, .Extract { archives: archives.clone() }, cleaned(archives))
+}
+
+/// Moves items to the trash, also beside other work in this pane that doesn't touch them.
+pub fn Ops.trash(mut o: Ops, mut h: History, paths: Vec<str>) { let _ = o.beside(mut h, paths, .Trashing, .Trash { paths: paths.clone() }) }
+/// Deletes items for good, in the trash or anywhere. That can't be undone, and what is deleted
+/// can't be redone either, so the redos go.
+pub fn Ops.delete_forever(mut o: Ops, mut h: History, paths: Vec<str>) { if o.beside(mut h, paths, .Deleting, .Delete { paths: paths.clone() }) { h.redo.clear() } }
+fn Ops.beside(mut o: Ops, mut h: History, paths: Vec<str>, task: Task, move what: What) -> bool {
+    if paths.is_empty() { return false }
+    let beside = o.is_busy()
+    let touched = cleaned(paths)
+    if o.pending.is_some() || !h.can_start(.Files) || h.overlaps(touched) { o.fail(WAIT); return false }
+    if !beside { o.events.push(.Asked) }
+    o.begin(mut h, Doing { id: 0, task, name: folio.text.name_of(paths[0]), count: paths.len().to_i64(), beside }, move what, move touched)
+    true
+}
+
+/// Puts items back where they came from.
+pub fn Ops.restore(mut o: Ops, mut h: History, paths: Vec<str>) {
+    if !paths.is_empty() && o.is_idle(h) { o.begin(mut h, Doing { id: 0, task: .Restoring, count: paths.len().to_i64() }, .Restore { paths: paths.clone() }, []) }
+}
+pub fn Ops.empty_trash(mut o: Ops, mut h: History) {
+    if !o.is_idle(h) { return }
+    h.redo.clear()
+    o.begin(mut h, Doing { id: 0, task: .Emptying }, .Empty, [])
+}
+
+pub fn Ops.undo(mut o: Ops, mut h: History) { o.turn(mut h, true) }
+pub fn Ops.redo(mut o: Ops, mut h: History) { o.turn(mut h, false) }
+fn Ops.turn(mut o: Ops, mut h: History, undoing: bool) {
+    if (if undoing { h.undo.is_empty() } else { h.redo.is_empty() }) { o.notice(folio.words.said(if undoing { "There's nothing to undo." } else { "There's nothing to redo." })); return }
+    if !o.is_idle(h, .History) { return }
+    // Taken out while it runs; nothing else changes the history meanwhile.
+    let .Some(change) = (if undoing { h.undo.try_pop() } else { h.redo.try_pop() }) else { return }
+    let steps = change.steps.clone()
+    o.begin(mut h, Doing { id: 0, task: if undoing { .Undoing } else { .Redoing }, lane: .History, change: .Some(move change) }, .Flip { steps, undoing }, [])
+}
+
+/// Another module's work, a drive being formatted say, that takes the pane as if it were its own:
+/// it shows in `busy` and `progress`, and `cancel` stops it. Answers its number, or 0 when other
+/// work is in its way, which has then been said. `end_other` ends it.
+pub fn Ops.begin_other(mut o: Ops, mut h: History, lane: Lane, move label: folio.words.Said) -> u64 {
+    if !o.is_idle(h, lane) { return 0 }
+    let id = h.claim(lane, [])
+    o.doing.push(Doing { id, task: .Foreign, lane })
+    o.busy = move label
+    id
+}
+pub fn Ops.end_other(mut o: Ops, mut h: History, id: u64) { let _ = o.ended(mut h, id) }
+
+// ---- at once
+
+/// Renames an item. Answers nothing, or why not, for the dialog that asks. It is one call to the
+/// system and done at once.
+pub fn Ops.rename(mut o: Ops, mut h: History, path: str, name: str) -> folio.words.Said needs { folio.sys.Sys } {
+    let clean = std.text.trim(name)
+    let old = folio.text.name_of(path)
+    if clean.is_empty() || clean == old { return folio.words.nothing() }
+    if clean.contains("/") { return folio.words.said("A name can't contain \"/\".") }
+    if !h.can_start(.Files) { return folio.words.said(WAIT) }
+    let folder = folio.text.parent_of(path)
+    let to = folio.text.join(folder, clean)
+    let r = rename_to(h.home, path, to)
+    if r < 0 { return if r == -folio.sys.EEXIST { folio.words.said("%1 already exists here.", [clean]) } else { folio.words.said("Couldn't rename %1.", [old]) } }
+    h.remember(Change { kind: .Renaming, name: old, count: 1, steps: [identified(Step { path: to.clone(), other: path.clone() })] })
+    o.events.push(.Renamed { from: path.clone(), to })
+    o.events.push(.Select { folder, name: clean })
+    folio.words.nothing()
+}
+/// A rename that replaces nothing, on any drive, and can change just the case of a name.
+priv fn rename_to(home: Home, from: str, to: str) -> i64 needs { folio.sys.Sys } {
+    if folio.sys.exists(to) {
+        if !same_item(from, to) || !from.eq_fold(to) { return -folio.sys.EEXIST }
+        // On a drive where both names are one, that rename does nothing: it goes by another name.
+        let part = "$from.${folio.sys.Sys.getpid()}.part"
+        let r = rename_free(home, from, part)
+        if r < 0 { return r }
+        let r = rename_free(home, part, to)
+        if r < 0 { let _ = rename_free(home, part, from) }
+        return r
+    }
+    let r = rename_free(home, from, to)
+    if r == -folio.sys.EXDEV && !folio.sys.exists(to) { folio.sys.rename(from, to) } else { r }
+}
+
+/// Makes a folder. Answers nothing, or why not.
+pub fn Ops.create_folder(mut o: Ops, mut h: History, folder: str, name: str) -> folio.words.Said needs { folio.sys.Sys } {
+    let clean = std.text.trim(name)
+    if clean.is_empty() { return folio.words.nothing() }
+    if clean.contains("/") { return folio.words.said("A name can't contain \"/\".") }
+    if !h.can_start(.Files) { return folio.words.said(WAIT) }
+    if !folio.sys.is_dir(folder) || in_trash(h.home, folder) { return folio.words.said("Folders can't be made here.") }
+    let path = folio.text.clean(folio.text.join(folder, clean))
+    let r = folio.sys.mkdir(path)
+    if r < 0 { return if r == -folio.sys.EEXIST { folio.words.said("%1 already exists here.", [clean]) } else { folio.words.said("Couldn't create a folder here.") } }
+    h.remember(Change { kind: .MakingFolder, name: clean.clone(), count: 1, steps: [identified(Step { trash: true, path })] })
+    o.events.push(.Select { folder: folder.clone(), name: clean })
+    folio.words.nothing()
+}
+
+/// Whether these are all files of one's own, which can be made to run or not. A folder's x means
+/// something else, and a link has none.
+pub fn can_set_executable(paths: Vec<str>) -> bool needs { folio.sys.Sys } { all_own(paths, 0) }
+/// Whether each of them can run already.
+pub fn is_executable(paths: Vec<str>) -> bool needs { folio.sys.Sys } { all_own(paths, 0o100) }
+priv fn all_own(paths: Vec<str>, bits: u32) -> bool needs { folio.sys.Sys } {
+    let me = folio.sys.Sys.geteuid()
+    for p in paths {
+        let .Some(s) = look(p) else { return false }
+        if !s.is_file() || s.uid != me || s.mode & bits != bits { return false }
+    }
+    !paths.is_empty()
+}
+
+pub fn Ops.set_executable(mut o: Ops, h: History, paths: Vec<str>, on: bool) needs { folio.sys.Sys } {
+    // A copy that is still being written takes over its original's mode at the end.
+    if paths.is_empty() || !o.is_idle(h) { return }
+    let changed: Vec<str> = []
+    let failures: Vec<folio.words.Said> = []
+    for p in paths {
+        let r = set_bits(p, on)
+        if r == 0 { changed.push(p.clone()) } else if r < 0 { failures.push(folio.words.said("%1 (%2)", [folio.text.name_of(p), folio.sys.reason(r)])) }
+    }
+    if !changed.is_empty() { o.events.push(.Modes { paths: changed }) }
+    if !failures.is_empty() {
+        o.events.push(.Failed { why: folio.words.Said { key: if on { "Couldn't make %1 executable." } else { "Couldn't make %1 not executable." }, parts: [folio.words.together(move failures, ", ")] } })
+    }
+}
+/// Answers 0, `-errno`, or 1 for a folder, a link or someone else's file, which is left alone.
+priv fn set_bits(path: str, on: bool) -> i64 needs { folio.sys.Sys } {
+    // Looked at and changed through one handle, so that a link put into the path meanwhile can't
+    // send the change elsewhere. The handle itself can't be changed, but what /proc says it is can.
+    let fd = folio.sys.open(path, folio.sys.O_PATH | folio.sys.o_nofollow())
+    if fd < 0 { return fd.to_i64() }
+    let handle = "/proc/self/fd/$fd"
+    let r: i64 = 1
+    if folio.sys.stat(handle) is .Some(s) {
+        // Whoever may read it may run it, so that a private file stays private; off, nobody may.
+        let mode = if on { s.mode | (s.mode & 0o444) >> 2 } else { s.mode & ~0o111u32 }
+        if s.is_file() && s.uid == folio.sys.Sys.geteuid() { r = folio.sys.chmod(handle, mode & 0o7777) }
+    }
+    let _ = folio.sys.Sys.close(fd)
+    r
+}
+
+// ---- work that ended
+
+/// Lets go of work that ended.
+fn Ops.ended(mut o: Ops, mut h: History, id: u64) -> Option<Doing> {
+    let i = o.doing.find_index { d => d.id == id } ?? return .None
+    let .Some(d) = o.doing.try_remove(i) else { return .None }
+    h.release(id, d.lane)
+    if o.stop == id { o.stop = 0 }
+    if !d.beside { o.busy = folio.words.nothing(); o.progress = -1.0 }
+    o.events.push(.Finished)
+    .Some(d)
+}
+
+/// Takes the answer to something wanted. Every pane is to be woken after it.
+pub fn Ops.done(mut o: Ops, mut h: History, move answer: Answer) {
+    let paths = h.touched(answer.id)
+    let .Some(d) = o.ended(mut h, answer.id) else { return }
+    let Answer { run: r, left, stopped, .. } = move answer
+    h.renumber(r.renumbered)
+    if !r.clashes.is_empty() { o.ask(mut h, move d, move r, move paths); return }
+    let error = !r.error.is_empty()
+    let several = r.failures.len()
+    let nothing = r.steps.is_empty()
+    let stop = folio.words.Said { key: "Stopped after %L1 of %Ln items.", args: ["${r.done}"], count: r.all }
+    match d.task {
+        .Copying | .Moving | .Duplicating => {
+            if d.cut && !error && !stopped { o.events.push(.LetGo { paths: d.paths.clone() }) }
+            if !nothing { h.remember(Change { kind: if d.task == .Copying { .Copying } else if d.task == .Moving { .Moving } else { .Duplicating }, name: d.name.clone(), count: r.made.len().to_i64(), steps: r.steps.clone() }) }
+            if !error && stopped { o.notice(move stop) }
+        },
+        .Compressing => {
+            if !nothing { h.remember(Change { kind: .Compressing, name: r.made[0].clone(), count: 1, steps: r.steps.clone() }) }
+            else if !error && stopped { o.notice(folio.words.said("Stopped compressing; no archive was made.")) }
+        },
+        .Extracting | .Placing => {
+            if several > 0 && !stopped { o.events.push(.Failed { why: folio.words.together(r.failures.clone()) }) }
+            if !nothing { h.remember(Change { kind: .Extracting, name: r.unpacked[0].archive.clone(), count: r.unpacked.len().to_i64(), steps: r.steps.clone() }) }
+            if !error && stopped {
+                o.notice(if d.count > 1 { folio.words.said(if nothing { "Stopped extracting; nothing was extracted." } else { "Stopped extracting; only part was extracted." }) }
+                    else { folio.words.said(if nothing { "Stopped extracting %1; nothing was extracted." } else { "Stopped extracting %1; only part of it was extracted." }, [d.name.clone()]) })
+            }
+        },
+        .Trashing => {
+            if !nothing { h.remember(Change { kind: .Trashing, name: d.name.clone(), count: r.steps.len().to_i64(), steps: r.steps.clone() }) }
+            if several > 0 { o.events.push(.Failed { why: folio.words.Said { key: "Couldn't move to the trash: %1", parts: [folio.words.together(r.failures.clone(), ", ")] } }) }
+            else if stopped { o.notice(move stop) }
+        },
+        .Restoring => {
+            if several > 0 { o.events.push(.Failed { why: folio.words.together(r.failures.clone()) }) }
+            else if stopped { o.notice(move stop) }
+            else if !r.made.is_empty() {
+                o.notice(if d.count == 1 { folio.words.said("Restored %1 to %2.", [folio.text.name_of(r.made[0]), folio.text.parent_of(r.made[0])]) } else { folio.words.Said { key: "Restored %Ln items.", count: d.count } })
+            }
+            return
+        },
+        .Deleting => {
+            if several > 0 { o.events.push(.Failed { why: folio.words.Said { key: "Couldn't delete %Ln items.", count: several.to_i64() } }) }
+            else if stopped { o.notice(move stop) }
+        },
+        .Emptying => o.notice(if stopped { move stop } else { folio.words.Said { key: "Emptied the trash: %Ln items deleted.", count: left.to_i64() } }),
+        .Undoing | .Redoing => {
+            if d.change is .Some(c) { o.turned(mut h, c, r.steps, left, d.task == .Undoing) }
+            if !error {
+                if stopped && left > 0 { o.notice(move stop) }
+                else if d.change is .Some(c) { o.notice(c.did(d.task == .Undoing)) }
+            }
+        },
+        .Foreign => {},
+    }
+    if error { o.events.push(.Failed { why: r.error.clone() }) }
+    if !r.made.is_empty() { o.events.push(.Select { folder: r.into.clone(), name: r.made[0].clone() }) }
+}
+
+/// Names are taken where things are to go: that is asked about before anything moves.
+fn Ops.ask(mut o: Ops, mut h: History, move d: Doing, move r: Run, move paths: Vec<str>) {
+    let Run { failures, clashes, unpacked, hidden, .. } = move r
+    if !failures.is_empty() { o.events.push(.Failed { why: folio.words.together(move failures) }) }
+    // What was unpacked goes beside its archive.
+    if !unpacked.is_empty() { paths = unpacked.map { u => folio.text.join(u.into, folio.text.name_of(u.item)) } }
+    o.pending = .Some(Pending { note: h.note(move paths), doing: d, clashes, unpacked, hidden })
+}
+
+/// Puts what was undone or redone over to the other list, turned around so that it goes back the
+/// last first as well; what wasn't stays.
+fn Ops.turned(mut o: Ops, mut h: History, c: Change, steps: Vec<Step>, left: u64, undoing: bool) {
+    let rest: Vec<Step> = []
+    let turned: Vec<Step> = []
+    for i in 0..steps.len() { if i < left { rest.push(steps[i].clone()) } else { turned.push(steps[i].clone()) } }
+    if c.kind == .Renaming { for s in turned { if !s.trash && !s.folder { o.events.push(.Renamed { from: s.other.clone(), to: s.path.clone() }) } } }
+    // What is back in a folder is selected there, as after a paste.
+    for s in turned {
+        if !s.folder && (!s.trash || s.other.is_empty()) { o.events.push(.Select { folder: folio.text.parent_of(s.path), name: folio.text.name_of(s.path) }); break }
+    }
+    turned.reverse()
+    let again = Change { kind: c.kind, name: c.name.clone(), count: c.count, steps: turned }
+    let still = Change { kind: c.kind, name: c.name.clone(), count: c.count, steps: rest }
+    if !still.steps.is_empty() { if undoing { h.undo.push(still.clone()) } else { h.redo.push(still.clone()) } }
+    if !again.steps.is_empty() { if undoing { keep(mut h.redo, move again) } else { keep(mut h.undo, move again) } }
+}
+
+// ---- dropping
+
+/// What a drop does with the keys that are held: Ctrl copies, Shift moves, and neither leaves it to
+/// the drives.
+pub fn drop_mode(ctrl: bool, shift: bool) -> Mode { if ctrl { .Copy } else if shift { .Move } else { .Drop } }
+
+/// Whether files can be dropped on `folder`: not on themselves, nor into the trash, which only
+/// Delete fills, nor where they are already.
+pub fn can_drop(home: Home, paths: Vec<str>, folder: str) -> bool needs { folio.sys.Sys } {
+    if !folio.sys.is_dir(folder) || in_trash(home, folder) { return false }
+    let folder = folio.text.clean(folder)
+    let real = folio.sys.real_path(folder)
+    let any = false
+    for p in paths {
+        let path = folio.text.clean(p)
+        if path == folder || holds(path, folder) { return false }
+        if folio.sys.real_path(folio.text.parent_of(path)) != real { any = true }
+    }
+    any
+}
+
+/// What a drop does with its files, each by its own drive.
+@derive(Copy, Eq)
+pub enum DropAction { Copies, Moves, Both }
+pub fn drop_action(paths: Vec<str>, folder: str, mode: Mode) -> DropAction needs { folio.sys.Sys } {
+    if mode != .Drop { return if mode == .Move { .Moves } else { .Copies } }
+    let drive = drive_of(folder)
+    let moves = false
+    let copies = false
+    for p in paths { if drive.has(p) { moves = true } else { copies = true } }
+    if moves && copies { .Both } else if moves { .Moves } else { .Copies }
+}
+pub fn drop_hint(action: DropAction, folder: str) -> folio.words.Said {
+    folio.words.said(match action { .Moves => "Move to %1", .Copies => "Copy to %1", .Both => "Move some and copy others to %1" }, [title(folio.text.clean(folder))])
+}
+/// Files are held over `folder`: `hint` says what a drop would do with these keys. To be called
+/// again when a key goes down or up.
+pub fn Ops.hover_drop(mut o: Ops, paths: Vec<str>, folder: str, mode: Mode) needs { folio.sys.Sys } {
+    if folder.is_empty() { o.end_hover(); return }
+    // Worked out once for each folder.
+    if folder != o.hover.folder || paths != o.hover.paths { o.hover = Hover { paths: paths.clone(), folder: folder.clone(), unkeyed: drop_action(paths, folder, .Drop) } }
+    o.hint = drop_hint(if mode == .Drop { o.hover.unkeyed } else if mode == .Move { .Moves } else { .Copies }, folder)
+}
+/// They left that folder; what another folder said meanwhile stays.
+pub fn Ops.leave_drop(mut o: Ops, folder: str) { if folder == o.hover.folder { o.end_hover() } }
+pub fn Ops.end_hover(mut o: Ops) { o.hover = Hover {}; o.hint = folio.words.nothing() }
+
+// ---- the clipboard
+
+/// Files as the desktops write them (x-special/gnome-copied-files), copied or cut.
+pub fn gnome_files(paths: Vec<str>, cut: bool) -> str {
+    let out = if cut { "cut" } else { "copy" }
+    for p in paths { out.push("\n"); out.push(folio.text.file_uri(p)) }
+    out
+}
+/// Files as text/uri-list, also for dragging them.
+pub fn uri_list(paths: Vec<str>) -> str { std.text.join(paths.map { p => folio.text.file_uri(p) }, "\r\n") }
+/// Their paths as text, so that pasting into a terminal or an editor gives those.
+pub fn plain_paths(paths: Vec<str>) -> str { std.text.join(paths, "\n") }
+
+/// The files in what `gnome_files` or another program wrote, and whether they were cut.
+pub fn parse_gnome_files(text: str, mut cut: bool) -> Vec<str> {
+    cut = std.text.trim(folio.text.before(text, "\n")) == "cut"
+    parse_uri_list(folio.text.after(text, "\n"))
+}
+/// The files of this machine in a text/uri-list.
+pub fn parse_uri_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in std.text.split(text, "\n") {
+        let path = folio.text.path_of(std.text.trim(line))
+        if !path.is_empty() { out.push(path) }
+    }
+    out
+}
+/// Whether an item is cut: it, or a folder above it, which takes it along. `cut` has clean paths.
+pub fn is_cut(cut: Set<str>, path: str) -> bool {
+    if cut.is_empty() { return false }
+    let at = folio.text.clean(path)
+    while at.len() > 1 { if cut.contains(at) { return true }; at = folio.text.parent_of(at) }
+    false
+}
+
+/// Why a link can't be followed; nothing for one that can, or for something else.
+pub fn link_problem(path: str) -> folio.words.Said needs { folio.sys.Sys } {
+    let e: i64 = 0
+    if folio.sys.stat_at(folio.sys.AT_FDCWD, path, true, mut e).is_some() { return folio.words.nothing() }
+    if !(if look(path) is .Some(s) { s.is_link() } else { false }) { return folio.words.nothing() }
+    folio.words.said(
+        if e == -folio.sys.ELOOP { "Can't open %1: the link loops back on itself." }
+        else if e == -folio.sys.EACCES || e == -folio.sys.EPERM { "Can't open %1: permission was refused." }
+        else { "Can't open %1: the link's target doesn't exist." }, [folio.text.name_of(path)])
+}

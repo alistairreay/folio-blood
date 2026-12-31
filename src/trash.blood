@@ -1,0 +1,303 @@
+/// The trash, by the freedesktop specification: each item in `files` has a note in `info` that says
+/// where it came from and when. The home trash takes what is on its drive; every other drive keeps
+/// its own at its top, so that deleting never copies.
+namespace folio.ops
+
+/// The home trash, given where data is kept ($XDG_DATA_HOME). The trash is told from paths once
+/// they are cleaned, and cleaning takes link/.. for the folder beside the link, not for where the
+/// link leads.
+pub fn home_trash(data: str) -> str needs { folio.sys.Sys } {
+    let real = if "$data/".contains("/../") { folio.sys.real_path(data) } else { "" }
+    folio.text.clean("${if real.is_empty() { data } else { real }}/Trash")
+}
+
+// ---- mounts
+
+struct Mount { id: u64 = 0, root: str = "", kind: str = "", source: str = "" }
+
+/// "\040" back to a space.
+priv fn unescape(s: str) -> str {
+    let d: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' && i + 3 < d.len() {
+            out.push_byte(((d[i + 1] - '0').to_u32() * 64 + (d[i + 2] - '0').to_u32() * 8 + (d[i + 3] - '0').to_u32()).to_u8())
+            i += 4
+            continue
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn mounts() -> Vec<Mount> needs { folio.sys.Sys } {
+    let out: Vec<Mount> = []
+    for line in std.text.split(folio.sys.read_text("/proc/self/mountinfo"), "\n") {
+        // Id, parent, device, root, where it is, options, more of them, "-", kind, source.
+        let first = std.text.split(folio.text.before(line, " - "), " ")
+        let rest = std.text.split(folio.text.after(line, " - "), " ")
+        if first.len() < 5 || rest.len() < 2 { continue }
+        out.push(Mount { id: (folio.text.number(first[0]) ?? 0).to_u64(), root: unescape(first[4]), kind: rest[0].clone(), source: unescape(rest[1]) })
+    }
+    out
+}
+priv fn mount_of(id: u64) -> Mount needs { folio.sys.Sys } {
+    for m in move mounts() { if m.id == id { return m } }
+    Mount {}
+}
+/// Whether a drive begins at this folder. Only the drive named there is asked: asking all of them
+/// would wait for one that doesn't answer.
+priv fn is_top(folder: str) -> bool needs { folio.sys.Sys } {
+    if folder == "/" { return true }
+    let .Some(s) = folio.sys.stat(folder) else { return false }
+    let .Some(up) = folio.sys.stat(folio.text.parent_of(folder)) else { return false }
+    s.mount != up.mount
+}
+
+/// The parts of a system where other file managers keep no trash either.
+priv fn is_internal(m: Mount) -> bool {
+    let kinds = ["tmpfs", "ramfs", "devtmpfs", "overlay", "ecryptfs", "autofs", "proc", "sysfs", "rootfs", "fusectl", ""]
+    let tops = [
+        "/", "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/mnt", "/net", "/opt", "/root", "/sbin", "/srv", "/sys", "/tmp",
+        "/usr", "/usr/local", "/var", "/var/crash", "/var/local", "/var/log", "/var/log/audit", "/var/mail", "/var/run", "/var/tmp",
+    ]
+    for k in kinds { if m.kind == k { return true } }
+    for t in tops { if m.root == t { return true } }
+    m.root.starts_with("/dev/") || m.root.starts_with("/proc/") || m.root.starts_with("/sys/")
+}
+
+// ---- where things are
+
+/// All trash folders: the home one, then each drive's own that is there.
+pub fn trash_dirs(home: Home) -> Vec<str> needs { folio.sys.Sys } {
+    let out: Vec<str> = [home.trash.clone()]
+    let uid = folio.sys.Sys.getuid()
+    for m in mounts() {
+        if m.root.starts_with("/proc") || m.root.starts_with("/sys") { continue }
+        for name in [".Trash-$uid", ".Trash/$uid"] {
+            let dir = folio.text.join(m.root, name)
+            if folio.sys.is_dir("$dir/files") && !out.contains(dir) { out.push(dir) }
+        }
+    }
+    out
+}
+
+/// The trash folder whose files `path` is among, or nothing.
+pub fn trash_of(home: Home, path: str) -> str needs { folio.sys.Sys } {
+    let path = folio.text.clean(path)
+    if folio.text.inside(path, "${home.trash}/files") { return home.trash.clone() }
+    let uid = folio.sys.Sys.getuid()
+    // The innermost, as a drive can be mounted in another's trash.
+    let found = ""
+    for marker in ["/.Trash-$uid", "/.Trash/$uid"] {
+        let from: u64 = 0
+        while folio.text.first(path[from..], "$marker/files") is .Some(n) {
+            let at = from + n
+            let dir = path[..at + marker.len()].clone()
+            if dir.len() > found.len() && folio.text.inside(path, "$dir/files") && is_top(if at == 0 { "/" } else { path[..at] }) { found = dir }
+            from = at + 1
+        }
+    }
+    found
+}
+pub fn in_trash(home: Home, path: str) -> bool needs { folio.sys.Sys } { !trash_of(home, path).is_empty() }
+
+/// The note of an item directly in a trash's files folder. What lies in a trashed folder came along
+/// with it and has none.
+pub fn note_of(home: Home, item: str) -> str needs { folio.sys.Sys } {
+    let folder = folio.text.parent_of(folio.text.clean(item))
+    let trash = trash_of(home, folder)
+    if trash.is_empty() || folder != "$trash/files" { return "" }
+    "$trash/info/${folio.text.name_of(item)}.trashinfo"
+}
+/// What a note says after `key`, or nothing.
+priv fn noted(home: Home, item: str, key: str) -> str needs { folio.sys.Sys } {
+    let note = note_of(home, item)
+    if note.is_empty() { return "" }
+    for line in std.text.split(folio.sys.read_text(note), "\n") { if line.starts_with(key) { return std.text.trim(line[key.len()..]) } }
+    ""
+}
+
+/// Where a trashed item came from, or nothing when it has no note.
+pub fn original_path(home: Home, item: str) -> str needs { folio.sys.Sys } {
+    let path = folio.text.decode(noted(home, item, "Path="))
+    if path.is_empty() || path.starts_with("/") { return path }
+    // A drive's own trash notes paths from the top of that drive.
+    let up = folio.text.parent_of(folio.text.parent_of(folio.text.parent_of(folio.text.clean(item))))
+    folio.text.join(if folio.text.name_of(up) == ".Trash" { folio.text.parent_of(up) } else { up }, path)
+}
+
+/// When an item was trashed, in nanoseconds since 1970 like `folio.sys.Stat.modified`; 0 when that
+/// isn't known. The note has local time, without a zone.
+pub fn deleted_at(home: Home, item: str) -> i64 needs { folio.sys.Sys } {
+    let date = noted(home, item, "DeletionDate=")
+    let n: Vec<i64> = []
+    for part in std.text.split(std.text.replace(std.text.replace(date, "T", "-"), ":", "-"), "-") { n.push(folio.text.number(part) ?? return 0) }
+    if n.len() != 6 { return 0 }
+    let wall = seconds(n[0], n[1], n[2], n[3], n[4], n[5])
+    // Twice, as the first guess can be on the other side of a change of the clocks.
+    let at = wall
+    for _ in 0..2 {
+        let t = folio.sys.local_time(at)
+        at += wall - seconds(t.year.to_i64() + 1900, t.mon.to_i64() + 1, t.mday.to_i64(), t.hour.to_i64(), t.min.to_i64(), t.sec.to_i64())
+    }
+    at * 1_000_000_000
+}
+/// Seconds since 1970 of a time without a zone.
+priv fn seconds(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64) -> i64 {
+    // Years that begin in March have their leap day at the end.
+    let y = if month <= 2 { year - 1 } else { year }
+    let days = y * 365 + y / 4 - y / 100 + y / 400 + (153 * ((month + 9) % 12) + 2) / 5 + day - 719469
+    ((days * 24 + hour) * 60 + minute) * 60 + second
+}
+
+// ---- into the trash
+
+/// Moves one item to the trash. Answers where it is there; nothing when it couldn't, with `why`.
+pub fn trash_one(home: Home, path: str, mut why: str) -> str needs { folio.sys.Sys } {
+    let path = folio.text.clean(path)
+    why = ""
+    let error = -folio.sys.EXDEV
+    if !folio.sys.exists(path) { error = -folio.sys.ENOENT }
+    else if folio.sys.make_dirs("${home.trash}/files") == 0 && folio.sys.make_dirs("${home.trash}/info") == 0 && same_drive(path, home.trash) {
+        let there = put_in(home, home.trash, path, path, mut error)
+        if !there.is_empty() { return there }
+    }
+    if error != -folio.sys.EXDEV { why = folio.sys.reason(error); return "" }
+    // Another drive, or another part of this one that can't be renamed into: its own trash.
+    let parent = folio.sys.real_path(folio.text.parent_of(path))
+    let top = top_of(parent)
+    if is_internal(if folio.sys.stat(top) is .Some(s) { mount_of(s.mount) } else { Mount {} }) { why = "Trashing on system internal mounts is not supported"; return "" }
+    let trash = drive_trash(top)
+    if trash.is_empty() { why = "Unable to find or create a trash directory in $top"; return "" }
+    let real = folio.text.join(parent, folio.text.name_of(path))
+    let there = put_in(home, trash, path, real[if top == "/" { 1 } else { top.len() + 1 }..], mut error)
+    if there.is_empty() { why = if error == -folio.sys.EXDEV { "Unable to trash across filesystem boundaries" } else { folio.sys.reason(error) } }
+    there
+}
+
+/// Puts an item into a trash folder. Its note goes first, under a name no other can take at the
+/// same time, and says `from` as where it was. A name taken in either folder goes on to the next.
+priv fn put_in(home: Home, trash: str, path: str, from: str, mut error: i64) -> str needs { folio.sys.Sys } {
+    let note = "[Trash Info]\nPath=${folio.text.encode(from)}\nDeletionDate=${written(folio.sys.local_time(folio.sys.clock() / 1_000_000_000))}\n"
+    let n: i64 = 1
+    while true {
+        let name = if n == 1 { folio.text.name_of(path) } else { "${folio.text.name_of(path)}.$n" }
+        n += 1
+        let info = "$trash/info/$name.trashinfo"
+        let fd = folio.sys.Sys.openat(folio.sys.AT_FDCWD, info, folio.sys.O_WRONLY | folio.sys.O_CREAT | folio.sys.O_EXCL, 0o600)
+        error = fd.to_i64()
+        if error == -folio.sys.EEXIST { continue }
+        if fd < 0 { return "" }
+        error = folio.sys.write_all(fd, note)
+        let _ = folio.sys.Sys.close(fd)
+        if error == 0 { error = rename_free(home, path, "$trash/files/$name") }
+        if error == 0 { return "$trash/files/$name" }
+        let _ = folio.sys.unlink(info)
+        if error != -folio.sys.EEXIST { return "" }
+    }
+    ""
+}
+/// A time as the specification has it: 2026-11-10T12:00:00.
+priv fn written(t: folio.sys.Tm) -> str { "${t.year + 1900}-${two(t.mon + 1)}-${two(t.mday)}T${two(t.hour)}:${two(t.min)}:${two(t.sec)}" }
+priv fn two(n: i32) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The top of the drive a folder is on.
+priv fn top_of(folder: str) -> str needs { folio.sys.Sys } {
+    let at = folder.clone()
+    while !is_top(at) { at = folio.text.parent_of(at) }
+    at
+}
+/// The user's trash at the top of a drive, made when it isn't there: in a `.Trash` that everyone
+/// can use but only its owner can empty, or else beside it.
+priv fn drive_trash(top: str) -> str needs { folio.sys.Sys } {
+    let uid = folio.sys.Sys.geteuid()
+    let shared = folio.text.join(top, ".Trash")
+    let dir = if look(shared) is .Some(s) { if s.is_dir() && s.mode & 0o1000 != 0 { own_folder("$shared/$uid") } else { "" } } else { "" }
+    if dir.is_empty() { dir = own_folder(folio.text.join(top, ".Trash-$uid")) }
+    if dir.is_empty() || own_folder("$dir/info").is_empty() || own_folder("$dir/files").is_empty() { "" } else { dir }
+}
+/// A folder that is nobody else's, made when it isn't there; nothing when it can't be had.
+priv fn own_folder(dir: str) -> str needs { folio.sys.Sys } {
+    let made = folio.sys.mkdir(dir, 0o700) == 0
+    if look(dir) is .Some(s) { if s.is_dir() && s.uid == folio.sys.Sys.geteuid() { return dir.clone() } }
+    if made { let _ = folio.sys.rmdir(dir) }
+    ""
+}
+
+// ---- out of the trash
+
+/// Puts one item back where it came from, making the folder again if it is gone and never
+/// overwriting what is there now. Answers where it went; nothing when it didn't, with `r.error`.
+priv fn restore_one(mut r: Run, item: str, job: folio.work.Job) -> str needs { folio.sys.Sys } {
+    let name = folio.text.name_of(item)
+    let original = original_path(r.home, item)
+    if original.is_empty() { let _ = r.fail("%1 has no record of where it came from.", [name]); return "" }
+    let folder = folio.text.parent_of(original)
+    if folio.sys.make_dirs(folder, 0o777) < 0 { let _ = r.fail("Couldn't recreate %1.", [folder]); return "" }
+    let to = folio.text.join(folder, free_name(r.home.names, folder, folio.text.name_of(original)))
+    let note = note_of(r.home, item)
+    let link = if look(item) is .Some(s) { s.is_link() } else { false }
+    if link || rename_free(r.home, item, to) != 0 {
+        // To another drive, which is rare, it moves as any move does. The note stays while anything
+        // of it is left in the trash.
+        let made = false
+        let moved: Vec<Step> = []
+        if !copy_tree(mut r, item, to, true, mut made, mut moved, job) {
+            // What arrived is now the only copy of it, so where it went is said, stopped or not.
+            if folio.sys.exists(to) {
+                r.error = if r.error.is_empty() { folio.words.said("Stopped partway: part of %1 is restored, to %2.", [name, to]) }
+                    else { folio.words.Said { key: "Restored only part of %1, to %2: %3", args: [name, to], parts: [std.mem.replace(mut r.error, folio.words.nothing())] } }
+            }
+            return ""
+        }
+        if folio.sys.exists(item) { let _ = r.fail("Restored %1, but couldn't remove it from the trash.", [name]); return "" }
+    }
+    let _ = folio.sys.unlink(note)
+    to
+}
+
+/// Removes an item for good, a folder with all it holds. It goes through open folders, so that a
+/// link put in the way meanwhile leads nowhere; links themselves go without what they lead to.
+priv fn remove_at(dir: i32, name: str) -> bool needs { folio.sys.Sys } {
+    let r = folio.sys.unlink_at(dir, name, false)
+    if r != -folio.sys.EISDIR { return r == 0 }
+    let fd = folio.sys.Sys.openat(dir, name, folio.sys.o_directory() | folio.sys.o_nofollow())
+    if fd < 0 { return false }
+    let names: Vec<str> = []
+    let _ = folio.sys.each_name(fd) { n, _ => names.push(n.clone()) }
+    for n in names { let _ = remove_at(fd, n) }
+    let _ = folio.sys.Sys.close(fd)
+    folio.sys.unlink_at(dir, name, true) == 0
+}
+priv fn remove(path: str) -> bool needs { folio.sys.Sys } { remove_at(folio.sys.AT_FDCWD, path) }
+
+/// Deletes an item for good, in the trash or anywhere. A note goes once its item is gone, so that
+/// what is left of it can still be restored.
+priv fn delete_item(home: Home, path: str) -> bool needs { folio.sys.Sys } {
+    let note = note_of(home, path)
+    if !remove(path) { return false }
+    if !note.is_empty() { let _ = folio.sys.unlink(note) }
+    true
+}
+
+pub fn trash_count(home: Home) -> i64 needs { folio.sys.Sys } {
+    let n: u64 = 0
+    for dir in trash_dirs(home) { n += folio.sys.names("$dir/files").len() }
+    n.to_i64()
+}
+
+/// Deletes what is in one trash folder, and the sizes others noted of it. Answers how many items
+/// went. A note without its item stays: what is being trashed has its note first.
+priv fn empty_trash(mut r: Run, dir: str, job: folio.work.Job) -> i64 needs { folio.sys.Sys } {
+    let gone: i64 = 0
+    for name in folio.sys.names("$dir/files") {
+        if job.stopped() { break }
+        if remove("$dir/files/$name") { let _ = folio.sys.unlink("$dir/info/$name.trashinfo"); gone += 1 }
+        r.count(job)
+    }
+    let _ = folio.sys.unlink("$dir/directorysizes")
+    gone
+}

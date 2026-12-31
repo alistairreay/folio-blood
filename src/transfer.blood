@@ -1,0 +1,572 @@
+/// Copying and moving: what a paste, a drop, a duplicate and a merge do on disk. Nothing is ever
+/// written over, no folder goes into itself, and a file that is only partly copied is removed.
+namespace folio.ops
+
+/// How long to wait before looking again whether to stop, in milliseconds.
+const PAUSE: i64 = 100
+/// What a copy keeps of a file's mode. Not the bits that let a program act as its owner.
+const BITS: u32 = 0o777
+
+/// How new names are made, in the user's language.
+pub struct Names {
+    copy: str = "%1 (copy)%2", copies: str = "%1 (copy %2)%3",
+    folder: str = "Untitled Folder", folders: str = "Untitled Folder %1",
+    archive: str = "Archive", contents: str = "%1 contents",
+}
+pub fn Names.of(w: folio.words.Words) -> Names {
+    let n = Names {}
+    Names {
+        copy: w.tr(n.copy), copies: w.tr(n.copies), folder: w.tr(n.folder), folders: w.tr(n.folders),
+        archive: w.tr(n.archive), contents: w.tr(n.contents),
+    }
+}
+priv fn fill(text: str, args: [str]) -> str { folio.words.Words.english().fill(text, args) }
+
+/// What work on files has to know besides the files.
+pub struct Home {
+    /// The home trash; see `home_trash`.
+    pub trash: str,
+    pub names: Names = Names {},
+    /// Has every rename go as on a drive that can't promise to replace nothing, for tests.
+    pub refuses: bool = false,
+}
+
+/// How a paste or a drop takes the files: copied, moved, or each moved from the folder's own drive
+/// and copied from any other.
+@derive(Copy, Eq)
+pub enum Mode { Copy, Move, Drop }
+
+/// What to do about a name that is taken: put the new item beside it under a "(copy)" name, leave
+/// it out, or replace what is there, which goes to the trash. A folder that replaces a folder
+/// merges into it, and each clash inside is replaced.
+@derive(Copy, Eq)
+pub enum Choice { KeepBoth, Skip, Replace }
+
+/// Something that was made again and is another item to the drive now.
+struct Renumbered { was: Item, now: Item }
+
+/// One piece of work while it runs: what it was told, and what has come of it so far.
+struct Run {
+    home: Home,
+    /// What went wrong. Work that was stopped has nothing to say.
+    error: folio.words.Said = folio.words.nothing(),
+    failures: Vec<folio.words.Said> = [],
+    /// The names of what was made, and the folder it is in.
+    made: Vec<str> = [],
+    into: str = "",
+    steps: Vec<Step> = [],
+    renumbered: Vec<Renumbered> = [],
+    /// A single folder counts what is in it as the items.
+    count_in: str = "",
+    done: i64 = 0,
+    all: i64 = 0,
+    /// Names that are taken, to be asked about before anything happens.
+    clashes: Vec<Clash> = [],
+    /// What archives gave, and the hidden folders it is in.
+    unpacked: Vec<Unpacked> = [],
+    hidden: Vec<str> = [],
+}
+
+/// Something whose name is taken in the folder it goes to. `merge` when both are folders.
+pub struct Clash { path: str, pub name: str, pub folder: str, pub merge: bool, pub others: u64 = 0 }
+fn Clash.between(path: str, folder: str) -> Clash needs { folio.sys.Sys } {
+    let name = folio.text.name_of(path)
+    let merge = is_folder(path) && is_folder(folio.text.join(folder, name))
+    Clash { path: path.clone(), name, folder: title(folder), merge }
+}
+/// What a folder is called: its name, or "/" for the top.
+priv fn title(folder: str) -> str { let name = folio.text.name_of(folder); if name.is_empty() { folder.clone() } else { name } }
+
+fn Run.new(home: Home) -> Run { Run { home: home.clone() } }
+fn Run.expect(mut r: Run, all: u64, job: folio.work.Job) { r.done = 0; r.all = all.to_i64(); job.count(0, r.all) }
+fn Run.count(mut r: Run, job: folio.work.Job) { r.done += 1; job.count(r.done, r.all) }
+/// Says what went wrong. Answers false, for what goes wrong ends in it.
+fn Run.fail(mut r: Run, key: str, move args: Vec<str>) -> bool { r.error = folio.words.said(key, move args); false }
+
+// ---- names
+
+/// Where a name's extension begins: ".pdf" in "Report v1.2.pdf", and ".tar.gz" kept whole. `.None`
+/// for folders and for names that only start with a dot.
+pub fn extension_start(name: str, folder: bool) -> Option<u64> {
+    let dot = if folder { 0 } else { folio.text.last(name, ".") ?? 0 }
+    if dot == 0 { return .None }
+    let b: [u8] = name
+    .Some(if dot > 4 && std.text.from_utf8_lossy(b[dot - 4..dot]).eq_ignore_ascii_case(".tar") { dot - 4 } else { dot })
+}
+
+/// A name in `folder` that isn't taken, not even by a link that leads nowhere: the name itself, or
+/// "name (copy).ext", "name (copy 2).ext" and so on.
+pub fn free_name(names: Names, folder: str, name: str) -> str needs { folio.sys.Sys } {
+    let there = folio.text.join(folder, name)
+    if !folio.sys.exists(there) { return name.clone() }
+    let dot = extension_start(name, folio.sys.is_dir(there)) ?? name.len()
+    let n: i64 = 1
+    while true {
+        let next = if n == 1 { fill(names.copy, [name[..dot].clone(), name[dot..].clone()]) } else { fill(names.copies, [name[..dot].clone(), "$n", name[dot..].clone()]) }
+        if !folio.sys.exists(folio.text.join(folder, next)) { return next }
+        n += 1
+    }
+    ""
+}
+
+/// A name for a new folder that isn't taken: "Untitled Folder", "Untitled Folder 2" and so on.
+pub fn free_folder_name(names: Names, folder: str) -> str needs { folio.sys.Sys } {
+    let name = names.folder.clone()
+    let n: i64 = 2
+    while folio.sys.exists(folio.text.join(folder, name)) {
+        name = fill(names.folders, ["$n"])
+        n += 1
+    }
+    name
+}
+
+// ---- looking
+
+priv fn look(path: str) -> Option<folio.sys.Stat> needs { folio.sys.Sys } { folio.sys.stat(path, false) }
+/// A link to a folder isn't one here: it is copied, moved and deleted as a link.
+priv fn is_folder(path: str) -> bool needs { folio.sys.Sys } { if look(path) is .Some(s) { s.is_dir() } else { false } }
+
+/// The paths that don't lie inside another of them. A folder takes what is in it along, so what
+/// was picked inside it as well would be copied twice, or be gone by its turn. A link on the way
+/// up is copied as a link and not gone into, so what was picked beyond it stays, and goes first:
+/// once the link had moved it would be out of reach.
+pub fn outermost(paths: Vec<str>) -> Vec<str> needs { folio.sys.Sys } {
+    let picked: Set<str> = Set.with_capacity(paths.len())
+    for p in paths { let _ = picked.insert(folio.text.clean(p)) }
+    let beyond: Vec<str> = []
+    let outer: Vec<str> = []
+    let seen: Set<str> = Set.with_capacity(paths.len())
+    for p in paths {
+        let path = folio.text.clean(p)
+        if !seen.insert(path.clone()) { continue }
+        match above(path, picked) {
+            .Nothing => outer.push(path),
+            .Link => beyond.push(path),
+            .Folder => {},
+        }
+    }
+    beyond.append_move(move outer)
+    beyond
+}
+
+enum Above { Nothing, Folder, Link }
+/// What a path has above it among those that were picked.
+priv fn above(path: str, picked: Set<str>) -> Above needs { folio.sys.Sys } {
+    let up = folio.text.parent_of(path)
+    while up.len() > 1 {
+        if picked.contains(up) {
+            // Only now, for the few with a picked folder above them, is the disk looked at.
+            let step = folio.text.parent_of(path)
+            while step.len() >= up.len() {
+                if look(step) is .Some(s) { if s.is_link() { return .Link } }
+                step = folio.text.parent_of(step)
+            }
+            return .Folder
+        }
+        up = folio.text.parent_of(up)
+    }
+    .Nothing
+}
+
+/// Whether `folder` is the folder at `path` or lies in it, wherever links lead.
+priv fn holds(path: str, folder: str) -> bool needs { folio.sys.Sys } {
+    is_folder(path) && folio.text.inside(folio.sys.real_path(folder), folio.sys.real_path(path))
+}
+
+/// Whether two paths lead to one item: a file in a folder that is reached through a link is the
+/// file itself.
+priv fn same_item(a: str, b: str) -> bool needs { folio.sys.Sys } {
+    if folio.text.clean(a) == folio.text.clean(b) { return true }
+    let .Some(one) = look(a) else { return false }
+    let .Some(other) = look(b) else { return false }
+    one.inode != 0 && one.inode == other.inode && one.device == other.device
+}
+
+/// Whether putting `path` at `there` is in something else's way. Not when it is the item itself,
+/// nor when it is what holds the item, for replacing that would take the item along.
+priv fn clashing(path: str, there: str) -> bool needs { folio.sys.Sys } {
+    folio.sys.exists(there) && !same_item(path, there) && !holds(there, path)
+}
+
+/// The drive a folder is on. The answer for another device is remembered, as asking has a price.
+struct Drive { device: u64, mount: u64, other: u64 = 0, same: bool = false }
+priv fn drive_of(folder: str) -> Drive needs { folio.sys.Sys } {
+    if folio.sys.stat(folder) is .Some(s) { Drive { device: s.device, mount: s.mount } } else { Drive { device: 0, mount: 0 } }
+}
+/// Whether an item is on this drive; a link is where it lies, not where it leads.
+fn Drive.has(mut d: Drive, path: str) -> bool needs { folio.sys.Sys } {
+    let .Some(s) = look(path) else { return false }
+    if s.device == d.device { return true }
+    if s.device != d.other {
+        // Two subvolumes of one drive have different numbers, but the same source.
+        let source = mount_of(s.mount).source
+        d.other = s.device
+        d.same = source.starts_with("/") && source == mount_of(d.mount).source
+    }
+    d.same
+}
+pub fn same_drive(path: str, folder: str) -> bool needs { folio.sys.Sys } { let d = drive_of(folder); d.has(path) }
+
+/// A rename that never replaces what is there: `-EEXIST` when the name is taken. On a drive that
+/// can't promise that, a file is linked under its new name, which can't replace either, and then
+/// let go of under the old one. A folder can't be, nor anything where there are no links: that is
+/// `-EXDEV`, to be copied as if to another drive.
+priv fn rename_free(home: Home, from: str, to: str) -> i64 needs { folio.sys.Sys } {
+    let r = if home.refuses { -folio.sys.EINVAL } else { folio.sys.rename_new(from, to) }
+    if r != -folio.sys.EINVAL { return r }
+    let .Some(item) = look(from) else { return -folio.sys.ENOENT }
+    if item.is_dir() { return -folio.sys.EXDEV }
+    let r = folio.sys.link(from, to)
+    if r < 0 { return if r == -folio.sys.EEXIST { r } else { -folio.sys.EXDEV } }
+    let r = folio.sys.unlink(from)
+    if r < 0 { let _ = folio.sys.unlink(to) }
+    r
+}
+
+/// The bytes of all files in a folder, or of one file. Links aren't followed.
+priv fn measure(path: str, job: folio.work.Job) -> i64 needs { folio.sys.Sys } {
+    let .Some(s) = look(path) else { return 0 }
+    if s.is_file() { return s.size.to_i64() }
+    let all: i64 = 0
+    let ahead: Vec<str> = []
+    if s.is_dir() { ahead.push(path.clone()) }
+    while ahead.try_pop() is .Some(folder) {
+        if job.stopped() { return 0 }
+        let fd = folio.sys.open(folder, folio.sys.o_directory() | folio.sys.o_nofollow())
+        if fd < 0 { continue }
+        let _ = folio.sys.each_name(fd) { name, kind =>
+            let e: i64 = 0
+            if kind == 4 { ahead.push(folio.text.join(folder, name)) }
+            else if kind == 8 || kind == 0 {
+                if folio.sys.stat_at(fd, name, false, mut e) is .Some(s) {
+                    if s.is_file() { all += s.size.to_i64() } else if s.is_dir() { ahead.push(folio.text.join(folder, name)) }
+                }
+            }
+        }
+        let _ = folio.sys.Sys.close(fd)
+    }
+    all
+}
+
+// ---- copying
+
+/// Opens a file to copy. An open that waits would hold a pipe nobody writes to out of reach of a
+/// stop, and a file another program holds a lease on: that is asked for until it is given up.
+priv fn open_source(path: str, job: folio.work.Job) -> i32 needs { folio.sys.Sys } {
+    let fd = folio.sys.open(path, folio.sys.O_NONBLOCK)
+    while fd.to_i64() == -folio.sys.EAGAIN && !job.stopped() {
+        let _ = folio.sys.wait(-1, PAUSE)
+        fd = folio.sys.open(path, folio.sys.O_NONBLOCK)
+    }
+    fd
+}
+
+/// Copies up to `most` bytes from where the two files stand. The kernel does it where it can,
+/// which shares the blocks on drives that know how; the rest is read and written.
+priv fn copy_span(from: i32, to: i32, most: i64, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    let left = most
+    let kernel = true
+    let buffer: Vec<u8> = []
+    while left > 0 {
+        if job.stopped() { return false }
+        let n: i64 = 0
+        if kernel {
+            n = folio.sys.copy_range(from, to, std.num.min(left, 8 << 20).to_u64())
+            // Some drives answer 0 when they can't, which would end a copy early and, moving,
+            // remove an original that was never copied: reading finds the real end.
+            if n == 0 || n == -folio.sys.EXDEV || n == -folio.sys.EINVAL || n == -folio.sys.ENOSYS || n == -folio.sys.ENOTSUP { kernel = false; continue }
+        } else {
+            // Read only what is there: a pipe without a writer yet reads as ended, and a silent one
+            // would hold the copy out of reach of a stop.
+            if !folio.sys.wait(from, PAUSE) { continue }
+            if buffer.is_empty() { buffer = Vec.filled(1 << 18, 0) }
+            let room = std.num.min(left.to_u64(), buffer.len())
+            n = folio.sys.Sys.read(from, mut buffer[0..room])
+            if n > 0 { let r = folio.sys.write_all(to, buffer[0..n.to_u64()]); if r < 0 { n = r } }
+        }
+        if n == -folio.sys.EINTR || n == -folio.sys.EAGAIN { continue }
+        if n <= 0 { return n == 0 }
+        left -= n
+        let _ = job.add(n)
+    }
+    !job.stopped()
+}
+
+const TO_THE_END: i64 = 0x7fff_ffff_ffff_ffff
+
+/// Copies only where a file has data, so that its holes stay holes.
+priv fn copy_sparse(from: i32, to: i32, size: i64, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    let at: i64 = 0
+    while at < size {
+        let data = folio.sys.seek(from, at, 3)
+        // Nothing but a hole from here on.
+        if data == -folio.sys.ENXIO { data = size }
+        // Where the drive can't tell, everything is copied.
+        if data < 0 { return at == 0 && folio.sys.seek(from, 0, 0) == 0 && copy_span(from, to, TO_THE_END, job) }
+        let hole = if data < size { folio.sys.seek(from, data, 4) } else { size }
+        if hole < data || !job.add(data - at) { return false }
+        if hole > data && (folio.sys.seek(from, data, 0) < 0 || folio.sys.seek(to, data, 0) < 0 || !copy_span(from, to, hole - data, job)) { return false }
+        at = hole
+    }
+    folio.sys.resize(to, at) == 0
+}
+
+priv fn copy_contents(from: i32, to: i32, s: folio.sys.Stat, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    if s.is_file() && s.size > 0 {
+        if folio.sys.reflink(from, to) { return job.add(s.size.to_i64()) }
+        if s.blocks * 512 < s.size { return copy_sparse(from, to, s.size.to_i64(), job) }
+    }
+    copy_span(from, to, TO_THE_END, job)
+}
+
+/// What other programs noted about a file, and who else may use it. The rest is the system's own.
+priv fn copy_attributes(from: str, to: str) needs { folio.sys.Sys } {
+    for name in folio.sys.attributes(from) {
+        if !name.starts_with("user.") && !name.starts_with("system.posix_acl_") { continue }
+        if folio.sys.attribute(from, name) is .Some(v) { let _ = folio.sys.set_attribute(to, name, v.view_of()) }
+    }
+}
+
+/// Copies one file, in pieces, so that a big one can be stopped partway; it is then removed. It
+/// never overwrites. The copy is made with the file's own permissions, so that a private file is
+/// never open to others while it is copied. `kept` has the times it is to get. Some drives keep
+/// no permissions, times or attributes; the copy counts all the same.
+priv fn copy_file(from: str, to: str, kept: Option<folio.sys.Stat>, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    let source = open_source(from, job)
+    if source < 0 { return false }
+    let .Some(s) = folio.sys.stat("/proc/self/fd/$source") else { let _ = folio.sys.Sys.close(source); return false }
+    // Its owner can write it until it is done, or attributes couldn't be added to a read-only one.
+    let target = folio.sys.Sys.openat(folio.sys.AT_FDCWD, to, folio.sys.O_WRONLY | folio.sys.O_CREAT | folio.sys.O_EXCL, s.mode & BITS | 0o200)
+    let ok = target >= 0 && copy_contents(source, target, s, job)
+    if ok {
+        copy_attributes(from, to)
+        let _ = folio.sys.chmod("/proc/self/fd/$target", s.mode & BITS)
+    }
+    let _ = folio.sys.Sys.close(source)
+    if target < 0 { return false }
+    // A drive over the network can say only now that it is full.
+    if folio.sys.Sys.close(target) < 0 { ok = false }
+    if !ok { let _ = folio.sys.unlink(to) }
+    else if kept is .Some(k) { let _ = folio.sys.set_times(to, k.accessed, k.modified) }
+    ok
+}
+
+/// Copies `from` to `to`, a folder with all it holds. Moving, each file is removed once it is
+/// copied and each folder once it is empty, and what can't be removed stays where it is; `moved`
+/// then gets the steps that undo what did move. `made` says whether anything is at `to`, even
+/// when it isn't everything.
+priv fn copy_tree(mut r: Run, from: str, to: str, moving: bool, mut made: bool, mut moved: Vec<Step>, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    made = false
+    let name = folio.text.name_of(from)
+    let .Some(was) = look(from) else { return r.fail("Couldn't copy %1.", [name]) }
+    if was.is_dir() { return copy_folder(mut r, from, to, was, moving, mut made, mut moved, job) }
+    if was.is_link() {
+        // As written: a link relative to its folder points into the copy, not at the original.
+        if folio.sys.symlink(folio.sys.read_link(from), to) < 0 { return r.fail("Couldn't copy the link %1.", [name]) }
+        if moving { let _ = folio.sys.set_times(to, was.accessed, was.modified) }
+    } else if !copy_file(from, to, if moving && was.is_file() { .Some(was) } else { .None }, job) {
+        // Stopped when asked to: that is no problem to tell of.
+        return if job.stopped() { false } else { r.fail("Couldn't copy %1.", [name]) }
+    }
+    made = true
+    if !moving { return true }
+    if folio.sys.unlink(from) == 0 { r.went(from, to, was, mut moved) }
+    // An original that couldn't go leaves its copy as a copy, which undo sends to the trash.
+    else { moved.push(identified(Step { trash: true, path: to.clone() })) }
+    true
+}
+
+/// Notes that an original is gone: what was at `from` is at `to` now, as another item.
+fn Run.went(mut r: Run, from: str, to: str, was: folio.sys.Stat, mut moved: Vec<Step>) needs { folio.sys.Sys } {
+    let step = identified(Step { path: to.clone(), other: from.clone() })
+    if step.item.is_known() { r.renumbered.push(Renumbered { was: Item.of(was), now: step.item }) }
+    moved.push(move step)
+}
+
+priv fn copy_folder(mut r: Run, from: str, to: str, was: folio.sys.Stat, moving: bool, mut made: bool, mut moved: Vec<Step>, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    // A folder that can't be read would seem empty and be copied empty.
+    if !folio.sys.access(from, 4) { return r.fail("Couldn't read %1.", [folio.text.name_of(from)]) }
+    // Made with its permissions and its owner's besides: a private one is never open to others,
+    // and a read-only one can be filled before it gets them exactly.
+    if folio.sys.mkdir(to, was.mode & BITS | 0o700) < 0 { return r.fail("Couldn't create %1.", [folio.text.name_of(to)]) }
+    made = true
+    let names = folio.sys.names(from)
+    let counts = !r.count_in.is_empty() && r.count_in == folio.text.clean(from)
+    if counts { r.expect(names.len(), job) }
+    let inside: Vec<Step> = []
+    let whole = true
+    for name in names {
+        let ignored = false
+        if job.stopped() || !copy_tree(mut r, folio.text.join(from, name), folio.text.join(to, name), moving, mut ignored, mut inside, job) { whole = false; break }
+        if counts { r.count(job) }
+    }
+    if whole {
+        copy_attributes(from, to)
+        if moving { let _ = folio.sys.set_times(to, was.accessed, was.modified) }
+        let _ = folio.sys.chmod(to, was.mode & BITS)
+        if !moving { return true }
+        // Only once it is empty: what turned up in it meanwhile was never copied, so it stays
+        // where it is, and the folder with it.
+        if folio.sys.rmdir(from) == 0 { r.went(from, to, was, mut moved); return true }
+    }
+    if moving {
+        // What moved is undone item by item, and the folder made for it goes once it is empty.
+        let now = look(to) ?? was
+        moved.push(identified(Step { path: to.clone(), folder: true, mode: now.mode, modified: now.modified }))
+        moved.append_move(move inside)
+    }
+    whole
+}
+
+// ---- putting things in their place
+
+/// Puts one item at `to`. A rename is instant on the same drive; to another, a move is a copy that
+/// removes each original once it is copied. A link is made again rather than renamed. An item
+/// whose bytes weren't `measured` is, should it have to be copied after all.
+priv fn put(mut r: Run, from: str, to: str, moving: bool, measured: bool, mut made: bool, mut moved: Vec<Step>, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    let link = if look(from) is .Some(s) { s.is_link() } else { false }
+    if moving && !link && rename_free(r.home, from, to) == 0 { made = true; return true }
+    if !measured {
+        let before = job.progress()
+        if before.total == 0 && before.done == 0 && is_folder(from) { job.expect(-1) }
+        let bytes = measure(from, job)
+        if job.stopped() { return false }
+        job.expect(std.num.max(before.total, 0) + bytes)
+    }
+    let name = folio.text.name_of(from)
+    if !copy_tree(mut r, from, to, moving, mut made, mut moved, job) {
+        // Each original went as it was copied, so what arrived is now the only copy of it.
+        if moving && !r.error.is_empty() && folio.sys.exists(to) {
+            r.error = folio.words.Said { key: "Moved only part of %1: %2", args: [name], parts: [std.mem.replace(mut r.error, folio.words.nothing())] }
+        }
+        return false
+    }
+    if moving && folio.sys.exists(from) { return r.fail("Copied %1, but couldn't remove the original.", [name]) }
+    true
+}
+
+/// Puts `from` at `to`; when `replacing`, what is there goes to the trash first. If nothing then
+/// arrives in its place it is put back, so that a replace that fails never leaves the place empty.
+/// Every change is noted for undo.
+priv fn put_noted(mut r: Run, from: str, to: str, moving: bool, replacing: bool, measured: bool, mut made: bool, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    made = false
+    let trashed = ""
+    if replacing {
+        let why = ""
+        trashed = trash_one(r.home, to, mut why)
+        if trashed.is_empty() { return r.fail("Couldn't move %1 to the trash to replace it: %2", [folio.text.name_of(to), why]) }
+        r.steps.push(identified(Step { trash: true, path: to.clone(), other: trashed.clone() }))
+    }
+    let moved: Vec<Step> = []
+    let whole = put(mut r, from, to, moving, measured, mut made, mut moved, job)
+    // A move that finished can be moved back, and so can what moved of one that didn't. A copy that
+    // made something, even one that stopped partway, can go to the trash.
+    if moving && whole { r.steps.push(identified(Step { path: to.clone(), other: from.clone() })) }
+    else if moving && !moved.is_empty() { r.steps.append_move(move moved) }
+    else if made { r.steps.push(identified(Step { trash: true, path: to.clone() })) }
+    if !whole && replacing && !folio.sys.exists(to) {
+        let error = std.mem.replace(mut r.error, folio.words.nothing())
+        if !restore_one(mut r, trashed, job).is_empty() { let _ = r.steps.try_pop() }
+        r.error = move error
+    }
+    whole
+}
+
+/// Puts what is in the folder `from` into the folder `to`: what isn't there yet goes in, a folder
+/// onto a folder merges in turn, and anything else in the way goes to the trash. Moving, the folder
+/// goes once it is empty, noted as it was before anything left it, for undo to make it again.
+priv fn merge(mut r: Run, from: str, to: str, moving: bool, measured: bool, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    let before = look(from)
+    if !folio.sys.access(from, 4) { return r.fail("Couldn't read %1.", [folio.text.name_of(from)]) }
+    for name in folio.sys.names(from) {
+        if job.stopped() { return false }
+        let item = folio.text.join(from, name)
+        let there = folio.text.join(to, name)
+        let taken = folio.sys.exists(there)
+        let made = false
+        if taken && is_folder(item) && is_folder(there) {
+            if !merge(mut r, item, there, moving, measured, job) { return false }
+        } else if !put_noted(mut r, item, there, moving, taken, measured, mut made, job) { return false }
+    }
+    if before is .Some(s) {
+        if moving && folio.sys.rmdir(from) == 0 {
+            r.steps.push(Step { path: from.clone(), folder: true, gone: true, mode: s.mode, modified: s.modified, item: Item.of(s) })
+        }
+    }
+    true
+}
+
+/// The paths whose names something else has in `folder`.
+priv fn clashes(paths: Vec<str>, folder: str) -> Vec<Clash> needs { folio.sys.Sys } {
+    let out: Vec<Clash> = []
+    for path in outermost(paths) { if clashing(path, folio.text.join(folder, folio.text.name_of(path))) { out.push(Clash.between(path, folder)) } }
+    out
+}
+
+/// Whether what a transfer does with an item is to copy it, so that its bytes are worth counting.
+/// What moves within its drive, what is left out and what goes nowhere isn't.
+priv fn is_copied(path: str, there: str, folder: str, mode: Mode, choice: Choice, local: bool) -> bool needs { folio.sys.Sys } {
+    if mode != .Copy && (local || mode == .Move && same_item(path, there)) { return false }
+    folio.sys.exists(path) && !holds(path, folder) && !(choice == .Skip && clashing(path, there))
+}
+
+/// Copies or moves each path into `folder`, a clash as `choices` says and keeping both when it
+/// doesn't. `r.made` gets the new names.
+priv fn transfer(mut r: Run, paths: Vec<str>, folder: str, mode: Mode, choices: Map<str, Choice>, job: folio.work.Job) needs { folio.sys.Sys } {
+    let folder = folio.text.clean(folder)
+    let drive = drive_of(folder)
+    let outer = outermost(paths)
+    r.expect(outer.len(), job)
+    // The bytes are counted first, so that a folder or many files say how far they really are.
+    let copied: Set<str> = Set.new()
+    let folders = false
+    for path in outer {
+        if !is_copied(path, folio.text.join(folder, folio.text.name_of(path)), folder, mode, choices.lookup(path) ?? .KeepBoth, mode != .Copy && drive.has(path)) { continue }
+        folders = folders || is_folder(path)
+        let _ = copied.insert(path.clone())
+    }
+    if !copied.is_empty() {
+        if folders { job.expect(-1) }
+        let bytes: i64 = 0
+        for path in copied.items_view() { if job.stopped() { return }; bytes += measure(path, job) }
+        job.expect(bytes)
+    }
+    for path in outer {
+        if job.stopped() { return }
+        let moving = mode == .Move || mode == .Drop && drive.has(path)
+        if !transfer_one(mut r, path, folder, moving, copied.contains(path), choices.lookup(path) ?? .KeepBoth, outer.len() == 1, job) { return }
+    }
+}
+
+/// Answers whether to go on with the next.
+priv fn transfer_one(mut r: Run, path: str, folder: str, moving: bool, measured: bool, choice: Choice, only: bool, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    let name = folio.text.name_of(path)
+    if !folio.sys.exists(path) { return r.fail("%1 is no longer there.", [name]) }
+    let there = folio.text.join(folder, name)
+    // Moving something into the folder it is in does nothing.
+    if moving && same_item(path, there) { r.count(job); return true }
+    if holds(path, folder) { return r.fail("Can't put %1 inside itself.", [name]) }
+    let replacing = false
+    if folio.sys.exists(there) {
+        // A name taken by the item itself, or by what holds it, is kept beside without asking.
+        let choice: Choice = if clashing(path, there) { choice } else { .KeepBoth }
+        if choice == .Skip { r.count(job); return true }
+        if choice == .Replace && is_folder(path) && is_folder(there) {
+            let whole = merge(mut r, path, there, moving, measured, job)
+            r.made.push(name)
+            if whole { r.count(job) }
+            return whole
+        }
+        replacing = choice == .Replace
+        if !replacing { name = free_name(r.home.names, folder, name) }
+    }
+    // A single folder counts what is in it, so that there is more to count.
+    if only && is_folder(path) { r.count_in = folio.text.clean(path) }
+    let made = false
+    let whole = put_noted(mut r, path, folio.text.join(folder, name), moving, replacing, measured, mut made, job)
+    // What arrived of a move is now the only copy of it, and what was copied before a stop stays:
+    // either is shown.
+    if whole || made && (moving || r.error.is_empty()) { r.made.push(name) }
+    if whole && r.count_in.is_empty() { r.count(job) }
+    whole
+}

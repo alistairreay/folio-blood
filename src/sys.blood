@@ -27,6 +27,7 @@ pub const EPERM: i64 = 1
 pub const ENOENT: i64 = 2
 pub const EINTR: i64 = 4
 pub const EIO: i64 = 5
+pub const ENXIO: i64 = 6
 pub const EAGAIN: i64 = 11
 pub const EACCES: i64 = 13
 pub const EBUSY: i64 = 16
@@ -128,6 +129,9 @@ pub shareable extern service Sys {
     priv fn listxattr_c(@ptr path: [u8], @ptr mut list: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "llistxattr"
     priv fn getxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr mut value: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "lgetxattr"
     priv fn setxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], n: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
+    priv fn linkat_c(from: i32, @ptr a: [u8], to: i32, @ptr b: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    priv fn lseek_c(fd: i32, at: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek64"
+    priv fn strerror_c(code: i32) -> std.ffi.CSize = "strerror"
     priv fn realpath_c(@ptr path: [u8], out: std.ffi.CSize) -> std.ffi.CSize = "realpath"
     priv fn free_c(at: std.ffi.CSize) = "free"
     priv fn spawnp_c(mut pid: i32, @ptr program: [u8], actions: Opaque, attr: Opaque, @ptr argv: [u8], @ptr envp: [u8]) -> i32 = "posix_spawnp"
@@ -475,6 +479,16 @@ pub fn attribute(path: str, name: str) -> Option<std.bytes.Bytes> needs { Sys } 
     .Some(b)
 }
 pub fn set_attribute(path: str, name: str, v: [u8]) -> i64 needs { Sys } { Sys.setxattr_c("$path\0", "$name\0", v, size(v.len()), 0).to_i64() catch { std.os.Errno { code } => bad(code) } }
+
+/// Gives a file a second name; like `rename_new` it never replaces anything. A link gets one itself.
+pub fn link(from: str, to: str) -> i64 needs { Sys } { Sys.linkat_c(AT_FDCWD, "$from\0", AT_FDCWD, "$to\0", 0).to_i64() catch { std.os.Errno { code } => bad(code) } }
+/// Moves to a place in an open file: 0 counts from its start and 2 from its end, 3 finds the next
+/// data and 4 the next hole. Answers where that is.
+pub fn seek(fd: i32, at: i64, how: i32) -> i64 needs { Sys } { Sys.lseek_c(fd, at, how) catch { std.os.Errno { code } => bad(code) } }
+/// Cuts an open file to a size, or lets it end in a hole.
+pub fn resize(fd: i32, bytes: i64) -> i64 needs { Sys } { Sys.ftruncate_c(fd, std.ffi.COff.from_i64(bytes)).to_i64() catch { std.os.Errno { code } => bad(code) } }
+/// What the C library calls an errno, which may be negative.
+pub fn reason(code: i64) -> str needs { Sys } { text_at(Sys.strerror_c((if code < 0 { 0 - code } else { code }).to_i32()).to_u64()) }
 
 // ---- memory
 
