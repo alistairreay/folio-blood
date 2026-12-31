@@ -3,7 +3,7 @@
 namespace folio.ui_tests
 
 /// Such a window in touch mode, of that size, with the cursor on its first file.
-priv fn touched(names: [str], mode: folio.pane.Mode, wide: f64, high: f64) -> Win needs { folio.sys.Sys } {
+priv fn in_touch(names: [str], mode: folio.pane.Mode, wide: f64, high: f64) -> Win needs { folio.sys.Sys } {
     let w = shows(made(names), mode)
     w.kit.touch = true
     w.wide = wide
@@ -20,72 +20,72 @@ priv fn Win.knows(mut w: Win, move f: folio.details.Facts) needs { folio.sys.Sys
     let _ = w.front.halves[0].details.known(w.front.halves[0].details.turn, move f)
 }
 /// Moves on until nothing slides any more.
-priv fn Win.waits(mut w: Win) needs { folio.sys.Sys } {
+priv fn Win.slides(mut w: Win) needs { folio.sys.Sys } {
     let seen: f64 = 1000.0
     while folio.hand.tick(mut w.front, mut w.hand, w.kit, mut w.desk, seen) { w.settle(); seen += 16.0 }
     w.settle()
 }
-priv fn Win.touches(mut w: Win, x: f64, y: f64) needs { folio.sys.Sys } { w.desk.now += 1000; folio.hand.press(mut w.front, mut w.hand, mut w.kit, mut w.desk, x, y, 1); w.settle() }
-priv fn Win.goes(mut w: Win, x: f64, y: f64) needs { folio.sys.Sys } { folio.hand.touch_move(mut w.front, mut w.hand, mut w.kit, mut w.desk, 1, x, y, 0); w.settle() }
-priv fn Win.lifts(mut w: Win) needs { folio.sys.Sys } { folio.hand.touch_up(mut w.front, mut w.hand, mut w.kit, mut w.desk, 1, 0, 0.0); w.settle() }
+priv fn Win.sets_down(mut w: Win, x: f64, y: f64) needs { folio.sys.Sys } { w.desk.now += 1000; folio.hand.press(mut w.front, mut w.hand, mut w.kit, mut w.desk, x, y, 1); w.settle() }
+priv fn Win.pulls_to(mut w: Win, x: f64, y: f64) needs { folio.sys.Sys } { folio.hand.touch_move(mut w.front, mut w.hand, mut w.kit, mut w.desk, 1, x, y, 0); w.settle() }
+priv fn Win.leaves(mut w: Win) needs { folio.sys.Sys } { folio.hand.touch_up(mut w.front, mut w.hand, mut w.kit, mut w.desk, 1, 0, 0.0); w.settle() }
 priv fn Win.sheet(w: Win) -> view folio.scene.Layer { w.front.scene.layers[folio.front.SHEET] }
 /// Where something in a layer is, in the window; nowhere is an empty box.
-priv fn spot(l: folio.scene.Layer, what: u32, which: u32 = 0) -> folio.scene.Box {
+priv fn seat(l: folio.scene.Layer, what: u32, which: u32 = 0) -> folio.scene.Box {
     for h in l.hits { if h.what == what && h.which == which { let a = h.area.moved(l.at); return folio.scene.box(a.x0.to_f64(), a.y0.to_f64(), a.wide().to_f64(), a.high().to_f64()) } }
     folio.scene.box(0.0, 0.0, 0.0, 0.0)
 }
-priv fn middle(b: folio.scene.Box) -> (f64, f64) { (b.x + b.w / 2.0, b.y + b.h / 2.0) }
-priv fn Win.taps(mut w: Win, b: folio.scene.Box) needs { folio.sys.Sys } { w.touches(b.x + b.w / 2.0, b.y + b.h / 2.0); w.lifts() }
+priv fn center(b: folio.scene.Box) -> (f64, f64) { (b.x + b.w / 2.0, b.y + b.h / 2.0) }
+priv fn Win.taps(mut w: Win, b: folio.scene.Box) needs { folio.sys.Sys } { w.sets_down(b.x + b.w / 2.0, b.y + b.h / 2.0); w.leaves() }
 
 test "the details come over the files from the side of a tablet, and go with a finger" {
     provide { std.Unsafe, folio.sys.Sys } {
-        let w = touched(["a.txt", "b.txt"], .List, 768.0, 1024.0)
+        let w = in_touch(["a.txt", "b.txt"], .List, 768.0, 1024.0)
         w.knows(folio.details.Facts { mime: "text/plain", file: true, shows: true, app: "Plain", apps: [folio.apps.App { id: "plain", name: "Plain", is_default: true }] })
         folio.sheet.show(mut w.front)
-        w.waits()
+        w.slides()
         let bar = w.front.bar_height()
         let place = folio.sheet.place(w.front)
         assert w.front.sheet.open && place.x == 448.0 && place.y == bar && place.w == 320.0 && place.bottom() == 1024.0
         // While a finger pulls it, it is only moved.
         let drawn = w.sheet().version
-        w.touches(600.0, 500.0)
-        w.goes(612.0, 502.0)
-        w.goes(660.0, 502.0)
+        w.sets_down(600.0, 500.0)
+        w.pulls_to(612.0, 502.0)
+        w.pulls_to(660.0, 502.0)
         assert w.sheet().version == drawn && folio.sheet.place(w.front).x == 508.0 && w.sheet().at.x == 508
         // More than 0.8 of it shows, so it comes back.
-        w.lifts()
-        w.waits()
+        w.leaves()
+        w.slides()
         assert w.front.sheet.open && folio.sheet.place(w.front).x == 448.0 && w.sheet().version == drawn
-        w.touches(600.0, 500.0)
-        w.goes(670.0, 502.0)
-        w.lifts()
-        w.waits()
+        w.sets_down(600.0, 500.0)
+        w.pulls_to(670.0, 502.0)
+        w.leaves()
+        w.slides()
         assert !w.front.sheet.shows() && !w.sheet().shown
         // It goes the other way where it is read from the right, and Escape puts it away.
         w.kit.words.mirrored = true
         w.front.touch()
         w.settle()
         folio.sheet.show(mut w.front)
-        w.waits()
+        w.slides()
         assert folio.sheet.place(w.front).x == 0.0
-        w.touches(200.0, 500.0)
-        w.goes(100.0, 502.0)
+        w.sets_down(200.0, 500.0)
+        w.pulls_to(100.0, 502.0)
         assert folio.sheet.place(w.front).x == -100.0
-        w.goes(200.0, 502.0)
-        w.lifts()
-        w.waits()
+        w.pulls_to(200.0, 502.0)
+        w.leaves()
+        w.slides()
         w.keys("Escape")
-        w.waits()
+        w.slides()
         assert !w.front.sheet.shows()
         w.gone()
     }
 }
 test "on a phone the details come from below, whatever its size" {
     provide { std.Unsafe, folio.sys.Sys } {
-        let w = touched(["a.txt", "b.txt"], .List, 400.0, 800.0)
+        let w = in_touch(["a.txt", "b.txt"], .List, 400.0, 800.0)
         w.knows(folio.details.Facts { mime: "text/plain", file: true, shows: true, app: "Plain", apps: [folio.apps.App { id: "plain", name: "Plain", is_default: true }] })
         folio.sheet.show(mut w.front)
-        w.waits()
+        w.slides()
         let sizes: [(f64, f64, f64); 3] = [(400.0, 800.0, 240.0), (560.0, 900.0, 340.0), (320.0, 320.0, 60.0)]
         for (wide, high, top) in sizes {
             w.wide = wide
@@ -93,38 +93,38 @@ test "on a phone the details come from below, whatever its size" {
             w.settle()
             let place = folio.sheet.place(w.front)
             assert place.y == top && place.x == 0.0 && place.w == wide && place.bottom() == high
-            let (shows, opens) = (spot(w.sheet(), folio.details.SHOWS), spot(w.sheet(), folio.details.MAIN))
+            let (shows, opens) = (seat(w.sheet(), folio.details.SHOWS), seat(w.sheet(), folio.details.MAIN))
             for b in [shows, opens] { assert b.h == 44.0 && b.w > 100.0 && b.y > place.y + 12.0 && b.bottom() <= high && b.x >= 0.0 && b.right() <= wide }
             assert opens.w <= 420.0
         }
         // What it offers is done, and it stays for when one comes back.
-        w.taps(spot(w.sheet(), folio.details.SHOWS))
+        w.taps(seat(w.sheet(), folio.details.SHOWS))
         assert w.deeds.len() == 1 && w.deeds[0] is .Preview(p) && p.ends_with("/a.txt")
-        w.taps(spot(w.sheet(), folio.details.MAIN))
+        w.taps(seat(w.sheet(), folio.details.MAIN))
         assert w.opened.len() == 1 && w.opened[0].ends_with("/a.txt") && w.front.sheet.open
         let away: [(f64, f64, f64); 2] = [(30.0, 0.0, 25.0), (200.0, 60.0, 10.0)]
         // No program opens this one, and that can't be pressed.
         w.knows(folio.details.Facts { mime: "application/x-odd", file: true })
         w.settle()
-        assert spot(w.sheet(), folio.details.SHOWS).w == 0.0 && spot(w.sheet(), folio.details.MAIN).w == 0.0
+        assert seat(w.sheet(), folio.details.SHOWS).w == 0.0 && seat(w.sheet(), folio.details.MAIN).w == 0.0
         assert w.front.halves[0].details.button(w.kit.words, true) == "No app opens this" && w.front.halves[0].details.button(w.kit.words) == "Open"
         // What begins above it doesn't pull it, nor does a finger that goes to a side.
-        for (y, dx, dy) in away { w.touches(200.0, y); w.goes(200.0 + dx, y + dy); assert w.front.sheet.at == 1.0; w.lifts() }
-        w.touches(200.0, 200.0)
-        w.goes(200.0, 270.0)
-        w.lifts()
-        w.waits()
+        for (y, dx, dy) in away { w.sets_down(200.0, y); w.pulls_to(200.0 + dx, y + dy); assert w.front.sheet.at == 1.0; w.leaves() }
+        w.sets_down(200.0, 200.0)
+        w.pulls_to(200.0, 270.0)
+        w.leaves()
+        w.slides()
         assert !w.front.sheet.shows()
         w.gone()
     }
 }
 test "in touch mode menus have room for fingers, and a tap beside only closes them" {
     provide { std.Unsafe, folio.sys.Sys } {
-        let w = touched(["a.txt"], .List, 768.0, 1024.0)
+        let w = in_touch(["a.txt"], .List, 768.0, 1024.0)
         w.menu("Open With>One,Two Off! - Trash")
         let l = w.front.scene.layers[folio.front.TOP + folio.popup.MENUS]
-        let first = spot(l, folio.popup.ENTRY, 0)
-        assert first.h == 44.0 && spot(l, folio.popup.ENTRY, 1).y == first.y + 44.0
+        let first = seat(l, folio.popup.ENTRY, 0)
+        assert first.h == 44.0 && seat(l, folio.popup.ENTRY, 1).y == first.y + 44.0
         // Nothing stays lit where a finger was.
         let trash = w.entry(0, "Trash")
         assert w.pushes(trash) && w.lit() == "Trash"
@@ -137,14 +137,14 @@ test "in touch mode menus have room for fingers, and a tap beside only closes th
         assert w.pushes((20.0, 900.0)) && w.front.pop.menu.is_none()
         w.kit.touch = false
         w.menu("One Two")
-        assert spot(w.front.scene.layers[folio.front.TOP + folio.popup.MENUS], folio.popup.ENTRY, 0).h < 40.0
+        assert seat(w.front.scene.layers[folio.front.TOP + folio.popup.MENUS], folio.popup.ENTRY, 0).h < 40.0
         assert !w.pushes((20.0, 900.0)) && w.front.pop.menu.is_none()
         w.gone()
     }
 }
 test "a phone's menu has buttons on top, and follows a finger where it is too long" {
     provide { std.Unsafe, folio.sys.Sys } {
-        let w = touched(["a.txt"], .List, 320.0, 320.0)
+        let w = in_touch(["a.txt"], .List, 320.0, 320.0)
         let row: Vec<folio.popup.Entry> = []
         for n in ["Copy", "Cut", "Share", "Trash"] { row.push(folio.popup.entry(n, "", .Open(n.clone()))) }
         row[1].off = true
@@ -154,17 +154,17 @@ test "a phone's menu has buttons on top, and follows a finger where it is too lo
         w.front.pop.open(mut w.kit, all, 200.0, 200.0, w.whole(), false, false)
         w.settle()
         let menu = folio.front.TOP + folio.popup.MENUS
-        let (copy, cut, share) = (spot(w.front.scene.layers[menu], folio.popup.QUICK, 0), spot(w.front.scene.layers[menu], folio.popup.QUICK, 1), spot(w.front.scene.layers[menu], folio.popup.QUICK, 2))
-        assert copy.h == 64.0 && copy.x >= 8.0 && copy.y >= 8.0 && spot(w.front.scene.layers[menu], folio.popup.QUICK, 3).right() <= 312.0
+        let (copy, cut, share) = (seat(w.front.scene.layers[menu], folio.popup.QUICK, 0), seat(w.front.scene.layers[menu], folio.popup.QUICK, 1), seat(w.front.scene.layers[menu], folio.popup.QUICK, 2))
+        assert copy.h == 64.0 && copy.x >= 8.0 && copy.y >= 8.0 && seat(w.front.scene.layers[menu], folio.popup.QUICK, 3).right() <= 312.0
         // The keyboard goes past them.
         w.types("Down")
         assert w.lit() == "Entry 0"
-        let _ = w.pushes(middle(cut))
-        w.front.top_release(middle(cut).0, middle(cut).1, true)
+        let _ = w.pushes(center(cut))
+        w.front.top_release(center(cut).0, center(cut).1, true)
         assert w.picked() == "" && w.front.pop.menu.is_some()
         // One with more below it opens that under it.
-        let _ = w.pushes(middle(share))
-        w.front.top_release(middle(share).0, middle(share).1, true)
+        let _ = w.pushes(center(share))
+        w.front.top_release(center(share).0, center(share).1, true)
         w.settle()
         let below = w.entry(1, "Bluetooth")
         assert below.1 > share.bottom() && below.1 < share.bottom() + 60.0
@@ -173,9 +173,9 @@ test "a phone's menu has buttons on top, and follows a finger where it is too lo
         assert w.picked() == "Bluetooth"
         w.front.pop.open(mut w.kit, [folio.popup.Entry { row: [folio.popup.entry("Copy", "", .Open("Copy"))] }, folio.popup.entry("One", "", .Open("One"))], 200.0, 200.0, w.whole(), false, false)
         w.settle()
-        let copy = spot(w.front.scene.layers[menu], folio.popup.QUICK, 0)
-        let _ = w.pushes(middle(copy))
-        w.front.top_release(middle(copy).0, middle(copy).1, true)
+        let copy = seat(w.front.scene.layers[menu], folio.popup.QUICK, 0)
+        let _ = w.pushes(center(copy))
+        w.front.top_release(center(copy).0, center(copy).1, true)
         assert w.picked() == "Copy"
         // The last entries come with a finger, which picks none then.
         w.menu("A B C D E F G H I J K L")
@@ -190,7 +190,7 @@ test "a phone's menu has buttons on top, and follows a finger where it is too lo
 }
 test "questions, their fields and the foot of a file dialog fit a small window" {
     provide { std.Unsafe, folio.sys.Sys } {
-        let w = touched(["a.txt"], .List, 320.0, 320.0)
+        let w = in_touch(["a.txt"], .List, 320.0, 320.0)
         w.front.pop.ask(folio.popup.Dialog {
             subject: .Rename("/a"), title: "Rename", inputs: [folio.popup.Input { field: folio.field.Field.with("one two") }],
             buttons: [folio.popup.Button { id: folio.popup.CANCEL, text: "Cancel" }, folio.popup.Button { id: folio.popup.OK, text: "Rename", tone: .Primary }],
@@ -202,7 +202,7 @@ test "questions, their fields and the foot of a file dialog fit a small window" 
             if !l.shown { continue }
             for h in l.hits {
                 if h.what != folio.popup.BUTTON && h.what != folio.popup.INPUT { continue }
-                let b = spot(l, h.what, h.which)
+                let b = seat(l, h.what, h.which)
                 assert b.h >= 44.0 && b.x >= 0.0 && b.y >= 0.0 && b.right() <= 320.0 && b.bottom() <= 320.0
                 seen += 1
             }
@@ -222,23 +222,23 @@ test "questions, their fields and the foot of a file dialog fit a small window" 
 }
 test "a button that a finger holds says what it is for, and does nothing" {
     provide { std.Unsafe, folio.sys.Sys } {
-        let w = touched(["a/b.txt", "a/c.txt"], .List, 1024.0, 768.0)
+        let w = in_touch(["a/b.txt", "a/c.txt"], .List, 1024.0, 768.0)
         w.keys("Return")
-        w.waits()
+        w.slides()
         assert w.here() == "a"
         let back = w.on(.Bar(0, folio.bar.BACK, 0))
-        w.touches(back.0, back.1)
+        w.sets_down(back.0, back.1)
         w.desk.now += 500
-        w.waits()
+        w.slides()
         assert w.front.over == .Bar(0, folio.bar.BACK, 0)
         let (_, changed) = folio.tips.tend(mut w.front, w.kit.words, w.desk.now)
         assert changed && !w.front.pop.tip.is_empty() && folio.hand.due(w.hand) == 0
-        w.lifts()
+        w.leaves()
         assert w.here() == "a"
         let _ = folio.tips.tend(mut w.front, w.kit.words, w.desk.now)
         assert w.front.pop.tip == ""
-        w.touches(back.0, back.1)
-        w.lifts()
+        w.sets_down(back.0, back.1)
+        w.leaves()
         w.settle()
         assert w.here() == "~"
         w.gone()
