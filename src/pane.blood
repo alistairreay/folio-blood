@@ -27,9 +27,7 @@ pub struct Column {
     /// What was drawn of it, and of what is under it.
     pub blocks: Vec<Block> = [],
     pub ground: u64 = 0,
-    /// Until when the scroll bar shows, whether it is held, and how it was drawn.
-    pub bar_until: i64 = 0,
-    pub held: bool = false,
+    /// How its scroll bar was drawn.
     pub bar_drawn: i32 = 0,
     revealed: bool = false,
     /// Whether its folder was asked for. One that leads here is read when it is about to be seen.
@@ -70,6 +68,7 @@ pub struct Pane {
     pub view: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
     /// In columns: how far they are moved to the left, and by how much they can't be moved back.
     pub across: folio.scroll.Scroll = folio.scroll.Scroll.new(),
+    pub across_drawn: i32 = 0,
     priv floor: f64 = 0.0,
     priv first: u64 = 0,
     priv start_at: str = "",

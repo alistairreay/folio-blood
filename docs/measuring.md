@@ -82,3 +82,10 @@ makes the same frames, and `drive swipe` plays one through `/dev/uinput` (as roo
 
 For 60 frames a second three numbers matter: frames (300 for 300 steps), the longest wait (17 ms, or
 33 when one was missed), and processor time (below 5000 ms, less what the compositor needs if both share a core).
+
+Without Python, `folio --bench 5 ~/some/folder` does it alone, also over ssh: it scrolls the folder in
+columns, list and grid, steadily and with flicks, five seconds each, in software and with OpenGL ES, and
+prints for each line the frames, those missed, the processor's time for one (mean, 95 of 100, worst), draw
+calls, what was sent to the graphics processor and what was painted in software, and the most memory.
+`--renderer gpu` or `--renderer software` tries only one. For 60 frames a second nothing should be missed,
+and the worst processor time should stay well below 16 ms.

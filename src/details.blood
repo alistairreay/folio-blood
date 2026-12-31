@@ -425,8 +425,8 @@ priv fn Details.fill(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.
     }
     if button > 0.0 {
         let b = folio.scene.box(x, inner.y + inner.h - button, wide, button)
-        // Short of room, it stays under what is above it.
-        b.y = std.num.max(b.y, y - 12.0 + gap)
+        // Short of room, it stays under what is above it, with the gaps around the stretch between.
+        b.y = std.num.max(b.y, y - 12.0 + 2.0 * gap)
         let off = d.is_noting()
         l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * l.scale, if over == MAIN && !off { folio.theme.mix(t.accent, 0xffffffff, 0.08) } else { t.accent })
         if !off { l.hit(l.area(b), MAIN) }

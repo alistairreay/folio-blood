@@ -80,8 +80,9 @@ pub const OWN: u32 = 16
 
 pub struct Input { pub field: folio.field.Field, pub hint: str = "", pub most: u64 = 100000 }
 pub struct Button { pub id: u32, pub text: str, pub tone: folio.controls.Tone = .Plain, pub off: bool = false }
-/// Programs to choose from. `shown` are those that match what was typed.
-pub struct Rows { pub all: Vec<(str, str)>, pub shown: Vec<u64> = [], pub current: u64 = 0, pub from: u64 = 0 }
+/// Programs to choose from. `shown` are those that match what was typed. A wheel or fingers have
+/// `turned` them by less than a row, which is `high`.
+pub struct Rows { pub all: Vec<(str, str)>, pub shown: Vec<u64> = [], pub current: u64 = 0, pub from: u64 = 0, turned: f64 = 0.0, high: f64 = 34.0 }
 /// The drive to be formatted, and what it can be formatted as.
 pub struct Drive { pub label: str, pub title: str, pub kinds: Vec<(str, str)>, pub kind: u64 = 0 }
 
@@ -148,6 +149,9 @@ pub struct Popup {
     pressed: On = On {},
     /// Text is being selected in this input.
     selecting: i64 = -1,
+    /// How far from the end of the scroll bar's handle that is held, and how it was drawn.
+    grip: Option<f64> = .None,
+    bar_drawn: i32 = 0,
     version: u64 = 1,
     drawn: [u64; 2] = [0; 2],
     last_press: i64 = 0,
@@ -170,6 +174,7 @@ const CHECK: u32 = 5
 const ROW: u32 = 6
 const SYSTEM: u32 = 7
 const ENTRY: u32 = 8
+const HANDLE: u32 = 9
 
 /// Whether the keyboard and the pointer are its own.
 pub fn Popup.is_open(p: Popup) -> bool { p.menu.is_some() || p.dialog.is_some() || p.help }
@@ -222,6 +227,22 @@ pub fn Popup.open(mut p: Popup, mut k: folio.kit.Kit, move entries: Vec<Entry>, 
     p.menu = .Some(Menu { levels: [l], waiting: shift })
     p.from = folio.scene.box(0.0, 0.0, 0.0, 0.0)
     p.version += 1
+}
+/// The pointer is where a menu opened: the entry there is highlighted at once.
+pub fn Popup.begin(mut p: Popup, mut k: folio.kit.Kit, x: f64, y: f64, now: i64) needs { folio.sys.Sys } {
+    let .Some(found) = std.mem.replace(mut p.menu, .None) else { return }
+    let m = found
+    let b = m.levels[0].box
+    let from = b.y + EDGE
+    for i in 0..m.levels[0].entries.len() {
+        let h = high_of(k, m.levels[0].entries[i])
+        if x >= b.x && x < b.right() && y >= from && y < std.num.min(from + h, b.bottom()) && !m.levels[0].entries[i].line {
+            m.levels[0].current = i.to_i64()
+            if !m.levels[0].entries[i].below.is_empty() { m.opens = now + RESTS }
+        }
+        from += h
+    }
+    p.menu = .Some(m)
 }
 /// No line at the ends, nor two together.
 priv fn tidy(move entries: Vec<Entry>) -> Vec<Entry> {
@@ -484,6 +505,24 @@ priv fn find(s: folio.scene.Scene, first: u64, x: f64, y: f64) -> On {
         _ => On {},
     }
 }
+/// The same for the pointer, which finds the scroll bar over the rest of the card.
+priv fn Popup.under(p: Popup, s: folio.scene.Scene, first: u64, mirrored: bool, x: f64, y: f64) -> On {
+    let at = find(s, first, x, y)
+    if p.menu.is_some() || at.at > BAR || p.scrolled().1 <= 0.5 { return at }
+    let b = card_of(s, first)
+    if b.has(x, y) && (if mirrored { x < b.x + 8.0 } else { x >= b.right() - 8.0 }) { On { at: BAR, what: HANDLE } } else { at }
+}
+/// How far what scrolls is scrolled, and can be; and where that is seen.
+fn Popup.scrolled(p: Popup) -> (f64, f64) { if p.help { (p.help_scroll.at, p.help_scroll.most) } else if p.dialog is .Some(d) { (d.scroll.at, d.scroll.most) } else { (0.0, 0.0) } }
+priv fn card_of(s: folio.scene.Scene, first: u64) -> folio.scene.Box { let b = s.layers[first + INNER].box; folio.scene.box(b.x0.to_f64() / s.scale, b.y0.to_f64() / s.scale, b.wide().to_f64() / s.scale, b.high().to_f64() / s.scale) }
+/// The handle that is held goes where the pointer is.
+priv fn Popup.slide(mut p: Popup, b: folio.scene.Box, y: f64) {
+    let .Some(held) = p.grip else { return }
+    let most = p.scrolled().1
+    let to = (y - b.y - 2.0 - held) / std.num.max(b.h - 4.0 - folio.rows.bar_height(b.h, most), 1.0) * most
+    if p.help { p.help_scroll.jump(to); return }
+    if p.take() is .Some(d) { let d = d; d.scroll.jump(to); p.dialog = .Some(d) }
+}
 priv fn beside(at: On) -> bool { at.at < MENUS || at.at >= TIP }
 /// Whether a menu is open, and this is a place beside it.
 pub fn Popup.is_beside(p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: f64) -> bool { p.menu.is_some() && beside(find(s, first, x, y)) }
@@ -492,7 +531,8 @@ pub fn Popup.is_text(p: Popup) -> bool { p.over.what == INPUT && p.menu.is_none(
 
 /// The pointer moved. `first` is the first layer of these.
 pub fn Popup.motion(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, x: f64, y: f64, now: i64) needs { folio.sys.Sys } {
-    let at = find(s, first, x, y)
+    if p.grip.is_some() { p.slide(card_of(s, first), y); return }
+    let at = p.under(s, first, k.words.mirrored, x, y)
     if p.selecting >= 0 { p.point_at(s, first, mut k, x, true); return }
     if std.mem.replace(mut p.menu, .None) is .Some(found) {
         let m = found
@@ -554,10 +594,20 @@ pub fn Popup.press(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.
         p.pressed = at
         return true
     }
-    let at = find(s, first, x, y)
+    let at = p.under(s, first, k.words.mirrored, x, y)
     p.over = at
     p.pressed = at
     p.version += 1
+    if at.what == HANDLE {
+        let b = card_of(s, first)
+        let (now, most) = p.scrolled()
+        let long = folio.rows.bar_height(b.h, most)
+        let from = y - b.y - 2.0 - (b.h - 4.0 - long) * now / most
+        // Beside the handle, that comes to the pointer.
+        p.grip = .Some(if from >= 0.0 && from < long { from } else { long / 2.0 })
+        p.slide(b, y)
+        return true
+    }
     let .Some(found) = p.take() else { return true }
     let d = found
     match at.what {
@@ -582,6 +632,7 @@ pub fn Popup.release(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: 
     let at = find(s, first, x, y)
     let same = at == p.pressed
     p.pressed = On {}
+    if std.mem.replace(mut p.grip, .None).is_some() { p.version += 1; return }
     if p.selecting >= 0 { p.selecting = -1; return }
     if std.mem.replace(mut p.menu, .None) is .Some(m) {
         if same && at.at >= MENUS && at.at < MENUS + m.levels.len() && at.what == ENTRY {
@@ -626,11 +677,13 @@ pub fn Popup.wheel(mut p: Popup, y: f64, clicks: i32, at: u32, seen: f64) {
     if p.help { turn(mut p.help_scroll, y, clicks, at, seen); return }
     let .Some(found) = p.take() else { return }
     let d = found
-    if p.over.what == ROW && clicks != 0 {
+    if p.over.what == ROW && (if d.rows is .Some(r) { r.shown.len() > LINES } else { false }) {
         if std.mem.replace(mut d.rows, .None) is .Some(r) {
             let r = r
-            let most = if r.shown.len() > LINES { r.shown.len() - LINES } else { 0 }
-            r.from = std.num.clamp(r.from.to_i64() + (if clicks > 0 { 1 } else { -1 }), 0, most.to_i64()).to_u64()
+            r.turned += if clicks != 0 { clicks.to_f64() / 120.0 * 72.0 } else { y }
+            let by = (r.turned / r.high).to_i64()
+            r.turned -= by.to_f64() * r.high
+            r.from = std.num.clamp(r.from.to_i64() + by, 0, (r.shown.len() - LINES).to_i64()).to_u64()
             d.rows = .Some(r)
         }
         p.version += 1
@@ -660,35 +713,28 @@ pub fn Popup.tick(mut p: Popup, seen: f64) -> bool {
 /// Draws what is open into the layers from `first` on. `own` is the pane of the question.
 pub fn Popup.draw(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, whole: folio.scene.Box, own: folio.scene.Box, epoch: u64) needs { folio.sys.Sys } {
     let state: [u64; 2] = [p.version, epoch]
-    if state == p.drawn { p.shift(mut s, first, k); return }
+    if state == p.drawn { p.shift(mut s, first, mut k); return }
     p.drawn = state
     for n in 0..8u64 { s.layers[first + n].shown = false }
     if p.dialog.is_some() { p.draw_dialog(mut s, first, mut k, own) }
     if p.help { p.draw_help(mut s, first, mut k, whole) }
-    p.shift(mut s, first, k)
+    p.shift(mut s, first, mut k)
     if p.menu.is_some() { p.draw_menu(mut s, first, mut k) }
     if !p.tip.is_empty() { draw_tip(mut s.layers[first + TIP], mut k, p.tip, p.tip_at, whole, s.scale) }
 }
 
 /// Puts what scrolls where it belongs, with its bar.
-priv fn Popup.shift(mut p: Popup, mut s: folio.scene.Scene, first: u64, k: folio.kit.Kit) {
-    let c: folio.scroll.Scroll = if p.help { p.help_scroll.clone() } else if p.dialog is .Some(d) { d.scroll.clone() } else { return }
+priv fn Popup.shift(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit) {
+    if !p.help && p.dialog.is_none() { return }
+    let at = p.scrolled()
     let b = s.layers[first + INNER].box
-    s.layers[first + INNER].at = folio.scene.Spot { x: b.x0, y: b.y0 - s.layers[first + INNER].px(c.at) }
-    if c.most <= 0.0 { s.layers[first + BAR].shown = false; return }
+    s.layers[first + INNER].at = folio.scene.Spot { x: b.x0, y: b.y0 - s.layers[first + INNER].px(at.0) }
+    // The keys' is always there.
+    let moves = p.help || (if p.dialog is .Some(d) { d.scroll.shows() } else { false })
+    let bar: folio.rows.Bar = if p.grip.is_some() { .Held } else if moves || p.over.what == HANDLE { .Shown } else { .Hidden }
+    let own = card_of(s, first)
     let scale = s.scale
-    let high = b.high().to_f64() / scale
-    let tall = std.num.max(high * high / (high + c.most), 24.0)
-    let y = b.y0 + ((high - tall) * c.at / c.most * scale).to_i32()
-    let x = if k.words.mirrored { b.x0 + (4.0 * scale).to_i32() } else { b.x1 - (8.0 * scale).to_i32() }
-    let l = b.y0
-    s.layers[first + BAR].begin(scale)
-    s.layers[first + BAR].ground = 0
-    s.layers[first + BAR].at = folio.scene.ORIGIN
-    let own = folio.scene.Area { x0: x, y0: std.num.max(y, l), x1: x + (4.0 * scale).to_i32(), y1: y + (tall * scale).to_i32() }
-    s.layers[first + BAR].box = own
-    s.layers[first + BAR].fill(own, folio.theme.over(k.theme.ground, k.theme.ink, 0.35))
-    s.layers[first + BAR].end()
+    folio.rows.slider(mut s.layers[first + BAR], mut k, at, own, false, bar, mut p.bar_drawn, b, scale)
 }
 
 /// A dark veil with a card in the middle. Answers where the card's inside is.
@@ -1010,16 +1056,17 @@ priv fn spread(all: [Group], n: u64) -> Vec<Vec<u64>> {
 
 priv fn key_width(mut k: folio.kit.Kit, key: str) -> f64 needs { folio.sys.Sys } {
     let st = k.style(12.0, 0)
-    if key.starts_with("~") { k.ink.width(key[1..].clone(), st).ceil() } else { std.num.max(k.at(24.0), k.ink.width(std.text.replace(key, "_", " "), st).ceil() + k.at(14.0)) }
+    if key.starts_with("~") { k.ink.width(key[1..].clone(), st) } else { std.num.max(k.at(24.0), k.ink.width(std.text.replace(key, "_", " "), st) + k.at(14.0)) }
 }
+/// Only all of them together are as wide as whole pixels.
 priv fn ways_width(mut k: folio.kit.Kit, ways: [Vec<str>]) -> f64 needs { folio.sys.Sys } {
     let w = 0.0
-    let slash = k.ink.width("/", k.style(12.0, 0)).ceil()
+    let slash = k.ink.width("/", k.style(12.0, 0))
     for i in 0..ways.len() {
         if i > 0 { w += 6.0 + slash + 4.0 }
         for n in 0..ways[i].len() { if n > 0 { w += 4.0 }; w += key_width(mut k, ways[i][n]) }
     }
-    w
+    w.ceil()
 }
 
 priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, whole: folio.scene.Box) needs { folio.sys.Sys } {
@@ -1034,6 +1081,11 @@ priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
     let small = k.style(11.0, t.second)
     let row = k.at(25.0)
     let line = k.ink.line_height(small.size)
+    // Half a pixel goes to what is above.
+    let kh = k.at(22.0)
+    let down = ((row - kh) / 2.0 + 0.5).floor()
+    let words = k.ink.line_height(st.size)
+    let under = ((row - words) / 2.0 + 0.5).floor()
     let head = k.ink.line_height(k.style(16.0, 0).size)
     // Each column is as wide as it has to be, if there is room.
     let wides: Vec<f64> = []
@@ -1055,7 +1107,7 @@ priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
     let content = head + 16.0 + tall
     let w = std.num.min(whole.w - 48.0, sum + 48.0)
     let h = std.num.min(whole.h - 48.0, content.ceil() + 48.0)
-    let b = card(mut s.layers[first + CARD], mut k, whole, w, h, folio.theme.over(t.ground, t.ink, 0.16), scale)
+    let b = card(mut s.layers[first + CARD], mut k, whole, w, h, folio.theme.over(folio.theme.over(t.ground, 0xff000000, 0.55), t.ink, 0.16), scale)
     p.help_view = h - 48.0
     p.help_scroll.fit(content, h - 48.0)
 
@@ -1079,12 +1131,11 @@ priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
             y += line + 6.0
             for e in all[g].shorts {
                 let keys = ways_width(mut k, e.ways)
-                let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(x, y, wides[c] - keys - 16.0, row), area), k.tr(e.text), st, k.near())
+                let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(x, y + under, wides[c] - keys - 16.0, words), area), k.tr(e.text), st, k.near())
                 let kx = x + wides[c] - keys
-                let kh = k.at(22.0)
-                let ky = y + ((row - kh) / 2.0).floor()
+                let ky = y + down
                 for i in 0..e.ways.len() {
-                    if i > 0 { kx += 6.0; let sw = k.ink.width("/", k.style(12.0, 0)).ceil(); let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(kx, y, sw, row), area), "/", k.style(12.0, t.second), .Center); kx += sw + 4.0 }
+                    if i > 0 { kx += 6.0; let sw = k.ink.width("/", k.style(12.0, 0)); let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(kx, ky, sw, kh), area), "/", k.style(12.0, t.second), .Center); kx += sw + 4.0 }
                     for m in 0..e.ways[i].len() {
                         if m > 0 { kx += 4.0 }
                         let key = e.ways[i][m].clone()

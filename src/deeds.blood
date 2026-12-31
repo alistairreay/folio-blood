@@ -235,7 +235,7 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
             a.wins[i].front.active = 1
             folio.hand.to_files(mut a.wins[i].front, mut a.desk)
         },
-        .Unsplit => if a.wins[i].front.halves.len() > 1 { let gone = a.wins[i].front.unsplit(mut a.desk); a.leave(gone); folio.hand.to_files(mut a.wins[i].front, mut a.desk) },
+        .Unsplit => if a.wins[i].front.halves.len() > 1 { folio.hand.cancel(mut a.wins[i].front, mut a.wins[i].hand); let gone = a.wins[i].front.unsplit(mut a.desk); a.leave(gone); folio.hand.to_files(mut a.wins[i].front, mut a.desk) },
     }
 }
 /// Moves a pin to another's place. The keyboard goes with it.
@@ -268,8 +268,10 @@ fn App.put_files(mut a: App, i: u64, paths: Vec<str>, cut: bool) {
 }
 /// Files that were cut look like it everywhere.
 fn App.show_cut(mut a: App) {
-    let cut: Vec<str> = if a.clip.cut { a.clip.paths.map { p => folio.text.clean(p) } } else { [] }
-    for i in 0..a.wins.len() { if a.wins[i].front.cut != cut { a.wins[i].front.cut = cut.clone(); a.wins[i].front.renew(); a.wins[i].dirty = true } }
+    if !a.clip.cut && a.kit.cut.is_empty() { return }
+    a.kit.cut = Set.new()
+    if a.clip.cut { for p in a.clip.paths { let _ = a.kit.cut.insert(folio.text.clean(p)) } }
+    a.renew()
 }
 /// Offers what a closed window had on the clipboard, unless something else is on it by now.
 fn App.inherit(mut a: App, i: u64) {
@@ -309,6 +311,7 @@ fn App.show_menu(mut a: App, i: u64, pane: u64, move all: Vec<folio.popup.Entry>
     a.wins[i].front.about = pane
     a.wins[i].front.opened = 0
     a.wins[i].front.pop.open(mut a.kit, move all, x, y, a.whole(i), first, shift)
+    if !first && !a.wins[i].front.keyboard { a.wins[i].front.pop.begin(mut a.kit, a.wins[i].hand.x, a.wins[i].hand.y, a.desk.now) }
 }
 /// The menu of a button under the sidebar opens above that, with nothing marked yet.
 fn App.show_above(mut a: App, i: u64, pane: u64, button: u32, move all: Vec<folio.popup.Entry>, x: f64, y: f64) needs { folio.sys.Sys } {

@@ -235,3 +235,26 @@ test "what a drive can be formatted as is offered in the dialog that is open alr
         s.done()
     }
 }
+
+test "a half that closes under the pointer leaves nothing of it" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let s = stage()
+        for held in [false, true] {
+            let pane = s.app.wins[0].front.halves[0].pane.id
+            s.app.act(pane, .Split)
+            for _ in 0..100 { s.turn(); s.shown(); if s.app.wins[0].front.halves[1].pane.here.folder.count() == 500 { break }; let _ = folio.sys.wait(s.jobs.bell, 5) }
+            let b = s.app.wins[0].front.halves[1].pane.here.box
+            let crumb = s.app.wins[0].front.box_of(.Bar(1, folio.bar.CRUMB, 0))
+            let (x, y) = if held { (b.right() - 4.0, b.y + 100.0) } else { (crumb.x + 2.0, crumb.y + 2.0) }
+            folio.hand.motion(mut s.app.wins[0].front, mut s.app.wins[0].hand, mut s.app.kit, mut s.app.desk, x, y)
+            if held { folio.hand.press(mut s.app.wins[0].front, mut s.app.wins[0].hand, mut s.app.kit, mut s.app.desk, x, y) }
+            assert if held { s.app.wins[0].front.sliding } else { s.app.wins[0].front.over == .Bar(1, folio.bar.CRUMB, 0) }
+            let second = s.app.wins[0].front.halves[1].pane.id
+            s.app.act(second, .Unsplit)
+            assert folio.hand.shape(s.app.wins[0].front, s.app.wins[0].hand) == .Arrow && !s.app.wins[0].front.sliding
+            folio.hand.motion(mut s.app.wins[0].front, mut s.app.wins[0].hand, mut s.app.kit, mut s.app.desk, x, y + 30.0)
+            s.turn()
+        }
+        s.done()
+    }
+}

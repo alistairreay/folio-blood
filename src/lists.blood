@@ -41,7 +41,7 @@ priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, 
     let shape = stir((high * 64.0).to_u64(), stir((g.zoom * 64.0).to_u64(), g.columns.to_u64()))
     let state = folio.pane.Block {
         version: c.folder.version, wide: (c.box.w * 8.0).to_i32(),
-        look: stir(stir(stir(stir(epoch, shape), if look.cursor { 1 } else { 0 }), look.cut.len()), (if look.tree { 4u64 } else { 0u64 }) + (match mode { .Columns => 0u64, .List => 1u64, .Grid => 2u64 })) | 1,
+        look: stir(stir(stir(epoch, shape), if look.cursor { 1 } else { 0 }), (if look.tree { 4u64 } else { 0u64 }) + (match mode { .Columns => 0u64, .List => 1u64, .Grid => 2u64 })) | 1,
     }
     let show: [bool; 5] = [false; 5]
     if lines > 0 {
@@ -70,7 +70,7 @@ priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, 
         layers[l].at = folio.scene.Spot { x: layers[at].at.x, y: top + layers[at].px(c.blocks[n].from.to_f64() * high) }
         layers[l].tall = layers[at].px(c.blocks[n].end.to_f64() * high) - layers[at].px(c.blocks[n].from.to_f64() * high)
     }
-    slider(mut layers[at + SLIDER], mut k, mut c, area, scale)
+    folio.rows.slider(mut layers[at + SLIDER], mut k, (c.scroll.at, c.scroll.most), c.box, false, look.bar, mut c.bar_drawn, area, scale)
 }
 
 /// The rows `from` to `end` of a list, or lines of tiles, unless they are there already. Answers
@@ -108,23 +108,4 @@ priv fn ground(mut l: folio.scene.Layer, k: folio.kit.Kit, b: folio.scene.Box, l
         l.fill(folio.scene.Area { x0: x, y0: 0, x1: x + l.hair(), y1: l.px(b.h) }, folio.theme.over(k.theme.ground, k.theme.ink, 0.1))
     }
     l.end()
-}
-
-/// The scroll bar is drawn once and then only moved.
-priv fn slider(mut l: folio.scene.Layer, mut k: folio.kit.Kit, mut c: folio.pane.Column, area: folio.scene.Area, scale: f64) {
-    let tall = folio.rows.bar_height(c.box.h, c.scroll.most)
-    if tall == 0.0 || c.bar_until == 0 { l.shown = false; return }
-    let state = (tall * scale).to_i32() * 2 + (if c.held { 1 } else { 0 })
-    if c.bar_drawn != state || !l.shown || l.scale != scale {
-        c.bar_drawn = state
-        l.begin(scale)
-        l.ground = 0
-        folio.rows.draw_bar(mut l, mut k, tall, c.held)
-    }
-    let x = if k.words.mirrored { c.box.x } else { c.box.x + c.box.w - 8.0 }
-    let y = c.box.y + 2.0 + (c.box.h - 4.0 - tall) * c.scroll.at / c.scroll.most
-    let spot = folio.scene.Spot { x: l.px(x), y: l.px(y) }
-    l.at = spot
-    l.tall = l.px(tall) + 1
-    l.box = folio.scene.Area { x0: spot.x, y0: spot.y, x1: spot.x + l.px(8.0), y1: spot.y + l.px(tall) + 1 }.and(area)
 }

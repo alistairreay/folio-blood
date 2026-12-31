@@ -96,7 +96,7 @@ test "a scroll bar of its own lets as much shine through" {
         let r = folio.front.rig(300, .List, 700.0, 450.0, 1.0)
         let s = folio.scene.Scene { layers: [folio.scene.Layer {}], w: 20, h: 30 }
         s.layers[0].begin(1.0)
-        folio.rows.draw_bar(mut s.layers[0], mut r.kit, 28.0, false)
+        folio.rows.draw_bar(mut s.layers[0], mut r.kit, 28.0, false, false)
         s.layers[0].fill(folio.scene.Area { x0: 10, y0: 3, x1: 18, y1: 20 }, 0x80ff8000)
         s.layers[0].end()
         s.layers[0].box = s.whole()
