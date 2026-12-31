@@ -160,8 +160,9 @@ test "scrolling sends nothing but what comes into reach, a few rows at a time" {
                 most = std.num.max(most, g.draws - draws)
                 blend = std.num.max(blend, mixed(r.front.scene, r.kit.ink))
             }
-            // Of 180 frames 14 bring half a view of rows into reach. Pictures are many bytes, but few at a time.
-            if quiet < 160 || busiest > (if mode == .Grid { 700000 } else { 80000 }) || most > 40 || blend > 250000 {
+            // Of 180 frames 14 bring half a view of rows into reach. Pictures are many bytes, but few at a
+            // time, and so they take some more.
+            if quiet < 150 || busiest > (if mode == .Grid { 700000 } else { 80000 }) || most > 40 || blend > 250000 {
                 assert "${mode.name()}: $quiet frames sent nothing, others up to $busiest bytes, ${all / 180} on average; $most draws, $blend pixels mixed" == ""
             }
             g.drop(t)

@@ -1,0 +1,195 @@
+/// The whole way of a frame, played against a compositor that is only written down: what comes from it
+/// in bytes, what the program makes of that, and what it sends back.
+namespace folio.app
+
+/// The other end of the connection. `asked` are the requests that came: the object, which one, and
+/// the words after that.
+linear struct Stage { app: App, jobs: folio.jobs.Jobs, fd: i32, at: str, asked: Vec<(u32, u32, Vec<u32>)> = [], rest: std.bytes.Bytes = std.bytes.Bytes.new(), time: u32 = 5000, draws: u32 = 0 }
+
+priv fn message(mut to: std.bytes.Bytes, object: u32, op: u32, words: [u32]) {
+    to.push_u32_le(object)
+    to.push_u32_le((words.len().to_u32() * 4 + 8) << 16 | op)
+    for w in words { to.push_u32_le(w) }
+}
+priv fn global(mut to: std.bytes.Bytes, name: u32, interface: str, version: u32) {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(interface)
+    text.push_byte(0)
+    while text.len() % 4 != 0 { text.push_byte(0) }
+    let words: Vec<u32> = [name, interface.len().to_u32() + 1]
+    for i in 0..text.len() / 4 { words.push(std.bytes.load_u32_le(text.view_of(), i * 4)) }
+    words.push(version)
+    message(mut to, 2, 0, words.view_of())
+}
+
+/// Opens a window of 900 by 600 on a folder with many files, and waits until they show.
+priv fn stage() -> Stage needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, std.sys.Threads } {
+    let at = "/tmp/folio-stage-${folio.sys.Sys.getpid()}-${folio.sys.now_ms()}"
+    let _ = folio.sys.make_dirs("$at/many")
+    for i in 0..500 { let _ = folio.sys.replace_file("$at/many/file $i.txt", "1") }
+    let ends = folio.sys.pair()
+    // The window's first requests are for the registry, 2, and for an answer once that was read, 3.
+    let first = std.bytes.Bytes.new()
+    global(mut first, 1, "wl_compositor", 4)
+    global(mut first, 2, "wl_shm", 1)
+    global(mut first, 3, "xdg_wm_base", 1)
+    global(mut first, 4, "wl_seat", 5)
+    message(mut first, 3, 0, [0])
+    let _ = folio.sys.send_all(ends.second, first.view_of())
+    let session = folio.wayland.Session { home: at.clone(), runtime: at.clone(), wayland: "", socket: "${ends.first}", cursor_theme: "default", cursor_size: 24 }
+    let s = Stage { app: App.new(session, folio.looks.Looks.new(at), folio.places.Places.new(at, "$at/.config", "$at/.local/share")), jobs: folio.jobs.Jobs.new([]), fd: ends.second, at: at.clone() }
+    s.app.clock()
+    let font = folio.child.run(["fc-match", "-f", "%{file}|%{index}|%{fontvariations}", "monospace"]).out
+    s.app.kit.ink.set_fonts(font, font)
+    assert s.app.open("$at/many", "")
+    s.hear()
+    // Seven fingers and no mouse; then a size.
+    s.tell(s.made("wl_seat"), 0, [4])
+    let wm = s.made("xdg_wm_base")
+    let xdg = s.answer(wm, 2)
+    s.tell(s.answer(xdg, 1), 0, [900, 600, 0])
+    s.tell(xdg, 0, [1])
+    // Until nothing was drawn for a while.
+    let (draws, calm) = (0u32, 0u32)
+    for _ in 0..500 {
+        s.turn()
+        if s.draws != draws || s.app.wins[0].front.halves[0].pane.here.folder.count() < 500 { calm = 0 } else { calm += 1 }
+        if calm == 20 { break }
+        draws = s.draws
+        s.shown()
+        let _ = folio.sys.wait(s.jobs.bell, 5)
+    }
+    s
+}
+priv fn Stage.done(move s: Stage) needs { folio.sys.Sys } {
+    let Stage { jobs, fd, at, .. } = s
+    jobs.quit(500)
+    let _ = folio.sys.Sys.close(fd)
+    let _ = folio.child.run(["rm", "-r", at])
+}
+
+/// The object that a global was bound to.
+priv fn Stage.made(s: Stage, interface: str) -> u32 {
+    let name: u32 = match interface { "wl_compositor" => 1, "wl_shm" => 2, "xdg_wm_base" => 3, _ => 4 }
+    for (object, op, words) in s.asked { if object == 2 && op == 0 && words[0] == name { return words[words.len() - 1] } }
+    0
+}
+/// What the last such request made.
+priv fn Stage.answer(s: Stage, object: u32, op: u32) -> u32 {
+    let id: u32 = 0
+    for (o, p, words) in s.asked { if o == object && p == op && !words.is_empty() { id = words[0] } }
+    id
+}
+priv fn Stage.count(s: Stage, object: u32, op: u32) -> u32 { let n: u32 = 0; for (o, p, _) in s.asked { if o == object && p == op { n += 1 } }; n }
+
+/// Reads what the program sent. The descriptors that come along are lost.
+priv fn Stage.hear(mut s: Stage) needs { folio.sys.Sys } {
+    while folio.sys.wait(s.fd, 0) {
+        let b: [u8; 4096] = [0; 4096]
+        let n = folio.sys.Sys.read(s.fd, mut b)
+        if n <= 0 { break }
+        s.rest.push_bytes(b[0..n.to_u64()])
+    }
+    let at: u64 = 0
+    while at + 8 <= s.rest.len() {
+        let d = s.rest.view_of()
+        let head = std.bytes.load_u32_le(d, at + 4)
+        let words: Vec<u32> = []
+        for i in 2..(head >> 18).to_u64() { words.push(std.bytes.load_u32_le(d, at + i * 4)) }
+        s.asked.push((std.bytes.load_u32_le(d, at), head & 0xffff, words))
+        at += (head >> 16).to_u64()
+    }
+    s.rest.clear()
+}
+priv fn Stage.tell(mut s: Stage, object: u32, op: u32, words: [u32]) needs { folio.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    message(mut b, object, op, words)
+    let _ = folio.sys.send_all(s.fd, b.view_of())
+}
+
+/// Goes round once, as the loop in `main` does.
+priv fn Stage.turn(mut s: Stage) needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, std.sys.Threads } {
+    s.app.clock()
+    if folio.sys.wait(s.app.wins[0].window.fd, 0) { s.app.receive(0) }
+    s.app.deliver(mut s.jobs)
+    let _ = s.app.tend()
+    s.app.serve(mut s.jobs)
+    s.app.wins[0].window.show_next()
+    if s.app.wins[0].draws() { s.app.draw(0); s.draws += 1 }
+    s.app.wins[0].window.flush()
+    s.hear()
+}
+/// Shows the last frame, and lets go of the buffers before it.
+priv fn Stage.shown(mut s: Stage) needs { folio.sys.Sys } {
+    let surface = s.answer(s.made("wl_compositor"), 0)
+    if !s.app.wins[0].window.waiting { return }
+    s.time += 16
+    let buffers: Vec<u32> = []
+    for (o, p, words) in s.asked { if o == surface && p == 1 { buffers.push(words[0]) } }
+    if buffers.len() > 2 { s.tell(buffers[buffers.len() - 3], 0, []) }
+    s.tell(s.answer(surface, 3), 0, [s.time])
+}
+
+/// A finger goes up by 20 pixels every 10 ms. All of that is read at once, long after.
+priv fn Stage.flick(mut s: Stage, touch: u32, surface: u32) needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, std.sys.Threads } {
+    let b = std.bytes.Bytes.new()
+    message(mut b, touch, 0, [9, 70000, surface, 3, 300 * 256, 500 * 256])
+    for i in 1u32..16u32 { message(mut b, touch, 2, [70000 + i * 10, 3, 300 * 256, (500 - i * 20) * 256]) }
+    message(mut b, touch, 1, [10, 70150, 3])
+    let _ = folio.sys.send_all(s.fd, b.view_of())
+    s.turn()
+}
+
+test "a finger throws a list as fast as it was, and each frame that is shown asks for one more" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let s = stage()
+        let surface = s.answer(s.made("wl_compositor"), 0)
+        let touch = s.answer(s.made("wl_seat"), 2)
+        assert touch != 0 && s.count(surface, 6) > 1 && s.app.wins[0].front.halves[0].pane.here.folder.count() == 500
+
+        // Nothing is drawn or sent while nothing happens.
+        let (draws, sent) = (s.draws, s.asked.len())
+        for _ in 0..5 { s.turn() }
+        assert s.draws == draws && s.asked.len() == sent
+
+        s.flick(touch, surface)
+        // The first 20 pixels only said along which axis.
+        let from = s.app.wins[0].front.halves[0].pane.here.scroll.at
+        assert from == 280.0 && s.app.wins[0].front.halves[0].pane.here.scroll.is_moving()
+
+        let frames = 0u32
+        let still = 0u32
+        draws = s.draws
+        while s.app.wins[0].front.halves[0].pane.here.scroll.is_moving() && frames < 200 {
+            let (commits, asked) = (s.count(surface, 6), s.count(surface, 3))
+            s.shown()
+            // However often it goes round before the next frame, it shows one.
+            for _ in 0..4 { s.turn() }
+            assert s.count(surface, 6) <= commits + 1 && s.count(surface, 3) - asked == s.count(surface, 6) - commits
+            if s.count(surface, 6) == commits { still += 1 }
+            frames += 1
+            let _ = folio.sys.wait(s.fd, 12)
+        }
+        // 2000 pixels a second, slowed down by 1800 each second, come 1111 pixels far.
+        let way = s.app.wins[0].front.halves[0].pane.here.scroll.at - from
+        assert (way - 1111.1).abs() < 1.0
+        assert frames > 20 && still < 3
+        // Each was drawn once, one more ahead, and a few in vain at the end, where it hardly moves.
+        assert s.draws <= draws + frames + 5
+
+        // Then the scroll bar goes, and that is all.
+        for _ in 0..3 { s.shown(); s.turn() }
+        draws = s.draws
+        sent = s.asked.len()
+        for _ in 0..5 { s.turn() }
+        assert s.draws == draws && s.asked.len() == sent
+
+        // What lies on top is thrown in the same way.
+        s.app.wins[0].front.pop.show_help()
+        s.app.wins[0].dirty = true
+        s.turn()
+        s.flick(touch, surface)
+        assert s.app.wins[0].front.pop.is_moving() && !s.app.wins[0].front.halves[0].pane.here.scroll.is_moving()
+        s.done()
+    }
+}
