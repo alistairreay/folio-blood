@@ -183,15 +183,21 @@ def family(pid):
 
 def memory(pids):
     """In MiB: what these processes have written, which is theirs alone whoever else runs; all that only
-    they use, with files; and that with an equal part of what they share."""
-    sums = dict.fromkeys(("Private_Clean", "Private_Dirty", "Private_Hugetlb", "Swap", "SwapPss", "Pss"), 0)
+    they use, with files; and that with an equal part of what they share.
+
+    The window's pictures are shared or not, depending on whether the compositor looks at them just now, so
+    they are left out of what was written."""
+    sums = dict.fromkeys(("Anonymous", "Private_Clean", "Private_Dirty", "Private_Hugetlb", "Swap", "SwapPss", "Pss"), 0)
     for pid in pids:
         for line in lines(f"/proc/{pid}/smaps_rollup") or lines(f"/proc/{pid}/smaps"):
             name, _, value = line.partition(":")
             if name in sums:
                 sums[name] += int(value.split()[0]) / 1024
-    written = sums["Private_Dirty"] + sums["Private_Hugetlb"] + sums["Swap"]
-    return {"written": written, "private": written + sums["Private_Clean"], "share": sums["Pss"] + sums["SwapPss"]}
+    return {
+        "written": sums["Anonymous"] + sums["Swap"],
+        "private": sums["Private_Clean"] + sums["Private_Dirty"] + sums["Private_Hugetlb"] + sums["Swap"],
+        "share": sums["Pss"] + sums["SwapPss"],
+    }
 
 
 def status(pids, field):
@@ -308,13 +314,14 @@ class Run:
         except OSError as e:
             self.watch.end()
             raise Wrong(f"can't start {words[0]}: {e.strerror}")
-        self.log, self.pid = log, None
+        self.log, self.pid, self.gone = log, None, False
         while not self.frames:
             self.look(0.5)
-            if not self.frames and time.monotonic() - self.began > 60:
+            # A program may start another and end; that one shows itself soon, or not at all.
+            if not self.frames and time.monotonic() - self.began > (3 if self.ended() else 60):
                 said = "\n".join(lines(log)[-5:])
                 self.stop()
-                raise Wrong(f"{program['name']} showed no window within a minute. Is it running already, and hands over to that one? It said:\n{said}")
+                raise Wrong(f"{program['name']} shows no window. Is it running already, and hands over to that one? It said:\n{said or 'nothing'}")
 
     def look(self, seconds=0):
         for at, pid, shared in self.watch.frames(seconds):
@@ -342,6 +349,10 @@ class Run:
             pass
         return (self.frames[:program["full"]][-1] - self.began) * 1000
 
+    def ended(self):
+        self.gone = self.gone or os.waitpid(self.child, os.WNOHANG)[0] != 0
+        return self.gone
+
     def signal(self, number):
         try:
             os.killpg(self.child, number)
@@ -352,7 +363,7 @@ class Run:
         """Ends what was started, politely first."""
         self.signal(signal.SIGTERM)
         for i in range(100):
-            if os.waitpid(self.child, os.WNOHANG)[0]:
+            if self.ended():
                 break
             if i == 50:
                 self.signal(signal.SIGKILL)
