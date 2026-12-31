@@ -197,7 +197,7 @@ test "a split goes where there is no room for it" {
 
 test "crumbs that don't fit are behind the dots" {
     provide { std.Unsafe, folio.sys.Sys } {
-        let w = touched(made(["1/2/3/4/5/6/7/8/9/"]), 1024.0, 768.0, "1/2/3/4/5/6/7/8/9")
+        let w = touched(made(["1/2/3/4/5/6/7/8/9/", "1/a name that is longer than the whole bar of a phone/"]), 1024.0, 768.0, "1/2/3/4/5/6/7/8/9")
         assert !w.has(folio.bar.DOTS) && w.front.halves[0].bar.crumbs == 10
         w.resize(400.0, 800.0)
         assert w.has(folio.bar.DOTS) && w.front.halves[0].bar.gap.0 == 1
@@ -207,6 +207,10 @@ test "crumbs that don't fit are behind the dots" {
         let from = w.front.halves[0].bar.gap.1.to_u32()
         w.poke_on(.Bar(0, folio.bar.CRUMB, from))
         assert w.here() == "1/2/3/4/5/6/7/8/9"[0..from.to_u64() * 2 - 1]
+        // However long the last one is, the others stay in reach.
+        w.front.halves[0].pane.navigate(mut w.desk, "${w.at}/1/a name that is longer than the whole bar of a phone")
+        w.settle()
+        assert w.front.halves[0].bar.shift == 0.0 && w.has(folio.bar.DOTS) && w.front.box_of(.Bar(0, folio.bar.CRUMB, 2)).w > 44.0
         w.gone()
     }
 }
