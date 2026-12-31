@@ -9,7 +9,8 @@ priv const SHOWN: u64 = 200
 struct Mark { path: str, at: i64 }
 priv const NEVER: i64 = -0x7fff_ffff_ffff_ffff
 
-struct Book { marks: Vec<Mark> = [], generation: i64 = 0, found: bool = false }
+/// `unread` is one that is there but couldn't be read, and so must not be written over.
+struct Book { marks: Vec<Mark> = [], generation: i64 = 0, found: bool = false, unread: bool = false }
 
 /// Where Folio's list is, and the desktop's. `data` is where programs keep their data.
 pub fn file(data: str) -> str { "$data/folio/recently-used.xbel" }
@@ -107,7 +108,9 @@ priv fn parse(text: str) -> Book {
 }
 priv fn load(path: str) -> Book needs { folio.sys.Sys } {
     if !folio.sys.exists(path) { return Book {} }
-    let b = parse(std.text.from_utf8_lossy(folio.sys.read_file(path, 33554432).view_of()))
+    let error: i64 = 0
+    let b = parse(std.text.from_utf8_lossy(folio.sys.read_whole(path, mut error, 33554432).view_of()))
+    b.unread = error != 0
     b.in_order()
     b
 }
@@ -153,7 +156,7 @@ priv fn begin(data: str) -> Book needs { folio.sys.Sys } {
     if own.found { return own }
     let old = load(desktop(data))
     // Where nothing can be written, the desktop's list is still shown.
-    let _ = locked(data) { => if folio.sys.exists(file(data)) { true } else { save(file(data), old) } }
+    let _ = locked(data) { => if folio.sys.exists(file(data)) || old.unread { true } else { save(file(data), old) } }
     old
 }
 
@@ -177,7 +180,7 @@ pub fn record(data: str, path: str, at: i64, generation: i64) -> bool needs { fo
     let _ = begin(data)
     locked(data) { =>
         let b = load(file(data))
-        if b.generation != generation { return false }
+        if b.unread || b.generation != generation { return false }
         let keep: Vec<Mark> = [Mark { path: target.clone(), at }]
         for m in b.marks { if m.path != target { keep.push(m.clone()) } }
         b.marks = keep
@@ -220,5 +223,10 @@ test "files used lately are taken over once, kept in order, and forgotten when c
         assert !record(data, "$at/one", 1700000000000, g) && told(data, true) == ""
         assert record(data, "$at/.hidden", 1700000000000, 1) && told(data, true) == ".hidden"
         assert folio.sys.read_text(desktop(data)) == theirs
+        // A list that can't be read whole isn't written over.
+        let long = "<xbel version=\"1.0\">${" ".repeat(33 << 20)}</xbel>"
+        let _ = folio.sys.replace_file(file(data), long)
+        assert !record(data, "$at/one", 1700000000000, 0) && folio.sys.stat(file(data)).get()?.size == long.len()
+        let _ = folio.child.run(["rm", "-rf", at])
     }
 }
