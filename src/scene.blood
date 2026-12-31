@@ -217,11 +217,12 @@ pub fn Layer.fill(mut l: Layer, a: Area, color: u32) {
     l.grow(a, color, 1)
 }
 
-/// `area` is where the picture goes; `version` says when it looks different.
-pub fn Layer.show(mut l: Layer, picture: u32, area: Area, from: Area, fade: u32 = 255) {
+/// `area` is where the picture goes, `from` what of it. `turn` is another number when the picture
+/// has another content.
+pub fn Layer.show(mut l: Layer, picture: u32, area: Area, from: Area, fade: u32 = 255, turn: u32 = 0) {
     if area.empty() || from.empty() { return }
     l.shots.push(Shot { picture, area, from, fade })
-    l.grow(area, picture << 8 ^ fade, bits(from.x0) ^ bits(from.y0) << 8 ^ bits(from.x1) << 16 ^ bits(from.y1) << 4)
+    l.grow(area, stir(picture << 8 ^ fade, turn), bits(from.x0) ^ bits(from.y0) << 8 ^ bits(from.x1) << 16 ^ bits(from.y1) << 4)
 }
 
 @inline
@@ -248,8 +249,10 @@ pub fn Layer.round(mut l: Layer, mut m: folio.raster.Masks, a: Area, radius: f64
             l.disc(mut m, b, std.num.max(radius - line.to_f64(), 0.0), color)
             return
         }
-        l.fill(Area { x0: a.x0 + k, y0: a.y0, x1: a.x1 - k, y1: a.y0 + line }, edge)
-        l.fill(Area { x0: a.x0 + k, y0: a.y1 - line, x1: a.x1 - k, y1: a.y1 }, edge)
+        // Without masks for the corners, the lines above and below take them.
+        let c = if radius > 0.0 { k } else { 0 }
+        l.fill(Area { x0: a.x0 + c, y0: a.y0, x1: a.x1 - c, y1: a.y0 + line }, edge)
+        l.fill(Area { x0: a.x0 + c, y0: a.y1 - line, x1: a.x1 - c, y1: a.y1 }, edge)
         l.fill(Area { x0: a.x0, y0: a.y0 + k, x1: a.x0 + line, y1: a.y1 - k }, edge)
         l.fill(Area { x0: a.x1 - line, y0: a.y0 + k, x1: a.x1, y1: a.y1 - k }, edge)
         if radius > 0.0 { l.corners(mut m, a, radius, line, edge) }

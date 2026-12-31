@@ -22,7 +22,7 @@ pub fn can_extract(paths: Vec<str>) -> bool needs { folio.sys.Sys } {
 }
 
 /// Makes a folder of its own in `folder` that no other work can take. Answers its path, or `why`.
-priv fn hidden_folder(folder: str, start: str, mut why: str) -> str needs { folio.sys.Sys } {
+fn hidden_folder(folder: str, start: str, mut why: str) -> str needs { folio.sys.Sys } {
     let n = folio.sys.clock().cast_unsigned() ^ folio.sys.Sys.getpid().to_u64() << 40
     while true {
         let path = folio.text.join(folder, "$start${n % 0x1000_0000}")
@@ -106,8 +106,11 @@ priv fn pack(mut r: Run, paths: Vec<str>, archive: str, job: folio.work.Job) -> 
     let order: Map<str, i64> = Map.new()
     let skip = if r.into == "/" { 1 } else { r.into.len() + 1 }
     for p in paths {
-        args.push(p[skip..].clone())
-        let _ = order.insert(p[skip..].clone(), order.len().to_i64() + 1)
+        // Even after "--" it takes "@x" for an archive whose items are to go in, and "-C" for a
+        // folder to go to.
+        let name = if p[skip..].starts_with("@") || p[skip..].starts_with("-") { "./${p[skip..]}" } else { p[skip..].clone() }
+        args.push(name.clone())
+        let _ = order.insert(name, order.len().to_i64() + 1)
     }
     let errors = ""
     let all = r.all
@@ -167,7 +170,8 @@ priv fn unpack(mut r: Run, archive: str, hidden: str, counts: bool, job: folio.w
     if ended == .Failed { r.failures.push(why_not(name, said)); return "" }
     let items = folio.sys.names(folder)
     if items.is_empty() { r.failures.push(folio.words.said("There's nothing in %1 to extract.", [name])); return "" }
-    if items.len() == 1 { folio.text.join(folder, items[0]) } else { folder }
+    // One whose name isn't text can't be told by it, and stays in the folder.
+    if items.len() == 1 && folio.sys.exists(folio.text.join(folder, items[0])) { folio.text.join(folder, items[0]) } else { folder }
 }
 
 /// Unpacks archives, each into a hidden folder beside it, and puts what they gave in its place. If

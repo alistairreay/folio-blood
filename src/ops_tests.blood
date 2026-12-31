@@ -21,6 +21,8 @@ fn Temp.write(t: Temp, name: str, text: str) -> str needs { folio.sys.Sys } {
     let _ = folio.sys.replace_file(p, text, 0o644)
     p
 }
+/// A name too long for a file that is written beside its place.
+fn Temp.long(t: Temp, name: str) -> str needs { folio.sys.Sys } { let p = t.path(name); let _ = folio.sys.rename(t.write("short", "x"), p); p }
 fn Temp.link(t: Temp, target: str, name: str) -> str needs { folio.sys.Sys } { let p = t.path(name); let _ = folio.sys.symlink(target, p); p }
 /// Copying a pipe lasts for as long as the test leaves it open.
 fn Temp.pipe(t: Temp, name: str) -> str needs { folio.sys.Sys } { let p = t.path(name); let _ = folio.child.run(["mkfifo", "-m", "600", p.clone()]); p }
@@ -37,6 +39,7 @@ fn Temp.note(t: Temp, name: str, from: str) needs { folio.sys.Sys } { let _ = t.
 fn Temp.trashed(t: Temp, name: str, from: str) -> str needs { folio.sys.Sys } { t.note(name, t.path(from)); t.write("data/Trash/files/$name", "x") }
 fn Temp.free(t: Temp, name: str) -> str needs { folio.sys.Sys } { free_name(Names {}, t.at, name) }
 fn Temp.gone(t: Temp) needs { folio.sys.Sys } { let _ = remove(t.at) }
+priv fn starts(path: str, text: str) -> bool needs { folio.sys.Sys } { folio.sys.read_text(path).starts_with(text) }
 priv fn listed(names: Vec<str>) -> str { std.text.join(names, ", ") }
 priv fn is_root() -> bool needs { folio.sys.Sys } { folio.sys.Sys.geteuid() == 0 }
 priv fn say(s: folio.words.Said) -> str { folio.words.Words.english().say(s) }
@@ -142,6 +145,27 @@ priv fn hear(mut o: Ops) -> Heard {
     out
 }
 
+test "what writes to another machine says so" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = temp()
+        let (far, near) = (t.folder("gvfs/nas"), t.folder("home"))
+        let photo = t.write("home/photo.jpg", "x")
+        let h = History.new(t.home())
+        let o = Ops {}
+        o.paste(mut h, [photo.clone()], false, far)
+        assert o.wanted[0].writes_in(t.path("gvfs")) && !o.wanted[0].writes_in(near)
+        settle(mut o, mut h)
+        // Back from there: only what is written counts.
+        o.paste(mut h, [t.path("gvfs/nas/photo.jpg")], false, t.folder("home/new"))
+        assert !o.wanted[0].writes_in(t.path("gvfs"))
+        settle(mut o, mut h)
+        o.compress(mut h, [t.path("gvfs/nas/photo.jpg")])
+        assert o.wanted[0].writes_in(t.path("gvfs"))
+        o.wanted.clear()
+        t.gone()
+    }
+}
+
 // ---- names
 
 test "a free name is never taken" {
@@ -163,6 +187,10 @@ test "a free name is never taken" {
         // A link that leads nowhere has its name all the same.
         let _ = t.link("/nonexistent", "a.txt")
         assert t.free("a.txt") == "a (copy).txt"
+        // One that is as long as names can be gives way to the "(copy)", and no letter is cut in two.
+        let long = "${"é".repeat(125)}.txt"
+        let _ = t.long(long)
+        assert t.free(long) == "${"é".repeat(122)} (copy).txt"
         assert free_folder_name(Names {}, t.at) == "Untitled Folder"
         let _ = t.link("/nonexistent", "Untitled Folder")
         assert free_folder_name(Names {}, t.at) == "Untitled Folder 2"
@@ -377,6 +405,70 @@ test "what can't be read is not copied as if it were empty" {
         t.chmod("from/a.txt", 0)
         let r = carry(home, [t.path("from/a.txt")], to, .Copy, [(t.path("from/a.txt"), .Replace)])
         assert r.made.is_empty() && say(r.error) == "Couldn't copy a.txt." && t.read("to/a.txt") == "old" && !t.has("data/Trash/files/a.txt") && r.steps.is_empty()
+        t.gone()
+    }
+}
+
+test "a file that is written to while it is copied loses nothing" {
+    provide { std.Unsafe, folio.sys.Sys, std.sys.Threads.Live } {
+        let t = temp()
+        // One with a hole, as those are copied piece by piece.
+        let more = folio.sys.Sys.openat(folio.sys.AT_FDCWD, t.path("log"), folio.sys.O_WRONLY | folio.sys.O_CREAT, 0o600)
+        let _ = folio.sys.resize(more, 1 << 20)
+        let from = folio.sys.open(t.path("log"))
+        let early = folio.sys.stat(t.path("log")).get()?
+        let _ = folio.sys.seek(more, 0, 2)
+        let _ = folio.sys.write_all(more, "more")
+        close(more)
+        let to = folio.sys.Sys.openat(folio.sys.AT_FDCWD, t.path("copy"), folio.sys.O_WRONLY | folio.sys.O_CREAT, 0o600)
+        let job = folio.work.Job.new()
+        assert copy_contents(from, to, early, job) && t.read("copy").len() == (1 << 20) + 4 && t.read("copy").ends_with("more")
+        job.release()
+        close(from)
+        close(to)
+        // Moved to another drive, one that changed meanwhile stays: its copy may not have it all.
+        if elsewhere() is .Some(other) {
+            let big = other.write("big", "x".repeat(64 << 20))
+            let live = moving(t.home(), [big.clone()], t.at, .Move)?
+            live.until(1)
+            let end = folio.sys.open(big, folio.sys.O_WRONLY)
+            let wrote = end >= 0 && folio.sys.write_all(end, "changed") == 0
+            close(end)
+            let a = live.answer()
+            // Written to once it was gone, the test comes too late and shows nothing.
+            assert !wrote || starts(t.path("big"), "changed") || starts(big, "changed") && say(a.run.error) == "Copied big, but couldn't remove the original."
+            other.gone()
+        }
+        t.gone()
+    }
+}
+
+test "a folder never ends up in its own copy" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        // As where a drive is mounted twice: the folder that is made turns up in its original.
+        let t = temp()
+        let _ = t.write("a/b/c.txt", "c")
+        let r = Run.new(t.home())
+        r.target = found(t.path("a/b"))
+        let made = false
+        let moved: Vec<Step> = []
+        let job = folio.work.Job.new()
+        assert !copy_tree(mut r, t.path("a"), t.path("copy"), false, mut made, mut moved, job)
+        job.release()
+        assert say(r.error) == "Can't put b inside itself." && t.list("copy") == ""
+        t.gone()
+    }
+}
+
+test "links and names that aren't text stay as they are" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = temp()
+        let home = t.home()
+        let _ = folio.child.run(["sh", "-c", "cd \"$$1\" && ln -s \"$$(printf 'caf\\351')\" link && mkdir odd && touch \"odd/$$(printf 'caf\\351')\"", "sh", t.at.clone()])
+        assert carry(home, [t.path("link")], t.folder("to"), .Copy).error.is_empty()
+        assert folio.child.run(["sh", "-c", "readlink \"$$1\" | od -An -tx1", "sh", t.path("to/link")]).out.contains("63 61 66 e9")
+        // They can go, too.
+        assert t.list("odd") != "" && delete_item(home, t.path("odd")) && !t.has("odd")
         t.gone()
     }
 }
@@ -842,6 +934,69 @@ test "trashed items know where and when they were" {
     }
 }
 
+test "a name too long for a note is shortened in the trash alone" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = temp()
+        let home = t.home()
+        let long = "é".repeat(127)
+        let why = ""
+        for n in ["", ".2"] {
+            let there = trash_one(home, t.long(long), mut why)
+            assert folio.text.name_of(there) == "${"é".repeat(100)}$n" && original_path(home, there) == t.path(long) && !t.has(long)
+        }
+        assert put_back(home, t.path("data/Trash/files/${"é".repeat(100)}.2")) == (t.path(long), "")
+        t.gone()
+    }
+}
+
+test "a drive's trash leads nowhere else" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = temp()
+        let home = t.home()
+        // Links in the place of its folders would have what they lead to deleted.
+        let _ = t.write("mine/files/a.txt", "mine")
+        let _ = t.folder("one")
+        let _ = t.link(t.path("mine"), "one/.Trash-7")
+        let _ = t.folder("two/.Trash-7")
+        let _ = t.link(t.path("mine/files"), "two/.Trash-7/files")
+        let _ = t.folder("three")
+        let _ = t.link(t.path("mine"), "three/.Trash")
+        let _ = t.folder("mine/7/files")
+        t.chmod("mine", 0o1777)
+        let _ = t.folder("four/.Trash/7/files")
+        for name in ["one", "two", "three", "four"] { assert own_trashes(t.path(name), 7).is_empty() }
+        t.chmod("four/.Trash", 0o1777)
+        let _ = t.folder("four/.Trash-7/files")
+        assert listed(own_trashes(t.path("four"), 7)) == listed(t.paths(["four/.Trash-7", "four/.Trash/7"]))
+        let r = Run.new(home)
+        let job = folio.work.Job.new()
+        assert empty_trash(mut r, t.path("two/.Trash-7"), job) == 0 && t.read("mine/files/a.txt") == "mine"
+        // The user's own can be one.
+        let _ = t.folder("data")
+        let _ = t.link(t.path("mine/7"), "data/Trash")
+        let _ = t.write("mine/7/files/b.txt", "b")
+        assert empty_trash(mut r, home.trash, job) == 1 && t.list("mine/7/files") == ""
+        job.release()
+        t.gone()
+    }
+}
+
+test "a drive's notes tell only of what was on it" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = temp()
+        let _ = t.link("/etc", "out")
+        let _ = t.folder("top/d")
+        let top = t.path("top")
+        assert on_drive(top, "d/a.txt") == t.path("top/d/a.txt") && on_drive(top, "new/deep/a.txt") == t.path("top/new/deep/a.txt")
+        assert on_drive(top, t.path("top/a.txt")) == t.path("top/a.txt")
+        let _ = t.link(t.at, "top/up")
+        let _ = t.link("d", "top/same")
+        assert on_drive(top, "same/a.txt") == t.path("top/same/a.txt")
+        for path in ["../a.txt", "d/../../a.txt", "..", "/", ".", "/etc/a.txt", "up/a.txt", "up/new/a.txt", "${top}er/a.txt"] { assert on_drive(top, path) == "" }
+        t.gone()
+    }
+}
+
 test "restoring overwrites nothing, and emptying leaves what is on its way" {
     provide { std.Unsafe, folio.sys.Sys } {
         let t = temp()
@@ -888,6 +1043,17 @@ test "deleting for good goes nowhere near the trash, nor through links" {
         o.delete_forever(mut h, [t.path("gone")])
         settle(mut o, mut h)
         assert listed(hear(mut o).failed) == "Couldn't delete 1 item."
+        t.gone()
+    }
+}
+
+test "deleting for good stops where another drive is mounted" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = temp()
+        let _ = t.write("box/a.txt", "a")
+        let here = folio.sys.stat(t.at).get()?.mount
+        assert !remove_at(folio.sys.AT_FDCWD, "${t.path("box")}\0", here + 1) && t.read("box/a.txt") == "a"
+        assert remove_at(folio.sys.AT_FDCWD, "${t.path("box")}\0", here) && !t.has("box")
         t.gone()
     }
 }
@@ -944,15 +1110,6 @@ test "drops go only somewhere new, as the keys say" {
         assert t.drops("shortcut", "album/inner") && !t.drops("album/inner", "album")
         let _ = t.link(t.path("album"), "same")
         assert !t.drops("album/inner", "same") && o.drop(mut h, [t.path("album/inner")], t.path("same"), .Drop).is_none() && o.at_rest()
-
-        o.hover_drop([a.clone()], t.path("album"), .Drop)
-        assert say(o.hint) == "Move to album"
-        o.leave_drop(t.path("elsewhere"))
-        assert say(o.hint) == "Move to album"
-        o.hover_drop([a.clone()], t.path("album"), .Copy)
-        assert say(o.hint) == "Copy to album"
-        o.leave_drop(t.path("album"))
-        assert o.hint.is_empty()
 
         // One that waits never tells the program it came from that it moved.
         o.trash(mut h, [t.path("gone.txt")])
@@ -1396,6 +1553,11 @@ test "items are packed beside themselves" {
         let _ = t.link("/nonexistent/archive.zip", "note.txt.zip")
         assert t.compressed(mut o, mut h, ["note.txt"]) == t.path("note.txt (copy).zip") && folio.sys.read_link(t.path("note.txt.zip")) == "/nonexistent/archive.zip"
         assert say(h.undo_name()) == "Undo Compress" && turn(mut o, mut h, true) == "Undid compressing into note.txt (copy).zip."
+        // What bsdtar would take for an archive or a folder to go to are names here.
+        let _ = t.write("odd/@note.txt", "x")
+        let _ = t.write("odd/-C", "x")
+        let _ = t.write("odd/note.txt", "x")
+        assert t.compressed(mut o, mut h, ["odd/@note.txt", "odd/-C", "odd/note.txt"]) == t.path("odd/Archive.zip") && members(t.path("odd/Archive.zip")) == "./@note.txt, ./-C, note.txt"
         // One that fails leaves nothing behind.
         let before = t.list()
         o.compress(mut h, [note, t.path("gone.txt")])

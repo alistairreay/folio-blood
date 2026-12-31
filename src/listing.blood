@@ -40,6 +40,7 @@ pub struct Row {
 priv const UNTOLD: u16 = 0xffff
 
 /// Something a plugin lists that isn't a file.
+@derive(Eq)
 pub struct Item { pub name: str, pub path: str, pub icon: str, pub subtitle: str, pub details: Vec<(str, str)> }
 
 pub struct Listing {
