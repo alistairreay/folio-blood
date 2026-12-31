@@ -254,7 +254,8 @@ priv fn Reel.stream(mut r: Reel, kind: u64, mut wrong: i32) -> Stream needs { fo
     let _ = c(r.codec, "avcodec_parameters_to_context", context, folio.sys.pointer_at(s + r.at.codec))
     r.set(context, "pkt_timebase", "$num/$den")
     if kind == 0 {
-        r.set(context, "threads", "auto")
+        // Each thread holds pictures of its own, so more of them cost more than they help.
+        r.set(context, "threads", "${std.num.min(int(c(r.util, "av_cpu_count")), 4)}")
         let (w, h) = (folio.sys.int_at(s + r.at.aspect), folio.sys.int_at(s + r.at.aspect + 4))
         if w > 0 && h > 0 { r.aspect = w.to_f64() / h.to_f64() }
     }
