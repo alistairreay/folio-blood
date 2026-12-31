@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Plays with the window the way a person does, and looks at what became of the files.
 
-    tools/check [--program build/folio] [--keep] [NAME…]
+    tools/check [--program build/folio] [--keep] [--jobs N] [NAME…]
 
-Everything happens in a headless sway, with a bus and a home of its own in a new folder below /tmp,
-which goes when all is well. Needs sway, dbus-daemon and tools/drive; wl-clipboard if it is there.
+Every scene plays in a headless sway, with a bus and a home of its own in a new folder below /tmp,
+which goes when all is well. Some play at the same time. Needs sway, dbus-daemon and tools/drive; wl-clipboard if it is there.
 A step is over as soon as its outcome is there, so a run takes well under a minute."""
 
-import argparse, os, shutil, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -31,10 +31,14 @@ class Session:
         self.log = open(self.top / "log", "w")
         (self.top / "sway.conf").write_text("output * resolution 1280x800\ndefault_border none\nfocus_follows_mouse no\n")
         self.own = [self.start(["dbus-daemon", "--session", "--nofork", f"--address=unix:path={self.run}/bus"]), self.start(["sway", "-c", str(self.top / "sway.conf")])]
-        self.until(lambda: any(self.run.glob("wayland-?")) and any(self.run.glob("sway-ipc.*")), "sway starts")
+        self.app = None
+        try:
+            self.until(lambda: any(self.run.glob("wayland-?")) and any(self.run.glob("sway-ipc.*")), "sway starts")
+        except Failed:
+            self.close(keep=True)
+            raise
         self.env["WAYLAND_DISPLAY"] = next(p.name for p in self.run.glob("wayland-?"))
         self.env["SWAYSOCK"] = str(next(self.run.glob("sway-ipc.*")))
-        self.app = None
 
     def start(self, args):
         return subprocess.Popen(args, env=self.env, stdout=self.log, stderr=self.log, stdin=subprocess.DEVNULL, cwd=self.home)
@@ -44,7 +48,12 @@ class Session:
 
     def until(self, there, what):
         end = time.monotonic() + PATIENCE
-        while not there():
+        def yet():
+            try:
+                return there()
+            except FileNotFoundError:
+                return False
+        while not yet():
             if self.own and any(p.poll() is not None for p in self.own):
                 raise Failed(f"{what}: sway or the bus ended")
             if time.monotonic() > end:
@@ -137,7 +146,7 @@ def clashes(s):
     """What is pasted never replaces anything by itself."""
     work = s.fresh()
     s.open(work)
-    s.do("key", "Home", "key", "Ctrl+c", "wait", 100, "key", "End", "key", "Return", "wait", 300, "key", "Ctrl+v", "wait", 300)
+    s.do("key", "Home", "key", "Ctrl+c", "wait", 100, "key", "End", "key", "Return", "wait", 300, "key", "Ctrl+v", "wait", 1000)
     if names(work) != PLAIN:
         raise Failed("a clash is asked about first")
     s.do("key", "Return")
@@ -156,7 +165,7 @@ def trash(s):
     s.open(work)
     s.do("key", "Home", "key", "Delete")
     s.until(lambda: names(work) == PLAIN[1:] and (bin / "files/a.txt").exists() and (bin / "info/a.txt.trashinfo").exists(), "a file goes to the trash")
-    s.do("wait", 100, "key", "Ctrl+l", "key", "Ctrl+a", "type", f"{bin}/files", "key", "Return", "wait", 400, "key", "Home", "key", "Alt+Return", "wait", 200, "key", "Return")
+    s.do("wait", 100, "key", "Ctrl+l", "key", "Ctrl+a", "type", f"{bin}/files", "key", "Return", "wait", 400, "key", "Home", "key", "Alt+Return", "wait", 200, "key", "Down", "key", "Return")
     s.until(lambda: names(work) == PLAIN, "the menu restores it")
     s.quit()
     s.open(work)
@@ -314,33 +323,135 @@ def shown_for_others(s):
     call(s, name, path, f"{name}.ShowFolders", f"['file://{work}/gone']", "").wait(5)
     s.until(lambda: s.windows() == 2, "one that is gone opens a window too")
     app, s.app = s.app, None
-    s.ask("swaymsg", '[app_id="folio"] kill')
+    s.ask("swaymsg", '[app_id="^folio$"] kill')
     app.wait(5)
     if app.returncode:
         raise Failed(f"the service ends well, not with {app.returncode}")
 
 
+def preview(s):
+    """The title of the preview's window, or None."""
+    def find(n):
+        if n.get("app_id") == "folio-preview":
+            return n["name"]
+        return next((t for c in n.get("nodes", []) + n.get("floating_nodes", []) if (t := find(c)) is not None), None)
+    return find(json.loads(s.ask("swaymsg", "-t", "get_tree").stdout))
+
+
+def programs(s, mime, *names):
+    """Makes these the only programs there are, for one type. Each copies its file to its name."""
+    share = s.top / "share"
+    (share / "applications").mkdir(parents=True)
+    (share / "mime").symlink_to("/usr/share/mime")
+    for name in names:
+        (share / "applications" / f"{name}.desktop").write_text(f"[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/cp %f {s.home}/{name}\nMimeType={mime};\n")
+    (share / "applications/mimeinfo.cache").write_text(f"[MIME Cache]\n{mime}={''.join(n + '.desktop;' for n in names)}\n")
+    s.env["XDG_DATA_DIRS"] = str(share)
+
+
+@scene
+def previews(s):
+    """Space shows a file large, both windows step together, and either closes it."""
+    work = s.fresh()
+    s.open(work)
+    s.do("key", "Home", "key", "space")
+    s.until(lambda: preview(s) == "a.txt", "Space opens the preview")
+    s.do("wait", 300, "key", "Down")
+    s.until(lambda: preview(s) == "b.txt", "arrows in the preview move the window's cursor")
+    s.do("wait", 200, "key", "space")
+    s.until(lambda: preview(s) is None, "Space closes it")
+    s.do("wait", 200, "key", "space")
+    s.until(lambda: preview(s) == "b.txt", "the window's cursor went along")
+    s.ask("swaymsg", '[app_id="^folio$"] focus')
+    s.do("wait", 200, "key", "Home")
+    s.until(lambda: preview(s) == "a.txt", "the preview follows the window")
+    s.do("wait", 200, "key", "space")
+    s.until(lambda: preview(s) is None, "Space in the window closes it too")
+    s.do("wait", 200, "key", "space")
+    s.until(lambda: preview(s) == "a.txt", "and opens it again")
+    app, s.app = s.app, None
+    s.ask("swaymsg", '[app_id="^folio$"] kill')
+    app.wait(5)
+    s.until(lambda: preview(s) is None, "it goes with the window")
+
+
+@scene
+def preview_alone(s):
+    """The preview as a program of its own: stepping, copying, opening, and what it makes of its options."""
+    work = s.fresh()
+    programs(s, "text/plain", "Mark")
+    for args, code, said in ((["--help"], 0, "usage: folio preview"), ([], 1, "usage: folio preview"), (["--sort", "luck", "a.txt"], 1, "folio: invalid sort mode: luck"),
+                             (["--sort"], 1, "folio: option requires an argument: --sort"), (["--loud"], 1, "folio: unknown option: --loud"), (["gone"], 1, "folio: no such file: gone")):
+        r = subprocess.run([s.program, "preview", *args], env=s.env, capture_output=True, text=True, timeout=10, cwd=work)
+        if r.returncode != code or said not in (r.stderr if code else r.stdout):
+            raise Failed(f"folio preview {' '.join(args)}: {r.returncode}, {r.stdout}{r.stderr}")
+    s.app = s.start([s.program, "preview", "--folders-first", "--", str(work / "a.txt")])
+    s.until(lambda: preview(s) == "a.txt", "it opens")
+    s.do("wait", 300, "key", "Left")
+    s.until(lambda: preview(s) == "sub", "the folder comes before")
+    s.do("key", "Right", "wait", 50, "key", "Right")
+    s.until(lambda: preview(s) == "b.txt", "and the other file after")
+    if shutil.which("wl-paste"):
+        # The text begins 48 pixels from the edge, below the bar.
+        s.do("wait", 300, "double", 60, 104, "key", "Ctrl+c", "wait", 150)
+        if s.ask("wl-paste", "-n").stdout != "two":
+            raise Failed("a word is selected and copied")
+    app, s.app = s.app, None
+    s.do("key", "Return")
+    s.until(lambda: (s.home / "Mark").exists(), "Return opens the file in its program")
+    app.wait(5)
+    if app.returncode or (s.home / "Mark").read_text() != "two\n":
+        raise Failed(f"then it closes, with {app.returncode}")
+
+
+@scene
+def details(s):
+    """The column beside the files, where the keyboard picks the program for a type."""
+    work = s.fresh()
+    programs(s, "text/plain", "One", "Two")
+    s.open(work)
+    chosen = s.home / ".config/mimeapps.list"
+    s.do("key", "Home", "wait", 300, "key", "Tab", "wait", 100, "key", "Return", "wait", 200, "key", "Down", "key", "Return")
+    s.until(lambda: chosen.exists() and "text/plain=" in chosen.read_text(), "a program is picked")
+    name = "Two" if "Two.desktop" in chosen.read_text() else "One"
+    s.do("wait", 200, "key", "Tab", "wait", 50, "key", "Return")
+    s.do("wait", 200, "key", "Home", "wait", 200, "key", "Return")
+    s.until(lambda: (s.home / name).exists(), "which opens the file from then on")
+
+
+def play(name, program, keep):
+    """One scene in a session of its own. Answers whether it went well, and what to say of it."""
+    began, s, well = time.monotonic(), None, False
+    try:
+        s = Session(program)
+        left = SCENES[name](s)
+        well, said = True, f"{'left out' if left else 'ok':8} {name}  {left or f'{time.monotonic() - began:.1f} s'}"
+    except (Failed, OSError, subprocess.TimeoutExpired) as e:
+        said = f"{'FAILED':8} {name}: {e}"
+        if s:
+            said += f"\n         files: {names(s.home / 'Work')}"
+            if s.app and s.app.poll() is None:
+                s.ask(str(HERE / "drive"), "shot", str(s.top / f"{name}.png"))
+    finally:
+        if s:
+            s.close(keep or not well)
+    return well, said + (f"\n         left in {s.top}" if s and (keep or not well) else "")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--program", default=str(HERE.parent / "build/folio"))
-    p.add_argument("--keep", action="store_true", help="leaves the folder with the log")
+    p.add_argument("--keep", action="store_true", help="leaves the folders with the logs")
+    p.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="how many scenes play at once")
     p.add_argument("scenes", nargs="*", metavar="NAME", help=", ".join(SCENES))
     o = p.parse_args()
-    s, bad = Session(os.path.abspath(o.program)), 0
-    try:
-        for name in o.scenes or SCENES:
-            began = time.monotonic()
-            try:
-                left = SCENES[name](s)
-                print(f"{'left out' if left else 'ok':8} {name}  {left or f'{time.monotonic() - began:.1f} s'}", flush=True)
-            except (Failed, OSError, subprocess.TimeoutExpired) as e:
-                bad += 1
-                print(f"{'FAILED':8} {name}: {e}\n         files: {names(s.home / 'Work')}", flush=True)
-                s.do("shot", str(s.top / f"{name}.png")) if s.app and s.app.poll() is None else None
-    finally:
-        s.close(o.keep or bad)
-        if o.keep or bad:
-            print(f"left in {s.top}")
+    if unknown := [n for n in o.scenes if n not in SCENES]:
+        p.error(f"no scene is called {unknown[0]}; there are {', '.join(SCENES)}")
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(max(1, o.jobs)) as pool:
+        for well, said in pool.map(lambda n: play(n, os.path.abspath(o.program), o.keep), o.scenes or SCENES):
+            bad += not well
+            print(said, flush=True)
     sys.exit(1 if bad else 0)
 
 

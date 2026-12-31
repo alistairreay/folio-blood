@@ -501,6 +501,7 @@ priv fn Folder.opened(mut f: Folder, tag: u64, move l: folio.listing.Listing) {
     let first = !f.parts[k].read
     f.parts[k].read = true
     if first || !f.parts[k].listing.same(l) { f.replace(k, move l) }
+    if !first { f.news.push(.Loaded) }
     if !f.loading { f.count_folders(false) }
 }
 
@@ -581,7 +582,7 @@ pub fn Folder.step(mut f: Folder, by: i64, way: Way) -> bool {
             if n == 0 { return true }
             let to = f.cursor + by
             // Off an end nothing moves, as a grid's last row may be short.
-            if to >= 0 && to < n { f.go_to(to) } else if f.cursor < 0 { f.go_to(0) }
+            if to >= 0 && to < n { f.go_to(to) } else if f.cursor < 0 && by > 0 { f.go_to(0) }
         },
     }
     true

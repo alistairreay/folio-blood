@@ -19,14 +19,13 @@ priv fn slot(half: u64, n: u64) -> u64 { layer(half, n * SLOT) }
 priv fn leave(mut layers: Vec<folio.scene.Layer>, at: u64) { for n in at..at + SLOT { layers[n].empty() } }
 
 /// Draws what is to be seen of a list and isn't there yet, and moves everything where it belongs.
-/// `fresh` says that its layers belonged to another one.
-priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, mut c: folio.pane.Column, g: folio.pane.Grid, mode: folio.pane.Mode, view: folio.scene.Box, move look: folio.rows.Look, epoch: u64, fresh: bool, scale: f64) needs { folio.sys.Sys } {
-    let line = mode == .Columns
+/// `fresh` says that its layers belonged to another one, `line` that one parts it from the next.
+priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, mut c: folio.pane.Column, g: folio.pane.Grid, mode: folio.pane.Mode, view: folio.scene.Box, move look: folio.rows.Look, epoch: u64, fresh: bool, line: bool, scale: f64) needs { folio.sys.Sys } {
     if fresh { c.blocks = Vec.filled(BLOCKS, folio.pane.Block {}); c.ground = 0; c.bar_drawn = 0 }
     look.tree = mode == .List && c.folder.expandable()
     look.drop = c.drop
 
-    let whole = stir(stir(epoch, (c.box.w * scale).to_u64()), (c.box.h * scale).to_u64()) | 1
+    let whole = stir(stir(epoch, (c.box.w * scale).to_u64()), (c.box.h * scale).to_u64() * 2 + (if line { 1 } else { 0 })) | 1
     if c.ground != whole { c.ground = whole; ground(mut layers[at + GROUND], k, c.box, line, scale) }
     let beside: f64 = if line { 1.0 } else { 0.0 }
     let clip = folio.scene.box(c.box.x - (if k.words.mirrored { beside } else { 0.0f64 }), c.box.y, c.box.w + beside, c.box.h)
@@ -69,6 +68,7 @@ priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, 
         if !show[n] { continue }
         layers[l].box = area
         layers[l].at = folio.scene.Spot { x: layers[at].at.x, y: top + layers[at].px(c.blocks[n].from.to_f64() * high) }
+        layers[l].tall = layers[at].px(c.blocks[n].end.to_f64() * high) - layers[at].px(c.blocks[n].from.to_f64() * high)
     }
     slider(mut layers[at + SLIDER], mut k, mut c, area, scale)
 }
@@ -102,6 +102,7 @@ priv fn block(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit,
 priv fn ground(mut l: folio.scene.Layer, k: folio.kit.Kit, b: folio.scene.Box, line: bool, scale: f64) {
     l.begin(scale)
     l.ground = k.theme.ground
+    l.rows = BLOCKS
     if line {
         let x = l.px(if k.words.mirrored { 0.0 - 1.0 } else { b.w })
         l.fill(folio.scene.Area { x0: x, y0: 0, x1: x + l.hair(), y1: l.px(b.h) }, folio.theme.over(k.theme.ground, k.theme.ink, 0.1))
@@ -124,5 +125,6 @@ priv fn slider(mut l: folio.scene.Layer, mut k: folio.kit.Kit, mut c: folio.pane
     let y = c.box.y + 2.0 + (c.box.h - 4.0 - tall) * c.scroll.at / c.scroll.most
     let spot = folio.scene.Spot { x: l.px(x), y: l.px(y) }
     l.at = spot
+    l.tall = l.px(tall) + 1
     l.box = folio.scene.Area { x0: spot.x, y0: spot.y, x1: spot.x + l.px(8.0), y1: spot.y + l.px(tall) + 1 }.and(area)
 }

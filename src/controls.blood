@@ -49,5 +49,8 @@ pub fn spinner(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Bo
     let m = k.ink.masks.list[n.to_u64()]
     l.stamp(m, n, l.px(b.x + b.w / 2.0) - size / 2, l.px(b.y + b.h / 2.0) - size / 2, color)
 }
-/// How long until it looks different.
-pub fn spinner_step(now: i64) -> i64 { 38 - now.rem_floor(900) % 38 }
+/// When it looks different next: the same for as long as it doesn't.
+pub fn spinner_next(now: i64) -> i64 {
+    let at = now.rem_floor(900)
+    now - at + ((at * 24 / 900 + 1) * 900 + 23) / 24
+}

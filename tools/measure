@@ -182,17 +182,21 @@ def family(pid):
 
 
 def memory(pids):
-    """In MiB: what only these processes use, their share of what others use too, and how much of that is read from files."""
-    sums = dict.fromkeys(("Private_Clean", "Private_Dirty", "Private_Hugetlb", "Swap", "SwapPss", "Pss", "Pss_File"), 0)
+    """In MiB: what these processes have written, which is theirs alone whoever else runs; all that only
+    they use, with files; and that with an equal part of what they share.
+
+    The window's pictures are shared or not, depending on whether the compositor looks at them just now, so
+    they are left out of what was written."""
+    sums = dict.fromkeys(("Anonymous", "Private_Clean", "Private_Dirty", "Private_Hugetlb", "Swap", "SwapPss", "Pss"), 0)
     for pid in pids:
         for line in lines(f"/proc/{pid}/smaps_rollup") or lines(f"/proc/{pid}/smaps"):
             name, _, value = line.partition(":")
             if name in sums:
                 sums[name] += int(value.split()[0]) / 1024
     return {
+        "written": sums["Anonymous"] + sums["Swap"],
         "private": sums["Private_Clean"] + sums["Private_Dirty"] + sums["Private_Hugetlb"] + sums["Swap"],
         "share": sums["Pss"] + sums["SwapPss"],
-        "files": sums["Pss_File"],
     }
 
 
@@ -216,6 +220,13 @@ class Sleep:
 
     def times(self):
         return sum(count - self.before.get(path, 0) for path, count in self.read(self.pids).items())
+
+
+def points_to(link, path):
+    try:
+        return os.readlink(link) == path
+    except OSError:
+        return False
 
 
 class Work:
@@ -303,13 +314,14 @@ class Run:
         except OSError as e:
             self.watch.end()
             raise Wrong(f"can't start {words[0]}: {e.strerror}")
-        self.log, self.pid = log, None
+        self.log, self.pid, self.gone = log, None, False
         while not self.frames:
             self.look(0.5)
-            if not self.frames and time.monotonic() - self.began > 60:
+            # A program may start another and end; that one shows itself soon, or not at all.
+            if not self.frames and time.monotonic() - self.began > (3 if self.ended() else 60):
                 said = "\n".join(lines(log)[-5:])
                 self.stop()
-                raise Wrong(f"{program['name']} showed no window within a minute. Is it running already, and hands over to that one? It said:\n{said}")
+                raise Wrong(f"{program['name']} shows no window. Is it running already, and hands over to that one? It said:\n{said or 'nothing'}")
 
     def look(self, seconds=0):
         for at, pid, shared in self.watch.frames(seconds):
@@ -337,21 +349,24 @@ class Run:
             pass
         return (self.frames[:program["full"]][-1] - self.began) * 1000
 
+    def ended(self):
+        self.gone = self.gone or os.waitpid(self.child, os.WNOHANG)[0] != 0
+        return self.gone
+
+    def signal(self, number):
+        try:
+            os.killpg(self.child, number)
+        except ProcessLookupError:
+            pass
+
     def stop(self):
         """Ends what was started, politely first."""
-        if self.pid and os.path.exists(f"/proc/{self.child}"):
-            try:
-                os.killpg(self.child, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+        self.signal(signal.SIGTERM)
         for i in range(100):
-            if os.waitpid(self.child, os.WNOHANG)[0]:
+            if self.ended():
                 break
             if i == 50:
-                try:
-                    os.killpg(self.child, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                self.signal(signal.SIGKILL)
             time.sleep(0.03)
         self.watch.end()
         # The compositor takes the window away and gives the keyboard to nobody.
@@ -383,7 +398,7 @@ class Stage:
 
 
 def picture(path=None):
-    """The screen into a file, or as (width, height, rows of pixels, one in eight)."""
+    """The screen into a file, or as rows of pixels, one in eight."""
     done = subprocess.run(["grim", path] if path else ["grim", "-t", "ppm", "-"], capture_output=True)
     if done.returncode:
         raise Wrong(f"grim: {done.stderr.decode().strip()}")
@@ -535,9 +550,13 @@ def whole(program, stage, note, rest, pictures=None):
         note("rest work", work.spent() / seconds)
         remember("rest")
         note("threads", status(run.all(), "Threads"))
+        note("files", status(run.all(), "RssFile") / 1024)
         note("peak", status(run.all(), "VmHWM") / 1024)
         binary, program["libraries"], program["files"] = mapped(run.all())
         program["stripped"] = stripped(binary)
+        others = [path for path in glob.glob("/proc/[0-9]*/exe") if points_to(path, binary) and int(path.split("/")[2]) not in run.all()]
+        if others:
+            print(f"{program['name']} runs a second time meanwhile, so that it shares memory with itself: its share is too small.", file=sys.stderr)
         program["drawn"] = "by the processor" if run.shared else "by the graphics driver"
         program["said"] = [line[:200] for line in lines(run.log)[-4:]]
     finally:
@@ -573,12 +592,12 @@ ROWS = [
     ("first", "until a frame has contents", "ms"),
     ("still", "until it stands still", "ms"),
     ("cold", "contents, files not in memory", "ms"),
-    ("", "Memory of its own, and with its share of what others use too", ""),
+    ("", "Memory: written by it / all that only it uses / with its share of the rest", ""),
     ("start", "after start", "MiB"),
     ("open", "after opening the folder", "MiB"),
     ("scrolled", "after scrolling through it", "MiB"),
     ("rest", "after resting", "MiB"),
-    ("files rest", "of that, read from files", "MiB "),
+    ("files", "files in memory, shared or not", "MiB "),
     ("peak", "most at any time (RSS)", "MiB "),
     ("", "Work", ""),
     ("open", "opening the folder, until still", "ms"),
@@ -612,7 +631,7 @@ def table(results):
         for r in results:
             v = r["values"]
             if unit == "MiB":
-                row.append(f"{middle(v.get(f'private {key}', []), 1)} / {middle(v.get(f'share {key}', []), 1)}")
+                row.append(" / ".join(middle(v.get(f"{kind} {key}", []), 1) for kind in ("written", "private", "share")))
             else:
                 row.append(middle(v.get(key, []), 1 if unit in ("MiB ", "/s", "ms/s") else 0))
         rows.append(row)
@@ -632,18 +651,16 @@ def table(results):
 
 def detour():
     """How many ms watching adds each time a program waits for an answer of the compositor."""
-    def trip(path):
-        wire, took = drive.Wire(path), []
-        for _ in range(200):
-            began = time.monotonic()
-            wire.sync()
-            took.append(time.monotonic() - began)
-        wire.socket.close()
-        return statistics.median(took) * 1000
-
     watch = Watch()
     try:
-        return trip(watch.path) - trip(drive.display_path())
+        ways = [(drive.Wire(path), []) for path in (watch.path, drive.display_path())]
+        for _ in range(300):
+            for wire, took in ways:
+                began = time.monotonic()
+                wire.sync()
+                took.append(time.monotonic() - began)
+        watched, direct = (statistics.median(took) * 1000 for _, took in ways)
+        return max(0, watched - direct)
     finally:
         watch.end()
 

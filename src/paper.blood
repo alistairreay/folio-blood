@@ -1,0 +1,560 @@
+/// A long text to read, plain or Markdown: laid out from its top down, a little at a time, so that
+/// even the longest never holds the window up; drawn where it is seen; and selected with the pointer.
+/// All lengths are in interface pixels.
+namespace folio.paper
+
+/// How far quotes and lists are set in, and from one tab stop to the next.
+priv const INDENT: f64 = 40.0
+priv const TAB: f64 = 80.0
+/// The most bytes of a line that are measured at once, and of a text for one frame.
+priv const STRETCH: u64 = 4096
+priv const PORTION: i64 = 8192
+
+enum Kind {
+    Words,
+    Rule,
+    /// The sides its columns lean to, and how many of the parts that follow are its cells.
+    Table(Vec<md.Align>, u64),
+    /// One of a table. `last` says that its row ends with it.
+    Cell(bool),
+}
+
+/// What stands on its own: a paragraph, a heading, some code, a table's cell; or a whole plain text.
+struct Part {
+    kind: Kind = .Words,
+    text: folio.markdown.Text = folio.markdown.Text {},
+    /// How many characters all parts before it have, with one for the end of each.
+    from: u64 = 0,
+    size: f64 = 1.0,
+    bold: bool = false,
+    indent: f64 = 0.0,
+    /// What stands before the first line of a list's item.
+    mark: str = "",
+    /// The empty lines before it.
+    gap: f64 = 0.0,
+}
+
+@derive(Copy)
+struct Line { part: u32, from: u32, to: u32, back: bool, x: f64, y: f64, w: f64, high: f64 }
+/// Some characters of a line that look the same, and where they are.
+struct Piece { from: u64, to: u64, x: f64, w: f64, style: folio.ink.Style, look: u32, place: str }
+
+pub struct Paper {
+    parts: Vec<Part> = [],
+    lines: Vec<Line> = [],
+    /// Where to begin to look for a height: the first line of each row of a table, and all others.
+    starts: Vec<(f64, u32)> = [],
+    /// The lines around cells and between paragraphs. One without a height, or a width, is as thin
+    /// as can be.
+    strokes: Vec<folio.scene.Box> = [],
+    /// How high it is, as far as it is laid out.
+    pub high: f64 = 0.0,
+    wide: f64 = 0.0,
+    text: f64 = 0.0,
+    /// The part that is next to be laid out, and how much of it was.
+    next: u64 = 0,
+    at: u64 = 0,
+    /// The ends of what is selected; the second is the one that moves.
+    mark: u64 = 0,
+    point: u64 = 0,
+    /// How often it was laid out anew.
+    turn: u32 = 0,
+}
+
+pub fn blank() -> Paper { Paper {} }
+pub fn plain(text: str) -> Paper { Paper { parts: [Part { text: folio.markdown.Text { words: text.clone() } }] } }
+
+pub fn marked(blocks: Vec<folio.markdown.Block>) -> Paper {
+    let p = Paper {}
+    let from: u64 = 0
+    for b in blocks {
+        let indent = (b.quotes + b.depth).to_f64()
+        let gap = if p.parts.is_empty() || b.tight { 0.0 } else { 0.6 }
+        let one = Part { text: b.text.clone(), from, indent, gap }
+        one.mark = match b.mark { .None => "", .Bullet => "•", .Number(n) => "$n.", .Open => "☐", .Done => "☒" }
+        match b.shape {
+            .Paragraph | .Code(_) => {},
+            .Heading(n) => { one.bold = true; one.size = match n { 1 => 2.0, 2 => 1.5, 3 => 1.2, 4 => 1.0, 5 => 0.8, _ => 0.7 } },
+            .Rule => one.kind = .Rule,
+            .Table(sides) => {
+                one.kind = .Table(sides.clone(), b.cells.len())
+                p.parts.push(one)
+                for i in 0..b.cells.len() {
+                    p.parts.push(Part { kind: .Cell((i + 1) % std.num.max(sides.len(), 1) == 0), text: b.cells[i].clone(), from, bold: i < sides.len() })
+                    from += b.cells[i].words.len() + 1
+                }
+                continue
+            },
+        }
+        from += one.text.words.len() + 1
+        p.parts.push(one)
+    }
+    p
+}
+
+// ---- laying out
+
+/// Lays out what is missing down to `need`, and some more. Answers whether there is more to do.
+pub fn Paper.lay(mut p: Paper, mut k: folio.kit.Kit, wide: f64, need: f64) -> bool needs { folio.sys.Sys } {
+    if wide != p.wide || k.theme.text != p.text { p.restart(); p.wide = wide; p.text = k.theme.text }
+    let left = PORTION
+    while p.next < p.parts.len() && (p.high < need || left > 0) { left -= p.advance(mut k) }
+    p.next < p.parts.len()
+}
+/// Something it was laid out with is different.
+pub fn Paper.restart(mut p: Paper) { p.lines = []; p.starts = []; p.strokes = []; p.high = 0.0; p.next = 0; p.at = 0; p.wide = 0.0; p.turn += 1 }
+
+/// Lays out the next stretch. Answers about how much work that was.
+priv fn Paper.advance(mut p: Paper, mut k: folio.kit.Kit) -> i64 needs { folio.sys.Sys } {
+    let n = p.next
+    let part = std.mem.replace(mut p.parts[n], Part {})
+    let line = k.ink.line_height(k.style(13.0, 0).size)
+    if p.at == 0 { p.high += (part.gap * line).floor() }
+    let work: i64 = 64
+    match part.kind {
+        .Words => {
+            let left = part.indent * INDENT * p.text
+            work += p.stretch(mut k, part, left, std.num.max(p.wide - left, 40.0))
+            if p.at > part.text.words.len() { p.next += 1; p.at = 0 }
+        },
+        .Rule => { p.strokes.push(folio.scene.box(0.0, p.high + (line / 2.0).floor(), p.wide, 0.0)); p.high += line; p.next += 1 },
+        .Table(sides, cells) => { work += p.table(mut k, n + 1, sides, cells, part.indent * INDENT * p.text); p.next += 1 + cells },
+        .Cell(_) => p.next += 1,
+    }
+    p.parts[n] = part
+    work
+}
+
+/// A line of the text, or the beginning of a very long one, as so many lines as it takes.
+priv fn Paper.stretch(mut p: Paper, mut k: folio.kit.Kit, part: Part, left: f64, room: f64) -> i64 needs { folio.sys.Sys } {
+    let d: [u8] = part.text.words
+    let at = p.at
+    let end = std.bytes.find_byte(d, at, d.len(), '\n')
+    let whole = end - at <= STRETCH
+    if !whole { end = at + STRETCH; while end > at + 1 && d[end] & 0xc0 == 0x80 { end -= 1 } }
+    let first = p.lines.len()
+    p.wrap(mut k, part, at, end, left, room, 0)
+    if at == 0 && !part.mark.is_empty() && p.lines.len() > first { p.lines[first].from |= MARKED }
+    p.at = end + 1
+    if !whole {
+        // Its last line goes on with what comes next.
+        p.at = end
+        if p.lines.len() > first + 1 { if p.lines.try_pop() is .Some(last) { let _ = p.starts.try_pop(); p.at = last.from.to_u64(); p.high -= last.high } }
+    }
+    (end - at).to_i64()
+}
+/// In a line's `from`: the item's mark stands before it.
+priv const MARKED: u32 = 0x8000_0000
+
+priv fn Part.style(t: Part, k: folio.kit.Kit, look: u32) -> folio.ink.Style {
+    let st = k.style(13.0 * t.size, if look & folio.markdown.LINK != 0 { k.theme.accent } else if look & folio.markdown.PICTURE != 0 { k.theme.second } else { k.theme.ink })
+    st.bold = t.bold || look & folio.markdown.BOLD != 0
+    st.slant = look & folio.markdown.ITALIC != 0
+    st
+}
+
+/// Breaks a line of the text where it is too long, and puts the lines below what is there. `lean`
+/// is 0 for lines that begin on the left, 1 for those in the middle and 2 on the right.
+priv fn Paper.wrap(mut p: Paper, mut k: folio.kit.Kit, part: Part, from: u64, end: u64, left: f64, room: f64, lean: i32) needs { folio.sys.Sys } {
+    let d: [u8] = part.text.words
+    let high = k.ink.line_height(part.style(k, 0).size)
+    let steps: Vec<folio.ink.Step> = []
+    let back = measure(mut k, part, from, end, mut steps)
+    let start = from
+    // The last place to break at: the byte, the step after it, and how wide the line is until then.
+    let gap = from
+    let after: u64 = 0
+    let until: f64 = 0.0
+    let x: f64 = 0.0
+    let solid: f64 = 0.0
+    let i: u64 = 0
+    while i < steps.len() {
+        let s = steps[i]
+        let b = d[s.from]
+        let w = if b == '\t' { ((x / TAB / p.text).floor() + 1.0) * TAB * p.text - x } else { s.w }
+        let blank = b == ' ' || b == '\t'
+        if x + w > room + 0.01 && s.from > start && !blank {
+            let cut = if gap > start { gap } else { s.from }
+            if gap > start { i = after } else { until = solid }
+            p.put(part, start, cut, back, left, room, until, high, lean)
+            start = cut
+            gap = cut
+            x = 0.0
+            solid = 0.0
+            continue
+        }
+        x += w
+        i += 1
+        if !blank { solid = x }
+        // Between words, and after the characters of Chinese and Japanese.
+        if blank || b >= 0xe3 && b <= 0xe9 { gap = s.end; after = i; until = solid }
+    }
+    p.put(part, start, end, back, left, room, solid, high, lean)
+}
+priv fn Paper.put(mut p: Paper, part: Part, from: u64, to: u64, back: bool, left: f64, room: f64, w: f64, high: f64, lean: i32) {
+    let lean = if lean == 0 && back { 2 } else { lean }
+    if !(part.kind is .Cell(_)) { p.starts.push((p.high, p.lines.len().to_u32())) }
+    p.lines.push(Line { part: p.next.to_u32(), from: from.to_u32(), to: to.to_u32(), back, x: left + (match lean { 0 => 0.0, 1 => std.num.max(room - w, 0.0) / 2.0, _ => std.num.max(room - w, 0.0) }).floor(), y: p.high, w, high })
+    p.high += high
+}
+
+/// The widths of the characters from `from` to `to`. Answers whether they read from the right.
+priv fn measure(mut k: folio.kit.Kit, part: Part, from: u64, to: u64, mut into: Vec<folio.ink.Step>) -> bool needs { folio.sys.Sys } {
+    let some: Vec<folio.ink.Step> = []
+    let at = from
+    let back = false
+    while at < to {
+        let (look, _, end) = part.text.look(at)
+        let end = std.num.min(std.bytes.find_byte(part.text.words, at, std.num.min(end, to), '\t'), to)
+        if end == at { into.push(folio.ink.Step { from: at, end: at + 1, w: 0.0 }); at += 1; continue }
+        let words = part.text.words[at..end].clone()
+        let st = part.style(k, look)
+        if at == from { back = k.ink.from_right(words, st.bold) }
+        k.ink.measure(words, st, mut some)
+        for s in some { into.push(folio.ink.Step { from: at + s.from, end: at + s.end, w: s.w }) }
+        at = end
+    }
+    back
+}
+
+/// A table, each column as wide as it needs to be if there is room for that.
+priv fn Paper.table(mut p: Paper, mut k: folio.kit.Kit, first: u64, sides: Vec<md.Align>, cells: u64, left: f64) -> i64 needs { folio.sys.Sys } {
+    let n = sides.len()
+    if n == 0 { return 0 }
+    let pad = 5.0
+    let wides: Vec<f64> = Vec.filled(n, 0.0)
+    let work: i64 = 0
+    let steps: Vec<folio.ink.Step> = []
+    for i in 0..cells {
+        steps.clear()
+        let words = p.parts[first + i].text.words.len()
+        let _ = measure(mut k, p.parts[first + i], 0, words, mut steps)
+        let w = 0.0
+        for s in steps { w += s.w }
+        work += words.to_i64()
+        wides[i % n] = std.num.max(wides[i % n], w.ceil() + 2.0 * pad)
+    }
+    // Columns that need no more than their share get it, and the others share what is left.
+    let room = std.num.max(p.wide - left, 40.0)
+    let sum = 0.0
+    for w in wides { sum += w }
+    if sum > room {
+        let share = 0.0
+        for _ in 0..n {
+            let taken = 0.0
+            let large: u64 = 0
+            for w in wides { if w > share { large += 1 } else { taken += w } }
+            if large > 0 { share = std.num.max(share, (room - taken) / large.to_f64()) }
+        }
+        for i in 0..n { wides[i] = std.num.max(std.num.min(wides[i], share).floor(), 2.0 * pad + 8.0) }
+    }
+    let was = p.next
+    let top = p.high
+    sum = 0.0
+    for w in wides { sum += w }
+    p.strokes.push(folio.scene.box(left, top, sum, 0.0))
+    for row in 0..(cells + n - 1) / n {
+        let from = p.high + pad - 1.0
+        let foot = from
+        p.starts.push((from, p.lines.len().to_u32()))
+        let x = left
+        for c in 0..n {
+            let i = row * n + c
+            if i >= cells { break }
+            p.high = from
+            p.next = first + i
+            let cell = std.mem.replace(mut p.parts[first + i], Part {})
+            p.wrap(mut k, cell, 0, cell.text.words.len(), x + pad, wides[c] - 2.0 * pad, match sides[c] { .Center => 1, .Right => 2, _ => 0 })
+            p.parts[first + i] = cell
+            foot = std.num.max(foot, p.high)
+            x += wides[c]
+        }
+        p.high = foot + pad
+        p.strokes.push(folio.scene.box(left, p.high, sum, 0.0))
+    }
+    let x = left
+    p.strokes.push(folio.scene.box(x, top, 0.0, p.high - top))
+    for w in wides { x += w; p.strokes.push(folio.scene.box(x, top, 0.0, p.high - top)) }
+    p.high += 4.0
+    p.next = was
+    work
+}
+
+/// What a line is made of, from left to right as far as pieces go.
+priv fn Paper.pieces(p: Paper, mut k: folio.kit.Kit, n: Line) -> Vec<Piece> needs { folio.sys.Sys } {
+    let out: Vec<Piece> = []
+    let part = p.parts[n.part.to_u64()]
+    let end = n.to.to_u64()
+    let at = (n.from & ~MARKED).to_u64()
+    let x = 0.0
+    while at < end {
+        let (look, place, next) = part.text.look(at)
+        let to = std.num.min(std.bytes.find_byte(part.text.words, at, std.num.min(next, end), '\t'), end)
+        if to == at { x = ((x / TAB / p.text).floor() + 1.0) * TAB * p.text; at += 1; continue }
+        let style = part.style(k, look)
+        let words = part.text.words[at..to].clone()
+        // Spaces where a line was broken have no width of their own.
+        let w = k.ink.width(words, style)
+        out.push(Piece { from: at, to, x: n.x + x, w, style, look, place })
+        x += w
+        at = to
+    }
+    if n.back { for q in mut out { q.x = 2.0 * n.x + n.w - q.x - q.w } }
+    out
+}
+
+// ---- drawing
+
+/// The first of the starts that is not above a height.
+priv fn Paper.start_at(p: Paper, y: f64) -> u64 {
+    let low: u64 = 0
+    let high = p.starts.len()
+    while low < high { let mid = (low + high) / 2; if p.starts[mid].0 < y { low = mid + 1 } else { high = mid } }
+    low
+}
+/// Where the lines of a start end.
+priv fn Paper.end_of(p: Paper, start: u64) -> u64 { if start + 1 < p.starts.len() { p.starts[start + 1].1.to_u64() } else { p.lines.len() } }
+
+/// Tells what the lines that begin between `from` and `to` look like: when it is another number
+/// they have to be drawn again.
+pub fn Paper.look_of(p: Paper, from: f64, to: f64) -> u32 {
+    let first = p.start_at(from)
+    let end = p.start_at(to)
+    let out = folio.scene.stir(p.turn + 1, (end - first).to_u32())
+    for s in p.strokes { if s.y < to && s.y + s.h >= from { out = folio.scene.stir(out, (s.y + s.h).to_u32()) } }
+    if first >= end { return out }
+    // Of a selection only what lies here matters.
+    let head = p.lines[p.starts[first].1.to_u64()]
+    let foot = p.lines[p.end_of(end - 1) - 1]
+    let low = p.parts[head.part.to_u64()].from + (head.from & ~MARKED).to_u64()
+    let high = p.parts[foot.part.to_u64()].from + foot.to.to_u64()
+    let (a, b) = p.selected()
+    let (a, b) = (std.num.clamp(a, low, high), std.num.clamp(b, low, high))
+    if a == b { out } else { folio.scene.stir(folio.scene.stir(out, a.to_u32()), b.to_u32()) }
+}
+
+/// Draws the lines that begin between `from` and `to` into a layer whose origin is at (-`left`,
+/// `from`).
+pub fn Paper.draw(p: Paper, mut l: folio.scene.Layer, mut k: folio.kit.Kit, left: f64, from: f64, to: f64) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let hair = l.hair()
+    let gray = folio.theme.over(t.dark, t.ink, 0.4)
+    for s in p.strokes {
+        if s.y + s.h < from || s.y >= to || s.h == 0.0 && s.y < from { continue }
+        l.part()
+        let y = std.num.max(s.y, from)
+        let a = l.area(folio.scene.box(left + s.x, y - from, s.w, std.num.min(s.y + s.h, to) - y))
+        l.fill(folio.scene.Area { x0: a.x0, y0: a.y0, x1: std.num.max(a.x1, a.x0) + (if s.w == 0.0 { hair } else { 0 }), y1: a.y1 + (if s.h == 0.0 { hair } else { 0 }) }, gray)
+    }
+    let first = p.start_at(from)
+    let end = p.start_at(to)
+    if first >= end { return }
+    let (a, b) = p.selected()
+    for i in p.starts[first].1.to_u64()..p.end_of(end - 1) {
+        let n = p.lines[i]
+        l.part()
+        let y = n.y - from
+        let part = p.parts[n.part.to_u64()]
+        if n.from & MARKED != 0 {
+            let st = part.style(k, 0)
+            let w = k.ink.width(part.mark, st)
+            let _ = k.ink.text(mut l, left + (if n.back { n.x + n.w + 8.0 * p.text } else { n.x - 8.0 * p.text - w }), y, part.mark, st)
+        }
+        for q in p.pieces(mut k, n) {
+            let words = part.text.words[q.from..q.to].clone()
+            let x = left + q.x
+            let from = std.num.clamp(a, part.from + q.from, part.from + q.to) - part.from - q.from
+            let to = std.num.clamp(b, part.from + q.from, part.from + q.to) - part.from - q.from
+            if q.look & folio.markdown.STRUCK != 0 { let m = l.px(y + (n.high * 0.55).floor()); l.fill(folio.scene.Area { x0: l.px(x), y0: m, x1: l.px(x + q.w), y1: m + hair }, q.style.color) }
+            if from == to { let _ = k.ink.text(mut l, x, y, words, q.style); continue }
+            let on = q.style
+            on.color = t.accent_ink
+            let marks = k.ink.marked(words, q.style, from, to)
+            for (x0, x1) in marks { l.fill(l.area(folio.scene.box(x + x0, y, x1 - x0, n.high)), t.accent) }
+            // What is laid out as a whole can't be drawn in two colours.
+            if marks.len() != 1 || from == 0 && to == words.len() { let _ = k.ink.text(mut l, x, y, words, on); continue }
+            if from > 0 { let _ = k.ink.text(mut l, x, y, words[0..from].clone(), q.style) }
+            let _ = k.ink.text(mut l, x + marks[0].0, y, words[from..to].clone(), on)
+            if to < words.len() { let _ = k.ink.text(mut l, x + marks[0].1, y, words[to..words.len()].clone(), q.style) }
+        }
+    }
+}
+
+// ---- selecting
+
+/// The line nearest to a point.
+priv fn Paper.near(p: Paper, x: f64, y: f64) -> Option<Line> {
+    if p.starts.is_empty() { return .None }
+    let start = p.start_at(y + 0.001)
+    let start = if start > 0 { start - 1 } else { 0 }
+    let best = 1e18
+    let out: Option<Line> = .None
+    for i in p.starts[start].1.to_u64()..p.end_of(start) {
+        let n = p.lines[i]
+        let dy = std.num.max(std.num.max(n.y - y, y - n.y - n.high + 0.001), 0.0)
+        let dx = std.num.max(std.num.max(n.x - x, x - n.x - n.w), 0.0)
+        // In a table the column counts before the line.
+        let far = dx * 10000.0 + dy
+        if far < best { best = far; out = .Some(n) }
+    }
+    out
+}
+/// The place between two characters that is nearest to a point.
+priv fn Paper.place(p: Paper, mut k: folio.kit.Kit, x: f64, y: f64) -> u64 needs { folio.sys.Sys } {
+    let .Some(n) = p.near(x, y) else { return 0 }
+    let part = p.parts[n.part.to_u64()]
+    let best = 1e18
+    let out = part.from + (n.from & ~MARKED).to_u64()
+    for q in p.pieces(mut k, n) {
+        for e in k.ink.edges(part.text.words[q.from..q.to].clone(), q.style) {
+            let far = (q.x + e.x - x).abs()
+            if far < best { best = far; out = part.from + q.from + e.at }
+        }
+    }
+    out
+}
+
+/// The button goes down: once to select from there on, or on with `shift`; twice for a word, three
+/// times for a line of the text.
+pub fn Paper.press(mut p: Paper, mut k: folio.kit.Kit, x: f64, y: f64, times: u32, shift: bool) needs { folio.sys.Sys } {
+    p.point = p.place(mut k, x, y)
+    if !shift { p.mark = p.point }
+    if times < 2 { return }
+    let i = p.holds(p.point)
+    if i >= p.parts.len() { return }
+    let start = p.parts[i].from
+    let d: [u8] = p.parts[i].text.words
+    let from = std.num.min(p.point - start, d.len())
+    let to = from
+    while from > 0 && in_same(d[from - 1], times) { from -= 1 }
+    while to < d.len() && in_same(d[to], times) { to += 1 }
+    p.mark = start + from
+    p.point = start + to
+}
+priv fn in_same(b: u8, times: u32) -> bool { if times > 2 { b != '\n' } else { b >= 0x80 || b == '_' || std.text.is_ascii_alnum(b) } }
+/// The part that has a place.
+priv fn Paper.holds(p: Paper, at: u64) -> u64 {
+    let out = p.parts.len()
+    for i in 0..p.parts.len() { if p.parts[i].from <= at && !(p.parts[i].kind is .Table(_, _)) { out = i } else if p.parts[i].from > at { break } }
+    out
+}
+pub fn Paper.drag(mut p: Paper, mut k: folio.kit.Kit, x: f64, y: f64) needs { folio.sys.Sys } {
+    p.point = p.place(mut k, x, y)
+}
+pub fn Paper.selected(p: Paper) -> (u64, u64) { if p.mark < p.point { (p.mark, p.point) } else { (p.point, p.mark) } }
+/// The text that is selected.
+pub fn Paper.chosen(p: Paper) -> str {
+    let (a, b) = p.selected()
+    let out = ""
+    let first = true
+    for t in p.parts {
+        if t.kind is .Table(_, _) || t.kind is .Rule { continue }
+        let end = t.from + t.text.words.len()
+        if end < a || t.from >= b { continue }
+        if !first { out.push(if t.kind is .Cell(_) && out.ends_with("\t") { "" } else { "\n" }) }
+        first = false
+        out.push(t.text.words[std.num.max(a, t.from) - t.from..std.num.min(b, end) - t.from])
+        if t.kind is .Cell(last) { if !last && end < b { out.push("\t") } }
+    }
+    out
+}
+/// Whether a point is on the text.
+pub fn Paper.is_over(p: Paper, x: f64, y: f64) -> bool { if p.near(x, y) is .Some(n) { y >= n.y && y < n.y + n.high && x >= n.x && x < n.x + n.w } else { false } }
+/// Where the link leads that is there, if any.
+pub fn Paper.link(p: Paper, mut k: folio.kit.Kit, x: f64, y: f64) -> str needs { folio.sys.Sys } {
+    let .Some(n) = p.near(x, y) else { return "" }
+    if y < n.y || y >= n.y + n.high || p.parts[n.part.to_u64()].text.places.is_empty() { return "" }
+    for q in p.pieces(mut k, n) { if q.look & folio.markdown.LINK != 0 && x >= q.x && x < q.x + q.w { return q.place.clone() } }
+    ""
+}
+
+// ---- tests
+
+/// Something to draw with, if there is a font.
+priv fn kit() -> Option<folio.kit.Kit> needs { folio.sys.Sys } {
+    let k = folio.kit.Kit.new()
+    for bold in ["monospace", "monospace:weight=180"] {
+        let font = folio.child.run(["fc-match", "-f", "%{file}|%{index}|%{fontvariations}", bold.clone()]).out
+        if font.is_empty() { return .None }
+        if bold == "monospace" { k.ink.set_fonts(font, font) }
+    }
+    .Some(k)
+}
+
+/// What a line has.
+priv fn Paper.words(p: Paper, i: u64) -> str { let n = p.lines[i]; p.parts[n.part.to_u64()].text.words[(n.from & ~MARKED).to_u64()..n.to.to_u64()].clone() }
+
+test "a long text is laid out in portions, wrapped between words" {
+    provide { std.Unsafe } { provide { folio.sys.Sys } {
+        let .Some(found) = kit() else { return }
+        let k = found
+        let st = k.style(13.0, 0)
+        let letter = k.ink.width("n", st)
+        let text = "one two three four\n\n\tn tab\n"
+        for i in 0..3000 { text.push("line $i\n") }
+        let p = plain(text)
+        assert p.lay(mut k, letter * 9.0, 100.0) && p.high > 100.0 && p.lines.len() < 1200
+        assert p.words(0) == "one two " && p.words(1) == "three " && p.words(2) == "four" && p.words(3) == "" && p.words(4) == "\t"
+        while p.lay(mut k, letter * 9.0, 0.0) {}
+        // An empty line at the end, as the text has one.
+        let n = p.lines.len()
+        assert p.words(n - 1) == "" && p.words(n - 2) == "line 2999" && p.high == k.ink.line_height(st.size) * n.to_f64()
+        // A line far longer than what is measured at once has no seams.
+        let long = plain(std.text.repeat("ab ", 4000))
+        while long.lay(mut k, letter * 10.5, 0.0) {}
+        assert long.lines.len() == 1334 && long.lines[700].to - long.lines[700].from == 9
+        // The same width again leaves everything as it is.
+        let turn = long.turn
+        assert !long.lay(mut k, letter * 10.5, 0.0) && long.turn == turn && long.lay(mut k, letter * 20.0, 0.0) && long.turn == turn + 1
+    } }
+}
+
+test "text is selected with the pointer, and copied" {
+    provide { std.Unsafe } { provide { folio.sys.Sys } {
+        let .Some(found) = kit() else { return }
+        let k = found
+        let st = k.style(13.0, 0)
+        let (letter, high) = (k.ink.width("n", st), k.ink.line_height(st.size))
+        let p = plain("one two\nthree")
+        let _ = p.lay(mut k, 500.0, 0.0)
+        p.press(mut k, letter * 4.2, 1.0, 1, false)
+        assert p.chosen().is_empty()
+        p.drag(mut k, letter * 2.9, high * 1.5)
+        assert p.chosen() == "two\nthr"
+        // Backwards, and beyond the ends.
+        p.drag(mut k, -50.0, -50.0)
+        assert p.chosen() == "one "
+        p.drag(mut k, 900.0, 900.0)
+        assert p.chosen() == "two\nthree"
+        p.press(mut k, letter * 5.0, 1.0, 2, false)
+        assert p.chosen() == "two"
+        p.press(mut k, letter * 5.0, 1.0, 3, false)
+        assert p.chosen() == "one two"
+        p.press(mut k, 0.0, high * 1.5, 1, true)
+        assert p.chosen() == "one two\n"
+        // Only where the selection is it has to be drawn again.
+        let (top, foot) = (p.look_of(0.0, high), p.look_of(high, high * 2.0))
+        p.drag(mut k, letter, 1.0)
+        assert p.look_of(0.0, high) != top && p.look_of(high, high * 2.0) == foot
+    } }
+}
+
+test "Markdown has its lists, links and tables" {
+    provide { std.Unsafe } { provide { folio.sys.Sys } {
+        let .Some(found) = kit() else { return }
+        let k = found
+        let p = marked(folio.markdown.read("# Head\n\nSome [link](https://a.b) here\n\n- one\n- two\n\n|A|B|\n|-|-:|\n|c|d|\n\n---\n"))
+        while p.lay(mut k, 600.0, 0.0) {}
+        assert p.words(0) == "Head" && p.words(1) == "Some link here" && p.words(2) == "one" && p.lines[2].from & MARKED != 0 && p.lines[2].x == 40.0 && p.parts[p.lines[2].part.to_u64()].mark == "•"
+        assert p.lines[0].high > p.lines[1].high && p.words(4) == "A" && p.words(5) == "B" && p.lines[4].y == p.lines[5].y && p.words(7) == "d" && p.lines[7].y > p.lines[5].y
+        // Three lines across, three down, and the rule.
+        assert p.strokes.len() == 7 && p.high > p.strokes[6].y
+        let at = p.lines[1]
+        let letter = k.ink.width("n", k.style(13.0, 0))
+        assert p.link(mut k, at.x + letter * 6.0, at.y + 3.0) == "https://a.b" && p.link(mut k, at.x + letter * 11.0, at.y + 3.0).is_empty()
+        // All of it.
+        p.press(mut k, 0.0, 0.0, 1, false)
+        p.drag(mut k, 1000.0, 10000.0)
+        assert p.chosen() == "Head\nSome link here\none\ntwo\nA\tB\nc\td"
+    } }
+}

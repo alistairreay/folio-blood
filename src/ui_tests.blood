@@ -1,0 +1,758 @@
+/// What keys and the pointer do to a window, after the tests of the Folio this one follows. There is
+/// no screen and no compositor: a window's inside is fed by hand, and what it wants to have read is
+/// read here and now. Every test has folders of its own under /tmp, which it removes.
+namespace folio.ui_tests
+
+/// A window that shows a folder, and what it asked for.
+struct Win {
+    at: str,
+    desk: folio.desk.Desk,
+    front: folio.front.Front,
+    hand: folio.hand.Hand = folio.hand.Hand.new(),
+    kit: folio.kit.Kit = folio.kit.Kit.new(),
+    /// What each half showed when it was last looked at, as the main loop keeps it.
+    places: Vec<str> = ["", ""],
+    opened: Vec<str> = [],
+    deeds: Vec<folio.desk.Deed> = [],
+    wide: f64 = 1280.0,
+    high: f64 = 800.0,
+}
+
+/// A folder with these files, and folders for the names that end with a slash.
+fn made(names: [str]) -> str needs { folio.sys.Sys } {
+    let why = ""
+    let at = folio.ops.hidden_folder("/tmp", "folio-ui-", mut why)
+    fill(at, names)
+    at
+}
+fn fill(at: str, names: [str]) needs { folio.sys.Sys } {
+    for n in names {
+        if n.ends_with("/") { let _ = folio.sys.make_dirs("$at/${n[0..n.len() - 1]}"); continue }
+        let _ = folio.sys.make_dirs(folio.text.parent_of("$at/$n"))
+        let _ = folio.sys.replace_file("$at/$n", "1")
+    }
+}
+/// A window that shows a folder below `at`, which stands for the user's home.
+fn shows(at: str, mode: folio.pane.Mode, path: str = "") -> Win needs { folio.sys.Sys } {
+    let desk = folio.desk.Desk.new(at)
+    desk.settings.path = "$at/.config/folio.conf"
+    desk.now = 10000
+    let front = folio.front.Front.new(mut desk)
+    front.halves[0].pane.mode = mode
+    let w = Win { at: at.clone(), desk, front }
+    // Without a font all text has no width, and lines still have a height.
+    w.kit.ink.set_fonts("", "")
+    let to = if path.is_empty() { at.clone() } else { "$at/$path" }
+    w.front.halves[0].pane.begin_at(to)
+    w.front.halves[0].pane.navigate(mut w.desk, to)
+    w.settle()
+    w
+}
+fn Win.gone(w: Win) needs { folio.sys.Sys } { let _ = folio.ops.remove(w.at) }
+
+/// Reads what is wanted and lays everything out, until nothing more is wanted.
+fn Win.settle(mut w: Win) needs { folio.sys.Sys } {
+    for _ in 0..8 {
+        w.front.arrange(mut w.kit, mut w.desk, w.wide, w.high, 1.0)
+        let busy = false
+        for i in 0..w.front.halves.len() {
+            busy = answer(mut w.front.halves[i].pane.here.folder, mut w.desk) || busy
+            busy = answer(mut w.front.halves[i].pane.inside.folder, mut w.desk) || busy
+            for t in 0..w.front.halves[i].pane.trail.len() { busy = answer(mut w.front.halves[i].pane.trail[t].folder, mut w.desk) || busy }
+            for n in std.mem.replace(mut w.front.halves[i].pane.here.folder.news, []) {
+                busy = true
+                match n { .Loaded => w.front.halves[i].pane.arrived(), .Closed(said) => w.front.halves[i].pane.say(said) }
+            }
+            let path = w.front.halves[i].pane.path()
+            if path != w.places[i] { w.places[i] = path; folio.hand.moved_on(mut w.front, i); busy = true }
+        }
+        let wants = std.mem.replace(mut w.desk.wants, [])
+        for one in move wants { match move one { .Open(_, path) => w.opened.push(path), .Do(_, deed) => w.deeds.push(move deed), _ => {} } }
+        if !busy { break }
+    }
+    w.front.draw(mut w.kit, mut w.desk)
+}
+/// Does what a folder wants done. Answers whether that was anything.
+priv fn answer(mut f: folio.folder.Folder, mut d: folio.desk.Desk) -> bool needs { folio.sys.Sys } {
+    if f.wanted.is_empty() { return false }
+    let job = folio.work.Job.new()
+    let types = folio.mime.Types.load([])
+    for w in std.mem.replace(mut f.wanted, []) {
+        let .Ask(tag, ask) = w else { continue }
+        match ask {
+            .Read(want) => {
+                let l = folio.listing.read(want, job)
+                l.tell(types, want.filter)
+                l.sort(want.sort, want.folders_first, folio.order.Order.of(want.language))
+                f.done(tag, .Listed(l), true, d.now, mut d.cache)
+            },
+            .Search(want) => {
+                let all = folio.listing.Listing.new(want.folder)
+                folio.listing.search(want, job, 1000) { move l => all.append(l) }
+                all.tell(types, want.filter)
+                all.sort(want.sort, want.folders_first, folio.order.Order.of(want.language))
+                f.done(tag, .Found(all), false, d.now, mut d.cache)
+                f.done(tag, .Done, true, d.now, mut d.cache)
+            },
+            .Count(folders, hidden) => {
+                let all: Vec<(u32, i32)> = []
+                folio.listing.count_all(folders, hidden, job) { move some => for x in some { all.push(x) } }
+                f.done(tag, .Counted(all), false, d.now, mut d.cache)
+                f.done(tag, .Done, true, d.now, mut d.cache)
+            },
+            _ => {},
+        }
+    }
+    job.release()
+    true
+}
+/// The folder on the disk is another one now, and is read again.
+fn Win.reload(mut w: Win) needs { folio.sys.Sys } { w.front.halves[w.front.active].pane.here.folder.reload(w.desk.now); w.settle() }
+
+// ---- hands
+
+/// A key, written as "Ctrl+Shift+Down"; a single character is typed.
+fn stroke(chord: str) -> folio.keyboard.Stroke {
+    let s = folio.keyboard.Stroke { sym: 0, text: 0, shift: false, ctrl: false, other: false, logo: false, repeats: true }
+    for part in std.text.split(chord, "+") {
+        match part {
+            "Shift" => s.shift = true,
+            "Ctrl" => s.ctrl = true,
+            "Alt" => s.other = true,
+            "Super" => s.logo = true,
+            "Up" => s.sym = folio.keys.UP,
+            "Down" => s.sym = folio.keys.DOWN,
+            "Left" => s.sym = folio.keys.LEFT,
+            "Right" => s.sym = folio.keys.RIGHT,
+            "Home" => s.sym = folio.keys.HOME,
+            "End" => s.sym = folio.keys.END,
+            "PageUp" => s.sym = folio.keys.PAGE_UP,
+            "PageDown" => s.sym = folio.keys.PAGE_DOWN,
+            "Return" => s.sym = folio.keys.RETURN,
+            "Escape" => s.sym = folio.keys.ESCAPE,
+            "Backspace" => s.sym = folio.keys.BACKSPACE,
+            "Delete" => s.sym = folio.keys.DELETE,
+            "Tab" => s.sym = folio.keys.TAB,
+            "Menu" => s.sym = folio.keys.MENU,
+            "F2" => s.sym = folio.keys.F2,
+            "F5" => s.sym = folio.keys.F5,
+            "F10" => s.sym = folio.keys.F10,
+            "Insert" => s.sym = folio.keys.INSERT,
+            "Space" => { s.sym = ' '; s.text = ' ' },
+            _ => { s.sym = part.byte(0).to_u32(); s.text = s.sym },
+        }
+    }
+    if s.ctrl || s.other { s.text = 0 }
+    s
+}
+/// Presses keys, with spaces between them.
+fn Win.keys(mut w: Win, keys: str) needs { folio.sys.Sys } {
+    for chord in std.text.split(keys, " ") {
+        let s = stroke(chord)
+        folio.hand.key(mut w.front, mut w.hand, mut w.desk, s, false)
+        if s.ctrl { for i in 0..w.front.halves.len() { let _ = w.front.halves[i].pane.resort(mut w.desk) } }
+        w.settle()
+    }
+}
+fn Win.moves(mut w: Win, x: f64, y: f64) needs { folio.sys.Sys } { folio.hand.motion(mut w.front, mut w.hand, mut w.kit, mut w.desk, x, y); w.settle() }
+fn Win.press(mut w: Win, x: f64, y: f64) needs { folio.sys.Sys } { w.moves(x, y); folio.hand.press(mut w.front, mut w.hand, mut w.kit, mut w.desk, x, y); w.settle() }
+fn Win.release(mut w: Win) needs { folio.sys.Sys } { folio.hand.release(mut w.front, mut w.hand, mut w.kit, mut w.desk); w.settle() }
+/// A click, long after the last one.
+fn Win.click(mut w: Win, p: (f64, f64), with: str = "") needs { folio.sys.Sys } { w.desk.now += 1000; w.again(p, with) }
+/// Another one right after it.
+fn Win.again(mut w: Win, p: (f64, f64), with: str = "") needs { folio.sys.Sys } {
+    w.hand.ctrl = with.contains("Ctrl")
+    w.hand.shift = with.contains("Shift")
+    w.hand.alt = with.contains("Alt")
+    w.press(p.0, p.1)
+    w.release()
+    w.hand.ctrl = false
+    w.hand.shift = false
+    w.hand.alt = false
+}
+fn Win.drag(mut w: Win, from: (f64, f64), to: (f64, f64), with: str = "") needs { folio.sys.Sys } {
+    w.desk.now += 1000
+    w.hand.ctrl = with.contains("Ctrl")
+    w.press(from.0, from.1)
+    w.moves((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0)
+    w.moves(to.0, to.1)
+    w.release()
+    w.hand.ctrl = false
+}
+
+// ---- looking
+
+fn Win.pane(w: Win) -> view folio.pane.Pane { w.front.halves[w.front.active].pane }
+fn Win.folder(w: Win) -> view folio.folder.Folder { w.front.halves[w.front.active].pane.here.folder }
+/// The folder shown, from the one the window began with.
+fn Win.here(w: Win) -> str { let p = w.pane().path(); if p == w.at { "~" } else if p.starts_with("${w.at}/") { p[w.at.len() + 1..].clone() } else { p } }
+/// The rows: `>` for each level below the folder, `|` before the cursor, `*` after what is selected.
+fn Win.seen(w: Win) -> str { rows(w.folder()) }
+priv fn rows(f: folio.folder.Folder) -> str {
+    let out = ""
+    for i in 0..f.count() {
+        if i > 0 { out.push(" ") }
+        for _ in 0..f.shown[i].depth { out.push(">") }
+        if f.cursor == i.to_i64() { out.push("|") }
+        out.push(f.name(i))
+        if f.is_selected(i.to_i64()) { out.push("*") }
+    }
+    out
+}
+/// The middle of a row, `x` pixels from the list's left side.
+fn Win.at_row(w: Win, which: folio.front.Which, row: u64, x: f64 = 100.0) -> (f64, f64) {
+    let c = w.front.column(w.front.active, which)
+    (c.box.x + x, c.box.y + (row.to_f64() + 0.5) * w.pane().grid.high - c.scroll.at)
+}
+/// The middle of a button, or of a row of the sidebar.
+fn Win.on(w: Win, what: folio.front.Over) -> (f64, f64) { let b = w.front.box_of(what); (b.x + b.w / 2.0, b.y + b.h / 2.0) }
+/// The names of the sidebar's rows that are lit, and `|` before the cursor.
+fn Win.side(mut w: Win, names: str) {
+    w.front.side.rows = []
+    for n in std.text.split(names, " ") {
+        let path = if n.starts_with("/") { n.clone() } else { "${w.at}/$n" }
+        w.front.side.rows.push(folio.side.Row { sort: if n.starts_with("/") { .Drive } else { .Pin }, title: "Pinned", name: n.clone(), path })
+    }
+    w.front.touch()
+}
+fn Win.file(w: Win, name: str) -> (f64, f64) { w.at_row(.Here, w.folder().row_named(name).to_u64()) }
+
+// ---- keys
+
+test "arrow keys select, and with Ctrl only go there" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a", "b", "c", "d", "e"]), .List)
+        assert w.seen() == "|a* b c d e"
+        w.keys("Down Down Shift+Down")
+        assert w.seen() == "a b c* |d* e"
+        w.keys("Shift+Up Shift+Up")
+        assert w.seen() == "a |b* c* d e"
+        w.keys("Home Ctrl+Down Ctrl+Down")
+        assert w.seen() == "a* b |c d e"
+        w.keys("Ctrl+Space Ctrl+Down Ctrl+Down Ctrl+Space")
+        assert w.seen() == "a* b c* d |e*"
+        // Ctrl+Space is also where a range begins.
+        w.keys("Shift+Up")
+        assert w.seen() == "a b c |d* e*"
+        w.keys("Up")
+        assert w.seen() == "a b |c* d e"
+        // Off an end nothing moves, and other modifiers mean something else.
+        w.keys("End Down Shift+Down")
+        assert w.seen() == "a b c d |e*"
+        w.keys("Home Alt+Down Super+Down Ctrl+Shift+Down Ctrl+Home Ctrl+End")
+        assert w.seen() == "|a* b c d e"
+        w.keys("End Shift+Home")
+        assert w.seen() == "|a* b* c* d* e*"
+        w.keys("Home Ctrl+a")
+        assert w.folder().selected == 5 && w.folder().cursor == 0
+        w.gone()
+    }
+}
+test "without a cursor only the keys that lead on make one" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a", "b", "c"]), .List)
+        let nothing = w.at_row(.Here, 9)
+        for (key, then) in [("Up", "a b c"), ("Down", "|a* b c"), ("Ctrl+Down", "a b c"), ("Shift+End", "a* b* |c*"), ("Return", "a b c")] {
+            w.click(nothing)
+            assert w.seen() == "a b c"
+            w.keys(key)
+            assert w.seen() == then
+        }
+        assert w.opened.is_empty()
+        w.front.halves[0].pane.mode = .Grid
+        for (key, then) in [("Up", "a b c"), ("Left", "a b c"), ("Right", "|a* b c"), ("Ctrl+Down", "a b c"), ("Down", "|a* b c")] {
+            w.settle()
+            w.click((w.pane().view.x + 5.0, w.pane().view.bottom() - 5.0))
+            w.keys(key)
+            assert w.seen() == then
+        }
+        w.gone()
+    }
+}
+test "pages are as long as the list is high" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let names: Vec<str> = []
+        for i in 10..70u64 { names.push("f$i") }
+        let w = shows(made(names), .List)
+        w.keys("PageDown")
+        let page = w.folder().cursor
+        assert page == (w.pane().view.h / 32.0).floor().to_i64() - 1 && w.folder().selected == 1
+        w.keys("Shift+PageUp")
+        assert w.folder().selected == page.to_u64() + 1 && w.folder().cursor == 0
+        w.keys("End")
+        assert w.folder().cursor == 59 && w.pane().here.scroll.at == w.pane().here.scroll.most
+        w.keys("PageUp Shift+Home")
+        assert w.folder().selected == (60 - page).to_u64() && w.pane().here.scroll.at == 0.0
+        // Without a cursor a range begins at the top.
+        w.click(w.at_row(.Here, 0))
+        w.front.halves[0].pane.release()
+        w.keys("Shift+PageDown Shift+PageDown")
+        assert w.folder().selected == std.num.min(2 * page + 1, 60).to_u64()
+        w.gone()
+    }
+}
+test "a grid is walked in both directions" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a", "b", "c", "d", "e", "f", "g"]), .Grid)
+        w.wide = 191.0 + 48.0 + 700.0
+        w.settle()
+        assert w.pane().grid.columns == 4
+        w.keys("Right Down")
+        assert w.folder().current().ends_with("/f")
+        w.keys("Right Right Down")
+        assert w.folder().current().ends_with("/g")
+        // The last line is short: from the last column there is nothing below.
+        w.keys("Home Right Right Right Down")
+        assert w.seen() == "a b c |d* e f g"
+        w.keys("Shift+Left Shift+Down")
+        assert w.seen() == "a b c d* e* f* |g*"
+        w.kit.words.mirrored = true
+        w.keys("Home Left Left")
+        assert w.seen() == "a b |c* d e f g"
+        w.gone()
+    }
+}
+
+// ---- the pointer
+
+test "clicks select, and two open" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a", "b", "c", "d", "sub/x"]), .List)
+        w.click(w.file("b"))
+        w.click(w.file("d"), "Shift")
+        assert w.seen() == "a b* c* |d* sub"
+        w.click(w.file("a"), "Ctrl")
+        assert w.seen() == "|a* b* c* d* sub" && w.opened.is_empty()
+        w.click(w.file("c"), "Alt")
+        assert w.seen() == "a* b* |c d* sub"
+        // Beside the files nothing is selected any more, but with Ctrl all stays.
+        w.click(w.at_row(.Here, 9), "Ctrl")
+        assert w.folder().selected == 3
+        w.click(w.at_row(.Here, 9))
+        assert w.seen() == "a b c d sub"
+        w.click(w.file("b"))
+        w.again(w.file("b"))
+        assert w.opened.len() == 1 && w.opened[0] == "${w.at}/b"
+        // Too far from the first one, a second click is another first one.
+        w.click(w.file("b"))
+        w.again(w.at_row(.Here, 1, 300.0))
+        assert w.opened.len() == 1
+        // And after a key or some scrolling.
+        w.keys("Down")
+        w.again(w.at_row(.Here, 1, 300.0))
+        assert w.opened.len() == 1
+        w.click(w.file("sub"))
+        w.again(w.file("sub"))
+        assert w.here() == "sub" && w.seen() == "|x*"
+        w.gone()
+    }
+}
+test "a frame selects what it touches" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["s/a", "s/b", "s/c", "s/d", "s/e", "s/f", "s/g"]), .Grid, "s")
+        w.wide = 191.0 + 48.0 + 1000.0
+        w.settle()
+        assert w.pane().grid.columns == 5 && w.pane().grid.wide == 200.0 && w.pane().grid.high == 192.0
+        let v = w.pane().view
+        w.drag((v.x + 205.0, v.y + 5.0), (v.x + 420.0, v.y + 250.0))
+        assert w.seen() == "|a b* c* d e f g*"
+        w.drag((v.x + 605.0, v.y + 5.0), (v.x + 700.0, v.y + 50.0), "Ctrl")
+        assert w.seen() == "|a b* c* d* e f g*"
+        // Going elsewhere ends it.
+        w.press(v.x + 5.0, v.y + 5.0)
+        w.moves(v.x + 300.0, v.y + 100.0)
+        assert w.front.halves[0].band.is_some()
+        w.keys("Backspace")
+        w.moves(v.x + 300.0, v.y + 120.0)
+        assert w.here() == "~" && w.front.halves[0].band.is_none()
+        w.release()
+        assert w.seen() == "|s*"
+        w.gone()
+    }
+}
+
+// ---- columns
+
+/// Where the columns are scrolled to, and how many lead to the folder.
+fn Win.columns(w: Win) -> (f64, u64) { (w.pane().across.at, w.pane().trail.len()) }
+
+test "columns begin at a place and grow from there" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["one/two/three/x", "one/two/y", "one/empty/", "one/z", "f"]), .Columns)
+        assert w.columns() == (0.0, 0) && w.seen() == "|f* one"
+        w.click(w.file("one"))
+        assert rows(w.pane().inside.folder) == "empty two z"
+        // From the keyboard, into a folder that shows something, and back to it.
+        w.keys("Right")
+        assert w.here() == "one" && w.seen() == "|empty* two z"
+        w.keys("Right")
+        assert w.here() == "one"
+        w.keys("Down Right Right")
+        assert w.here() == "one/two/three" && w.seen() == "|x*"
+        w.keys("Left Left")
+        assert w.here() == "one" && w.seen() == "empty |two* z"
+        w.keys("Left")
+        assert w.here() == "~" && w.seen() == "f |one*" && w.columns() == (0.0, 0)
+        // Picked in the sidebar, the columns begin with it, also if it is shown already.
+        let to = "${w.at}/one"
+        folio.hand.go(mut w.front, mut w.desk, to)
+        w.settle()
+        assert w.columns() == (261.0, 1)
+        w.keys("Down Right")
+        assert w.here() == "one/two" && w.columns() == (261.0, 2)
+        w.keys("Left Left")
+        assert w.here() == "~"
+        w.keys("Right")
+        assert w.columns() == (0.0, 1)
+        folio.hand.go(mut w.front, mut w.desk, to)
+        w.settle()
+        assert w.columns() == (261.0, 1)
+        w.gone()
+    }
+}
+test "clicks in the columns beside the folder go there" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["one/two/three/x", "one/two/y", "one/z", "f"]), .Columns, "one")
+        w.front.halves[0].pane.across.jump(0.0)
+        w.settle()
+        assert w.columns() == (0.0, 1) && rows(w.pane().trail[0].folder) == "f one"
+        w.click(w.at_row(.Trail(0), 0))
+        assert w.here() == "~" && w.seen() == "|f* one"
+        w.click(w.at_row(.Here, 1))
+        w.click(w.at_row(.Inside, 0))
+        assert w.here() == "one" && w.seen() == "|two* z" && rows(w.pane().inside.folder) == "three y"
+        // The second of two clicks opens what the first one chose, wherever that is now.
+        let p = w.at_row(.Inside, 0)
+        w.click(p)
+        assert w.here() == "one/two" && w.seen() == "|three* y"
+        w.again(p)
+        assert w.here() == "one/two/three" && w.seen() == "|x*"
+        // Below its files, a column shows its folder with nothing selected.
+        w.click(w.at_row(.Trail(1), 9))
+        assert w.here() == "one" && w.seen() == "two z"
+        w.reload()
+        assert w.seen() == "two z"
+        // A press that moves is no click.
+        w.drag(w.at_row(.Trail(0), 9), w.at_row(.Trail(0), 9, 130.0))
+        assert w.here() == "one" && w.columns().1 == 1
+        // A frame in the column inside selects there.
+        w.click(w.file("two"))
+        w.drag(w.at_row(.Inside, 5), w.at_row(.Inside, 0))
+        assert w.here() == "one/two" && w.seen() == "|three* y*"
+        w.keys("Shift+Down")
+        assert w.seen() == "three* |y*"
+        w.gone()
+    }
+}
+test "beside the last column nothing happens, but for the second of two clicks" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["one/two/", "one/z", "f"]), .Columns)
+        w.click(w.file("one"))
+        let v = w.pane().view
+        let blank = (v.right() - 20.0, v.y + 200.0)
+        w.click(blank)
+        assert w.seen() == "f |one*"
+        w.click(blank, "Ctrl")
+        w.drag(blank, (blank.0 - 100.0, blank.1 + 50.0))
+        assert w.seen() == "f |one*" && w.front.halves[0].band.is_none()
+        w.click(w.file("one"))
+        w.hand.cx = blank.0
+        w.hand.cy = blank.1
+        w.again(blank)
+        assert w.here() == "one"
+        w.gone()
+    }
+}
+
+// ---- folders opened in place
+
+test "a list opens folders in place" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["s/d/e/deep", "s/d/x", "s/empty/", "s/z"]), .List, "s")
+        assert w.seen() == "|d* empty z"
+        w.keys("Right")
+        assert w.seen() == "|d* >e >x empty z"
+        w.keys("Right Right")
+        assert w.seen() == "d >|e* >>deep >x empty z"
+        // A range that is open stays on its files while rows come above it.
+        w.keys("End Shift+Up")
+        assert w.seen() == "d >e >>deep >x |empty* z*"
+        let (a, b) = folio.rows.arrow_at(1.0, 1.0, 1)
+        w.click(w.at_row(.Here, 1, (a + b) / 2.0))
+        assert w.seen() == "d >e >x |empty* z*"
+        w.keys("Shift+Up")
+        assert w.seen() == "d >e >|x* empty* z*"
+        // Out of it, to the folder, which closes, and only then up.
+        w.keys("Home Down Left")
+        assert w.seen() == "|d* >e >x empty z"
+        w.keys("Left")
+        assert w.seen() == "|d* empty z"
+        w.keys("Left")
+        assert w.here() == "~" && w.seen() == "|s*"
+        w.gone()
+    }
+}
+test "what was renamed or read again keeps the cursor and what is selected" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["s/a", "s/b", "s/c", "s/d/x", "s/d/y"]), .List, "s")
+        w.click(w.file("b"))
+        w.click(w.file("c"), "Ctrl")
+        fill(w.at, ["s/0", "s/bb"])
+        w.reload()
+        assert w.seen() == "0 a b* bb |c* d"
+        // The one with the cursor went: the cursor stays where it was.
+        let _ = folio.sys.unlink("${w.at}/s/c")
+        w.reload()
+        assert w.seen() == "0 a b* bb |d"
+        w.keys("End")
+        let _ = folio.ops.remove("${w.at}/s/d")
+        w.reload()
+        assert w.seen() == "0 a b |bb*"
+        // Something that is made is selected once it is there, in a folder opened in place too.
+        fill(w.at, ["s/new", "s/d/x", "s/d/y"])
+        w.front.halves[0].pane.pick_made("${w.at}/s", "new")
+        w.reload()
+        assert w.seen() == "0 a b bb d |new*"
+        w.click(w.file("d"))
+        w.keys("Right Right")
+        assert w.seen() == "0 a b bb d >|x* >y new"
+        let _ = folio.sys.rename("${w.at}/s/d/x", "${w.at}/s/d/z")
+        w.front.halves[0].pane.pick_made("${w.at}/s/d", "z")
+        w.reload()
+        assert w.seen() == "0 a b bb d >y >|z* new"
+        w.gone()
+    }
+}
+
+// ---- going places
+
+test "going back leaves the cursor on the folder one was in" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["s/a/x", "s/b/y", "s/c"]), .List, "s")
+        w.keys("Down Return")
+        assert w.here() == "s/b" && w.seen() == "|y*"
+        w.keys("Backspace")
+        assert w.here() == "s" && w.seen() == "a |b* c"
+        w.keys("Up Return Alt+Left")
+        assert w.seen() == "|a* b c"
+        w.keys("Alt+Left")
+        assert w.here() == "s/b"
+        w.keys("Alt+Right")
+        assert w.here() == "s" && w.seen() == "|a* b c" && w.pane().can_forward()
+        w.keys("Alt+Up")
+        assert w.here() == "~" && w.seen() == "|s*" && !w.pane().can_forward()
+        w.keys("Return Alt+Home")
+        assert w.here() == "~"
+        w.gone()
+    }
+}
+test "a path can be typed" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["s/abc/x", "s/abd/", "s/file"]), .List, "s")
+        w.keys("Ctrl+l")
+        assert w.front.halves[0].bar.on == .Path && w.front.halves[0].bar.path.text == "~/s/"
+        w.keys("End a")
+        w.keys("Tab")
+        assert w.front.halves[0].bar.path.text == "~/s/ab"
+        w.keys("c Tab Return")
+        assert w.here() == "s/abc" && w.front.halves[0].bar.on == .Nothing && w.seen() == "|x*"
+        w.keys("Ctrl+l")
+        folio.hand.type_text(mut w.front, mut w.desk, "../file")
+        w.keys("Return")
+        assert w.here() == "s" && w.seen() == "abc abd |file*"
+        // A place that isn't there is said, and what was typed stays.
+        w.keys("Alt+d")
+        folio.hand.type_text(mut w.front, mut w.desk, "~/nowhere")
+        w.keys("Return")
+        assert w.pane().message.key == "%1 doesn't exist." && w.front.halves[0].bar.on == .Path
+        // The keys of the view work meanwhile.
+        w.keys("Ctrl+3 Escape")
+        assert w.pane().mode == .Grid && w.front.halves[0].bar.on == .Nothing && w.here() == "s"
+        w.gone()
+    }
+}
+
+// ---- narrowing and searching
+
+test "letters narrow the folder" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["s/apple", "s/plan", "s/plum", "s/sub/plate", "s/zebra"]), .List, "s")
+        w.click(w.file("zebra"))
+        w.keys("p")
+        assert w.seen() == "|apple* plan plum" && w.front.halves[0].bar.narrowing
+        w.keys("L a")
+        assert w.seen() == "|plan*"
+        w.keys("Backspace Down")
+        assert w.front.halves[0].bar.on == .Nothing && w.seen() == "|apple* plan plum"
+        w.keys("Down u")
+        assert w.seen() == "|plum*"
+        w.keys("Escape")
+        assert w.seen() == "apple plan |plum* sub zebra" && !w.front.halves[0].bar.narrowing
+        // Nothing fits, and then all is as it was.
+        w.keys("q")
+        assert w.folder().count() == 0
+        w.keys("Return Escape")
+        assert w.seen() == "apple plan |plum* sub zebra"
+        // Enter opens the first; a slash looks below it as well.
+        w.keys("z Return")
+        assert w.opened.len() == 1 && w.opened[0].ends_with("/s/zebra")
+        w.keys("Escape p l a /")
+        assert w.folder().query == "pla" && w.seen() == "|plan* sub/plate"
+        w.keys("Escape")
+        assert w.folder().query.is_empty() && w.seen() == "apple |plan* plum sub zebra"
+        w.keys("s Return")
+        assert w.here() == "s/sub" && w.seen() == "|plate*" && !w.front.halves[0].bar.narrowing
+        w.keys("p Alt+Left")
+        assert w.here() == "s" && w.folder().narrow.is_empty() && w.front.halves[0].bar.on == .Nothing
+        w.gone()
+    }
+}
+test "a search waits for the last letter" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["s/a", "s/in/ab", "s/z"]), .List, "s")
+        w.click(w.file("z"))
+        w.keys("/ a b")
+        assert w.folder().query.is_empty() && w.front.halves[0].bar.due == w.desk.now + 150
+        folio.hand.looked(mut w.front, mut w.desk, 0)
+        w.settle()
+        assert w.folder().query == "ab" && w.seen() == "|in/ab*"
+        w.keys("Down Escape")
+        assert w.folder().query.is_empty() && w.folder().count() == 3
+        // Letters over what was found go on with the search.
+        w.keys("/ a Down b")
+        assert w.front.halves[0].bar.search.text == "ab" && w.front.halves[0].bar.due != 0
+        w.keys("Return")
+        assert w.seen() == "|in/ab*" && w.front.halves[0].bar.on == .Nothing
+        w.keys("Return")
+        assert w.opened.len() == 1
+        w.gone()
+    }
+}
+
+// ---- the sidebar and the bar
+
+test "a click in the sidebar leaves the keyboard where it is, a key takes it to the files" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["one/two/x", "three/y"]), .List, "one/two")
+        w.side("one three one/two /")
+        w.settle()
+        assert w.front.side.active(w.pane().path()) == 2
+        w.keys("Tab")
+        assert w.front.focus == .Side && w.front.side.cursor == 2
+        w.click(w.on(.Side(folio.side.ROW, 1)))
+        assert w.here() == "three" && w.front.focus == .Side && w.front.side.cursor == 2
+        w.keys("Up Up Up")
+        assert w.front.side.cursor == 0
+        w.keys("Return")
+        assert w.here() == "one" && w.front.focus == .Files
+        w.click(w.on(.Side(folio.side.ROW, 1)))
+        assert w.here() == "three" && w.front.focus == .Files
+        // Where nothing is lit it begins at the top; a drive holds everything, and is never lit for that.
+        w.click(w.on(.Side(folio.side.HOME, 0)))
+        assert w.here() == "~"
+        w.keys("Shift+Tab")
+        assert w.front.focus == .Side && w.front.side.cursor == 0
+        w.keys("Down Down Down Down Right")
+        assert w.pane().path() == "/" && w.front.focus == .Files
+        // Only rows with a menu have one.
+        w.keys("Tab Menu")
+        assert w.deeds.len() == 1 && w.deeds[0] is .SideMenu { .. }
+        w.front.side.rows[3].sort = .Plugin
+        w.keys("Down Down Down Shift+F10")
+        assert w.deeds.len() == 1 && w.front.focus == .Side
+        w.keys("Escape")
+        assert w.front.focus == .Files
+        w.gone()
+    }
+}
+test "the crumbs go up, the last one takes a path" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["one/two/x"]), .List, "one/two")
+        w.click(w.on(.Bar(0, folio.bar.CRUMB, 1)))
+        assert w.here() == "one" && w.seen() == "|two*"
+        w.click(w.on(.Bar(0, folio.bar.BACK, 0)))
+        assert w.here() == "one/two"
+        w.click(w.on(.Bar(0, folio.bar.FORWARD, 0)))
+        assert w.here() == "one"
+        // There is nothing further, and the button says so by doing nothing.
+        w.keys("Ctrl+l")
+        w.click(w.on(.Bar(0, folio.bar.FORWARD, 0)))
+        assert w.here() == "one" && w.front.halves[0].bar.on == .Path
+        w.keys("Escape")
+        w.click(w.on(.Bar(0, folio.bar.CRUMB, 1)))
+        assert w.front.halves[0].bar.on == .Path && w.front.halves[0].bar.path.text == "~/one/"
+        w.gone()
+    }
+}
+
+// ---- how large things are, and in what order
+
+test "files grow and shrink in steps" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a", "b"]), .List)
+        let high: Vec<f64> = []
+        for key in ["Ctrl+-", "Ctrl+-", "Ctrl+=", "Ctrl++", "Ctrl+=", "Ctrl+=", "Ctrl+=", "Ctrl+0"] { w.keys(if key == "Ctrl++" { "Ctrl+=" } else { key }); high.push(w.pane().grid.high) }
+        assert high == [24.0, 24.0, 32.0, 40.0, 48.0, 64.0, 64.0, 32.0]
+        w.gone()
+    }
+}
+test "Ctrl+S goes through the orders and says which" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["b.txt", "a.zip", "dir/x"]), .List)
+        let said: Vec<str> = []
+        for key in ["Ctrl+s", "Ctrl+s", "Ctrl+s", "Ctrl+s", "Ctrl+s", "Ctrl+Shift+s"] {
+            w.keys(key)
+            if w.front.halves[0].said is .Some((_, words)) { said.push(words.key.clone()) }
+        }
+        assert said == ["Sorted by kind", "Newest first", "Oldest first", "Biggest first", "Sorted by name", "Biggest first"]
+        w.keys("Ctrl+s")
+        assert w.seen() == "|a.zip* b.txt dir"
+        w.keys("Ctrl+Alt+s")
+        assert w.seen() == "dir |a.zip* b.txt"
+        // The order is the folder's own, and of those in it that have none.
+        w.keys("Ctrl+s Home Return")
+        assert w.folder().sort == .Kind
+        w.keys("Ctrl+s Backspace")
+        assert w.folder().sort == .Kind
+        w.gone()
+    }
+}
+
+// ---- two panes
+
+test "each half has keys, history and size of its own" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["one/x", "two/y"]), .List, "one")
+        w.keys("Ctrl+h Ctrl+=")
+        w.front.split(mut w.desk)
+        w.front.active = 1
+        folio.hand.go(mut w.front, mut w.desk, "${w.at}/two")
+        w.settle()
+        // What is seen of a folder is as in the first one, but not what is hidden.
+        assert w.pane().zoom == 1.25 && w.pane().mode == .List && !w.folder().hidden
+        assert w.front.halves[0].pane.here.folder.hidden
+        // The wheel zooms what is under the pointer, and the thumb goes back there.
+        let first = w.front.halves[0].pane.view
+        w.moves(first.x + 50.0, first.y + 50.0)
+        w.hand.ctrl = true
+        folio.hand.scroll(mut w.front, mut w.hand, mut w.desk, 0.0, 0.0, 0, -240, false, 0, 0.0)
+        w.hand.ctrl = false
+        w.settle()
+        assert w.front.halves[0].pane.zoom == 2.0 && w.front.halves[1].pane.zoom == 1.25 && w.front.active == 1
+        w.front.halves[0].pane.up(mut w.desk)
+        w.settle()
+        folio.hand.thumb(mut w.front, mut w.hand, mut w.desk, first.x + 50.0, first.y + 50.0, true)
+        w.settle()
+        assert w.front.halves[0].pane.path() == "${w.at}/one" && w.here() == "two" && w.front.active == 1
+        // Tab goes round, and a crumb of the other half leaves the keyboard here.
+        w.keys("Tab")
+        assert w.front.focus == .Side
+        w.keys("Tab")
+        assert w.front.focus == .Files && w.front.active == 0
+        w.click(w.on(.Bar(1, folio.bar.CRUMB, 0)))
+        assert w.front.halves[1].pane.path() == w.at && w.front.active == 0
+        w.keys("Ctrl+w")
+        assert w.deeds.len() == 1 && w.deeds[0] is .Unsplit
+        w.gone()
+    }
+}

@@ -23,9 +23,19 @@ pub enum Ask {
     ForgetUsed(str),
     /// What to show of an address that was mounted, for a pane.
     Land { pane: u64, path: str, bare: bool, home: str },
+    /// What is known about the file that is selected, and the names in an archive.
+    Describe(folio.details.Query),
+    Names(str),
+    /// What a preview shows of a file, and what a type is called in a language.
+    Look(folio.preview.Look),
+    Title(str, str),
+    /// A picture `scale` times as large as it is, but no larger than `wide` by `high` pixels.
+    Still { path: str, mime: str, wide: f64, high: f64, scale: f64 },
+    Page(folio.pages.Ask),
 }
-/// `size` is the thumbnail's in the cache, `most` how many pixels are shown.
-pub struct Portrait { pub key: str, pub path: str, pub mime: str, pub size: i32, pub most: i32, pub page: Option<Paper> = .None }
+/// `size` is the thumbnail's in the cache, `most` how many pixels are shown. A `sharp` one is as large
+/// as it is asked for, whatever the cache has.
+pub struct Portrait { pub key: str, pub path: str, pub mime: str, pub size: i32, pub most: i32, pub page: Option<Paper> = .None, pub sharp: bool = false }
 /// What a page of text is drawn with.
 pub struct Paper { pub ground: u32, pub ink: u32, pub font: str }
 
@@ -40,8 +50,19 @@ pub enum Answer {
     Filed(folio.ops.Answer),
     Forgot(bool),
     Landed(u64, folio.mounter.Landing),
+    Described(folio.details.Facts),
+    Named(str),
+    Looked(folio.preview.Seen),
+    Titled(str),
+    /// And how large the picture is by itself. A smaller one may come first.
+    Still(folio.thumbs.Image, i32, i32),
+    Paged(folio.pages.Answer),
     Done,
 }
+
+/// What is played: a film or an animation with its pictures, or only the sound of something.
+@derive(Copy, Eq)
+pub enum Play { Film, Sound, Moving }
 
 /// What a job said. Its last letter says so.
 pub struct Letter { pub ticket: u64, pub answer: Answer, pub last: bool }
@@ -49,15 +70,17 @@ pub struct Letter { pub ticket: u64, pub answer: Answer, pub last: bool }
 /// Reading folders gets more threads than there are processors, since some may wait for a server
 /// that went away while the user goes on elsewhere.
 /// Pictures are made by two, or by one on a small processor, where one is left for the window.
-priv const LANES: [u64; 7] = [8, 1, SMALL, 4, 2, 8, 8]
+/// Descriptions have a few of their own, as they too may wait for a server; and an archive can take
+/// seconds to list, which nothing else waits for. Poppler takes one thing at a time.
+priv const LANES: [u64; 10] = [8, 1, SMALL, 4, 2, 8, 8, 4, 1, 1]
 priv const SMALL: u64 = if folio.sys.WORD == 4 { 1 } else { 2 }
-priv fn lane_of(a: Ask) -> u64 { match a { .Read(_) | .Search(_) | .Used { .. } | .ForgetUsed(_) | .Land { .. } => 0, .Count(_, _) => 1, .Picture(_) => 2, .Drive(_) => 3, .Plugin(p) => if p is .Act { .. } { 5 } else { 4 }, .File(_) => FILES } }
+priv fn lane_of(a: Ask) -> u64 { match a { .Read(_) | .Search(_) | .Used { .. } | .ForgetUsed(_) | .Land { .. } => 0, .Count(_, _) => 1, .Picture(_) | .Still { .. } => PICTURES, .Drive(_) => 3, .Plugin(p) => if p is .Act { .. } { 5 } else { 4 }, .File(_) => FILES, .Describe(_) | .Look(_) | .Title(_, _) => 7, .Names(_) => 8, .Page(_) => 9 } }
 priv const PICTURES: u64 = 2
 priv const FILES: u64 = 6
 priv const STACK: u64 = 1048576
 
 linear struct Task { ticket: u64, ask: Ask, job: folio.work.Job }
-linear struct Desk { waiting: Vec<Task>, busy: [u64; 7] }
+linear struct Desk { waiting: Vec<Task>, busy: [u64; 10] }
 
 linear struct Worker {
     desk: std.sync.Shared<std.sync.Mutex<Desk>>,
@@ -65,6 +88,10 @@ linear struct Worker {
     types: std.sync.Shared<std.sync.Mutex<Option<folio.mime.Types>>>,
     /// What the last one who made pictures knew, for the next.
     studio: std.sync.Shared<std.sync.Mutex<Option<folio.thumbs.Thumbs>>>,
+    /// The programs for files, once one was described, and the language they are sorted in.
+    apps: std.sync.Shared<std.sync.Mutex<Option<(str, folio.apps.Apps)>>>,
+    /// The PDF that is open.
+    doc: std.sync.Shared<std.sync.Mutex<Option<folio.pages.Open>>>,
     bell: i32,
     lane: u64,
     dirs: Vec<str>,
@@ -75,6 +102,8 @@ pub linear struct Jobs {
     priv letters: std.sync.Shared<std.sync.Mutex<Vec<Letter>>>,
     priv types: std.sync.Shared<std.sync.Mutex<Option<folio.mime.Types>>>,
     priv studio: std.sync.Shared<std.sync.Mutex<Option<folio.thumbs.Thumbs>>>,
+    priv apps: std.sync.Shared<std.sync.Mutex<Option<(str, folio.apps.Apps)>>>,
+    priv doc: std.sync.Shared<std.sync.Mutex<Option<folio.pages.Open>>>,
     priv threads: Vec<std.sys.Thread<()>>,
     priv running: Vec<Running>,
     priv next: u64,
@@ -87,8 +116,8 @@ linear struct Running { ticket: u64, job: folio.work.Job }
 /// `dirs` are where the system has its data files.
 pub fn Jobs.new(dirs: Vec<str>) -> Jobs needs { folio.sys.Sys } {
     Jobs {
-        desk: std.sync.Shared.new_mutex(Desk { waiting: Vec.new_linear(), busy: [0; 7] }), letters: std.sync.Shared.new_mutex([]),
-        types: std.sync.Shared.new_mutex(.None), studio: std.sync.Shared.new_mutex(.None), threads: Vec.new_linear(), running: Vec.new_linear(), next: 1, dirs: dirs.clone(), bell: folio.sys.bell(),
+        desk: std.sync.Shared.new_mutex(Desk { waiting: Vec.new_linear(), busy: [0; 10] }), letters: std.sync.Shared.new_mutex([]),
+        types: std.sync.Shared.new_mutex(.None), studio: std.sync.Shared.new_mutex(.None), apps: std.sync.Shared.new_mutex(.None), doc: std.sync.Shared.new_mutex(.None), threads: Vec.new_linear(), running: Vec.new_linear(), next: 1, dirs: dirs.clone(), bell: folio.sys.bell(),
     }
 }
 
@@ -111,12 +140,26 @@ pub fn Jobs.ask(mut j: Jobs, move ask: Ask) -> u64 needs { folio.sys.Sys, std.sy
 }
 
 priv fn Jobs.hire(mut j: Jobs, lane: u64) needs { folio.sys.Sys, std.sys.Threads } {
-    let w = Worker { desk: j.desk.share(), letters: j.letters.share(), types: j.types.share(), studio: j.studio.share(), bell: j.bell, lane, dirs: j.dirs.clone() }
+    let w = Worker { desk: j.desk.share(), letters: j.letters.share(), types: j.types.share(), studio: j.studio.share(), apps: j.apps.share(), doc: j.doc.share(), bell: j.bell, lane, dirs: j.dirs.clone() }
     match std.sys.Thread.spawn(move w, std.sys.Thread.Options { name: .Some("folio-work"), stack_bytes: .Some(if lane == FILES { folio.ops.STACK } else { STACK }) }, { move w => work(move w) }) {
         .Ok(thread) => j.threads.push_linear(move thread),
         // Out of threads: it is done here, late rather than never.
         .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; work(move arg) },
     }
+}
+
+linear struct Reel { player: folio.media.Player, path: str, how: Play }
+
+/// Plays a file on a thread of its own, until its player is stopped.
+pub fn Jobs.play(mut j: Jobs, player: folio.media.Player, path: str, how: Play) needs { folio.sys.Sys, std.sys.Threads } {
+    let reel = Reel { player: player.share(), path: path.clone(), how }
+    match std.sys.Thread.spawn(move reel, std.sys.Thread.Options { name: .Some("folio-play"), stack_bytes: .Some(STACK) }, { move r => let Reel { player, path, how } = move r; run(player, path, how); player.release() }) {
+        .Ok(thread) => j.threads.push_linear(move thread),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Reel { player, .. } = move arg; player.fail(""); player.release() },
+    }
+}
+priv fn run(p: folio.media.Player, path: str, how: Play) needs { folio.sys.Sys } {
+    if how != .Moving { folio.media.play(p, path, how == .Film) } else if !folio.animation.play(p, path) { p.fail("") }
 }
 
 /// Tells a job to stop. Letters that are on their way still come.
@@ -157,7 +200,7 @@ pub fn Jobs.quit(move j: Jobs, patience: i64) needs { folio.sys.Sys } {
         let _ = j.take()
     }
     if !j.threads.is_empty_linear() { folio.sys.Sys.exit(0) }
-    let Jobs { desk, letters, types, studio, threads, running, bell, .. } = move j
+    let Jobs { desk, letters, types, studio, apps, doc, threads, running, bell, .. } = move j
     let _ = folio.sys.Sys.close(bell)
     threads.drain_with { move t => t.join() }
     running.drain_with { move r => let Running { job, .. } = move r; job.release() }
@@ -165,6 +208,8 @@ pub fn Jobs.quit(move j: Jobs, patience: i64) needs { folio.sys.Sys } {
     std.sync.Shared.release_mutex(move letters)
     std.sync.Shared.release_mutex(move types)
     std.sync.Shared.release_mutex(move studio)
+    std.sync.Shared.release_mutex(move apps)
+    std.sync.Shared.release_mutex(move doc)
 }
 priv fn release_desk(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) {
     std.sync.Shared.release_mutex_with(move desk, { move d => let Desk { waiting, .. } = move d; waiting.drain_with { move t => let Task { job, .. } = move t; job.release() } })
@@ -195,14 +240,19 @@ priv fn work(move w: Worker) needs { folio.sys.Sys } {
         match move next {
             .Some(task) => {
                 let Task { ticket, ask, job } = move task
-                if lane == PICTURES && ask is .Picture(p) {
+                if lane == PICTURES && ask is .Still { path, mime, wide, high, scale } {
+                    if thumbs is .Some(t) {
+                        let (picture, own_w, own_h) = t.still(path, mime, wide, high, scale, job, { move first, own_w, own_h => w.post(ticket, .Still(move first, own_w, own_h), false) })
+                        w.post(ticket, .Still(move picture, own_w, own_h), true)
+                    }
+                } else if lane == PICTURES && ask is .Picture(p) {
                     if std.mem.replace(mut thumbs, .None) is .Some(found) {
                         let t = found
                         if p.page is .Some(paper) {
                             if paper.font != font { font = paper.font.clone(); ink.set_fonts(font, "") }
                             w.post(ticket, .Pictured(p.key.clone(), folio.thumbs.text_page(p.path, p.most.to_u64(), paper.ground, paper.ink, mut ink)), true)
                         } else {
-                            let made = t.make(p.path, p.mime, p.size.to_u64(), job)
+                            let made = if p.sharp { t.sharp(p.path, p.mime, p.size.to_u64(), job) } else { t.make(p.path, p.mime, p.size.to_u64(), job) }
                             w.post(ticket, .Pictured(p.key.clone(), folio.thumbs.smaller(made.image, p.most.to_u64())), true)
                             t.keep(made)
                         }
@@ -217,12 +267,14 @@ priv fn work(move w: Worker) needs { folio.sys.Sys } {
             .None => break,
         }
     }
-    let Worker { desk, letters, types, studio, .. } = move w
+    let Worker { desk, letters, types, studio, apps, doc, .. } = move w
     if thumbs is .Some(t) { std.sync.Shared.with_mutex(studio, { mut s => s = .Some(t) }) }
     release_desk(move desk)
     std.sync.Shared.release_mutex(move letters)
     std.sync.Shared.release_mutex(move types)
     std.sync.Shared.release_mutex(move studio)
+    std.sync.Shared.release_mutex(move apps)
+    std.sync.Shared.release_mutex(move doc)
 }
 
 priv fn Worker.post(w: Worker, ticket: u64, move answer: Answer, last: bool) needs { folio.sys.Sys } {
@@ -230,12 +282,17 @@ priv fn Worker.post(w: Worker, ticket: u64, move answer: Answer, last: bool) nee
     folio.sys.ring(w.bell)
 }
 
-/// Gives a list its types and its order. The type database is read by the first who needs it.
-priv fn Worker.finish(w: Worker, mut l: folio.listing.Listing, want: folio.listing.Want, sorted: bool) needs { folio.sys.Sys } {
+/// The type database is read by the first who needs it.
+@inline
+priv fn Worker.with_types(w: Worker, do: |folio.mime.Types| -> ()) needs { folio.sys.Sys } {
     std.sync.Shared.with_mutex(w.types, { mut t =>
         if t.is_none() { t = .Some(folio.mime.Types.load(w.dirs)) }
-        if t is .Some(types) { l.tell(types, want.filter) }
+        if t is .Some(types) { do(types) }
     })
+}
+/// Gives a list its types and its order.
+priv fn Worker.finish(w: Worker, mut l: folio.listing.Listing, want: folio.listing.Want, sorted: bool) needs { folio.sys.Sys } {
+    w.with_types({ types => l.tell(types, want.filter) })
     if sorted { l.sort(want.sort, want.folders_first, folio.order.Order.of(want.language)) }
 }
 
@@ -260,13 +317,50 @@ priv fn Worker.perform(w: Worker, move ask: Ask, job: folio.work.Job, ticket: u6
         .Used { data, path, at, generation } => { let _ = folio.recent.record(data, path, at, generation); .Done },
         .ForgetUsed(data) => .Forgot(folio.recent.clear(data)),
         .Land { pane, path, bare, home } => .Landed(pane, folio.mounter.land(path, bare, home)),
-        .Picture(_) => .Done,
+        .Picture(_) | .Still { .. } => .Done,
+        .Describe(q) => .Described(w.describe(q, job)),
+        .Names(path) => .Named(folio.preview.archive_names(path, job)),
+        .Look(look) => {
+            // An archive may take seconds to list, in which others need the types too.
+            let own: Option<folio.mime.Types> = .None
+            w.with_types({ types => own = .Some(types.clone()) })
+            if own is .Some(types) { .Looked(folio.preview.look(look, types, job)) } else { .Done }
+        },
+        .Title(mime, language) => {
+            let title = ""
+            w.with_types({ types => title = types.title(mime, language) })
+            .Titled(title)
+        },
+        .Page(ask) => .Paged(std.sync.Shared.with_mutex(w.doc, { mut kept => folio.pages.perform(ask, mut kept, job) })),
         .Count(folders, hidden) => {
             folio.listing.count_all(folders, hidden, job) { move some => w.post(ticket, .Counted(move some), false) }
             .Done
         },
     }
 }
+
+/// The file is read before the type database and the programs are asked, as they are shared and a
+/// file may lie on a server that is slow.
+priv fn Worker.describe(w: Worker, q: folio.details.Query, job: folio.work.Job) -> folio.details.Facts needs { folio.sys.Sys } {
+    let f = folio.details.read(q, job)
+    if job.stopped() { return f }
+    w.with_types({ types =>
+        f.tell(types, q)
+        if !f.wants_apps(q) { return }
+        std.sync.Shared.with_mutex(w.apps, { mut kept =>
+            let map = std.sys.EnvMap.empty()
+            for name in SURROUNDINGS { if folio.sys.env(name) is .Some(v) { map = (move map).set(name, v) catch { _ => std.sys.EnvMap.empty() } } }
+            provide { std.sys.Env.Fixed(move map) } {
+                if !(kept is .Some((language, _)) && language == q.language) { kept = .Some((q.language.clone(), folio.apps.Apps.new(q.language))) }
+                if std.mem.take(mut kept) is .Some(found) { let (language, apps) = found; f.ask(types, mut apps); kept = .Some((language, apps)) }
+            }
+        })
+    })
+    f.look(q)
+    f
+}
+/// What the programs for files are found by: the environment itself doesn't go to other threads.
+priv const SURROUNDINGS: [str; 11] = ["HOME", "PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_MESSAGES", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_CURRENT_DESKTOP", "XDG_DATA_DIRS", "XDG_DATA_HOME"]
 
 test "work is done elsewhere and told in letters" {
     provide { std.Unsafe, folio.sys.Sys, std.sys.Threads.Live, std.sys.SystemEnv } {

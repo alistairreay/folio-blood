@@ -1,0 +1,603 @@
+/// What the last of the columns shows beside the files: a larger look at the selected one, what is
+/// known about it, and a button that opens it.
+///
+/// Files that are only passed over show the small picture their row has already. What takes time
+/// (reading the file, a large picture) is asked of threads, and what was asked for a file that is
+/// left again is stopped.
+namespace folio.details
+
+/// The selected item, as its folder has it.
+pub struct Item {
+    pub path: str,
+    pub name: str,
+    pub mime: str,
+    pub kind: folio.mime.Kind,
+    pub size: i64 = 0,
+    /// In ms since 1970, or 0.
+    pub modified: i64 = 0,
+    /// Its folder is in the trash.
+    pub trash: bool = false,
+    /// What a plugin says of an item of its own, which is no file.
+    pub own: Option<folio.listing.Item> = .None,
+}
+priv fn same(a: Item, b: Item) -> bool { a.path == b.path && a.kind == b.kind && a.mime == b.mime && a.trash == b.trash }
+/// Whether there is nothing new to be known of it.
+pub fn alike(a: Item, b: Item) -> bool { same(a, b) && a.size == b.size && a.modified == b.modified && a.name == b.name && a.own == b.own }
+
+// ---- reading, away from the window
+
+/// What is asked about a file.
+pub struct Query { pub path: str, pub kind: folio.mime.Kind, pub mime: str, pub trash: bool, pub home: folio.ops.Home, pub language: str }
+
+pub struct Facts {
+    /// Its type, by what is in it if its name said nothing, what that is called, and what else it is.
+    pub kind: folio.mime.Kind = .Other,
+    pub mime: str = "",
+    pub title: str = "",
+    pub kinds: Vec<str> = [],
+    /// Where it was before it was trashed, and when that was.
+    pub origin: str = "",
+    pub deleted: i64 = 0,
+    /// Where a link leads that leads nowhere.
+    pub target: str = "",
+    /// In seconds since 1970; 0 where the drive doesn't know.
+    pub created: i64 = 0,
+    /// As `ls` writes them.
+    pub modes: str = "",
+    /// Opening it unpacks it.
+    pub extracts: bool = false,
+    pub wide: i32 = 0,
+    pub high: i32 = 0,
+    /// The first lines of a text, or the names in an archive.
+    pub text: str = "",
+    /// The programs that can open it, and the name of the one that does.
+    pub apps: Vec<folio.apps.App> = [],
+    pub app: str = "",
+    file: bool = false,
+    dir: bool = false,
+    /// Its first bytes, as long as they are needed to tell its type.
+    head: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// The permissions of a mode: "rwxr-sr-t".
+priv fn modes(mode: u32) -> str {
+    let out = ""
+    for (shift, special, set) in [(6u32, 0o4000u32, "s"), (3, 0o2000, "s"), (0, 0o1000, "t")] {
+        let bits = mode >> shift
+        out.push(if bits & 4 != 0 { "r" } else { "-" })
+        out.push(if bits & 2 != 0 { "w" } else { "-" })
+        let runs = bits & 1 != 0
+        if mode & special != 0 { out.push(if runs { set.clone() } else { std.text.upper(set) }) } else { out.push(if runs { "x" } else { "-" }) }
+    }
+    out
+}
+
+/// What the file system says. No one waits for this but the thread that asks.
+pub fn read(q: Query, job: folio.work.Job) -> Facts needs { folio.sys.Sys } {
+    let f = Facts { kind: q.kind, mime: q.mime.clone() }
+    if job.stopped() { return f }
+    let error: i64 = 0
+    if folio.sys.stat_at(folio.sys.AT_FDCWD, q.path, true, mut error) is .Some(s) {
+        f.file = s.is_file()
+        f.dir = s.is_dir()
+        f.modes = modes(s.mode)
+        f.created = s.born / 1_000_000_000
+        // A link that led nowhere and does now is told by its name again.
+        if q.kind.is_dead() { f.mime = "" }
+        if f.file && (f.mime.is_empty() || f.mime == folio.mime.UNKNOWN) { f.head = folio.sys.read_file(q.path, folio.mime.HEAD) }
+        f.extracts = f.file && !q.trash && folio.ops.is_archive(q.path) && !folio.ops.in_trash(q.home, q.path)
+    } else if folio.sys.stat(q.path, false) is .Some(s) && s.is_link() {
+        f.kind = folio.mime.dead_link(error)
+        f.mime = ""
+        f.target = folio.sys.read_link(q.path)
+        f.created = s.born / 1_000_000_000
+    }
+    if q.trash {
+        f.created = 0
+        f.origin = folio.ops.original_path(q.home, q.path)
+        f.deleted = folio.ops.deleted_at(q.home, q.path) / 1_000_000_000
+    }
+    f
+}
+/// What kind of file that is.
+pub fn Facts.tell(mut f: Facts, types: folio.mime.Types, q: Query) needs { folio.sys.Sys } {
+    if f.kind.is_dead() && !f.target.is_empty() { return }
+    let extension = folio.text.extension(folio.text.name_of(q.path))
+    if f.mime.is_empty() {
+        f.mime = if f.dir { folio.mime.FOLDER } else { types.by_name(folio.text.name_of(q.path)) }
+        f.kind = types.kind_of(f.mime, extension)
+    }
+    if f.file && f.mime == folio.mime.UNKNOWN {
+        let told = types.by_content(f.head.view_of())
+        if told != folio.mime.UNKNOWN { f.mime = told; f.kind = types.refined(f.kind, f.mime, extension) }
+    }
+    f.head = std.bytes.Bytes.new()
+    f.title = types.title(f.mime, q.language)
+    f.kinds = types.ancestry(f.mime)
+}
+/// Whether it is opened with a program that can be chosen.
+pub fn Facts.wants_apps(f: Facts, q: Query) -> bool { !f.dir && f.target.is_empty() && !(q.trash && !f.origin.is_empty()) }
+pub fn Facts.ask(mut f: Facts, types: folio.mime.Types, mut apps: folio.apps.Apps) needs { folio.sys.Sys, std.sys.Env } {
+    f.apps = apps.for_type(types, f.mime)
+    f.app = apps.default_name(types, f.mime)
+}
+/// What is in it.
+pub fn Facts.look(mut f: Facts, q: Query) needs { folio.sys.Sys } {
+    if !f.file { return }
+    if f.kind == .Image { let (w, h) = folio.thumbs.size_of(q.path, q.mime); f.wide = w; f.high = h }
+    else if folio.preview.reads_as_text(f.kind, f.mime) {
+        // Enough of the top to know it by, never the whole of it: a log can be gigabytes.
+        f.text = folio.preview.read_text(q.path, 6000)
+        let end: u64 = 0
+        for _ in 0..41 { if end < f.text.len() { end = std.bytes.find_byte(f.text, end, f.text.len(), '\n') + 1 } }
+        if end <= f.text.len() { f.text = f.text[..end - std.num.min(end, 1)].clone() }
+    }
+}
+
+// ---- the window's side
+
+/// How long the cursor rests on a file before it is looked at closely, and how long the last
+/// picture stays while the next one, asked for before, is still on its way; both in ms.
+priv const REST: i64 = 120
+priv const HOLD: i64 = 60
+priv const KEPT: u64 = 64
+
+/// Work that others do for it. Answers go to `known` and `named` with the same number.
+pub enum Wish { Describe(u64), Names(u64, str), Stop(u64) }
+
+// What can be pressed.
+pub const OPENS: u32 = 1
+pub const MAIN: u32 = 2
+
+/// A picture as it is asked for.
+struct Shot { path: str, mime: str, modified: i64, sharp: bool }
+
+@derive(Copy, Eq)
+struct Drawn { version: u64 = 0, epoch: u64 = 0, w: f64 = 0.0, h: f64 = 0.0, over: u32 = 0, keyed: bool = false, free: i64 = -1 }
+
+pub struct Details {
+    pub item: Option<Item> = .None,
+    pub facts: Option<Facts> = .None,
+    /// Nothing is known yet; rows that are about to come keep their places.
+    describing: bool = false,
+    /// What plugins say.
+    pub more: Vec<(str, str)> = [],
+    /// Goes up when it has to be drawn again.
+    pub version: u64 = 1,
+    pub wanted: Vec<Wish> = [],
+    turn: u64 = 0,
+    naming: u64 = 0,
+    named: bool = false,
+    /// When the cursor will have rested, and the file it rested on last.
+    rest: i64 = 0,
+    rested: str = "",
+    /// The files beside that one.
+    beside: Vec<Shot> = [],
+    ahead: Vec<Shot> = [],
+    /// How large pictures were asked for last, and the one that was shown.
+    pixels: i32 = 512,
+    last: str = "",
+    last_path: str = "",
+    held: i64 = 0,
+    /// Pictures that are wanted now, by their keys.
+    pub keys: Vec<str> = [],
+    /// Files that were read lately, the last one at the end.
+    cache: Vec<(str, Facts, bool)> = [],
+    drawn: Drawn = Drawn {},
+    /// Where the button for programs is, in the pane.
+    spot: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+}
+pub fn Details.new() -> Details { Details {} }
+
+priv fn key_of(i: Item) -> str { "${i.path}\n${i.kind}\n${i.mime}\n${i.trash}\n${i.modified}\n${i.size}" }
+priv fn is_file(i: Item) -> bool { i.path.starts_with("/") }
+
+/// Shows an item, or nothing. The same one again, after its folder was read anew, keeps what it
+/// shows until it is read again.
+pub fn Details.show(mut d: Details, item: Option<Item>, beside: Vec<Item>, now: i64) {
+    d.beside = []
+    for b in beside { if b.own.is_none() && b.kind is .Image | .Video | .Pdf { d.beside.push(Shot { path: b.path.clone(), mime: b.mime.clone(), modified: b.modified, sharp: b.kind == .Image }) } }
+    let old = std.mem.replace(mut d.item, item.clone())
+    d.version += 1
+    d.wanted.push(.Stop(d.turn))
+    d.turn += 1
+    d.naming = 0
+    let .Some(i) = item else { d.forget(); return }
+    if !(old is .Some(o) && same(o, i)) {
+        d.facts = .None
+        d.more = []
+        d.named = false
+        d.describing = is_file(i)
+        let key = key_of(i)
+        if d.cache.find_index({ c => c.0 == key }) is .Some(n) { d.facts = .Some(d.cache[n].1.clone()); d.named = d.cache[n].2; d.describing = false }
+        // Asked for while the cursor was on a file beside it, its picture comes in a moment.
+        d.held = 0
+        for a in d.ahead { if a.path == i.path { d.held = now + HOLD } }
+    }
+    if !(old is .Some(o) && o.path == i.path) || d.rested != i.path { d.rest = now + REST }
+    if is_file(i) { d.wanted.push(.Describe(d.turn)) }
+}
+/// Nothing is shown, and nothing kept that takes room.
+priv fn Details.forget(mut d: Details) {
+    d.facts = .None
+    d.more = []
+    d.describing = false
+    d.rest = 0
+    d.rested = ""
+    d.ahead = []
+    d.keys = []
+    d.last = ""
+}
+/// Reads the file again: something was done to it that its folder doesn't show.
+pub fn Details.again(mut d: Details) { if d.item is .Some(i) { if is_file(i) { d.wanted.push(.Stop(d.turn)); d.turn += 1; d.wanted.push(.Describe(d.turn)) } } }
+
+/// What was read. Dropped when it is about another file by now: then it answers false.
+pub fn Details.known(mut d: Details, turn: u64, move f: Facts) -> bool {
+    if turn != d.turn { return false }
+    let .Some(i) = d.item else { return false }
+    let f = f
+    let lists = folio.preview.lists_archive(f.kind, f.mime)
+    if lists { if d.named && d.facts is .Some(old) { f.text = old.text.clone() } else { d.naming = turn; d.wanted.push(.Names(turn, i.path.clone())) } }
+    d.describing = false
+    d.facts = .Some(f)
+    d.version += 1
+    d.keep(i)
+    true
+}
+/// The names in an archive.
+pub fn Details.told(mut d: Details, turn: u64, names: str) {
+    if turn != d.naming { return }
+    let .Some(i) = d.item else { return }
+    if std.mem.take(mut d.facts) is .Some(f) { let f = f; f.text = names.clone(); d.facts = .Some(f) }
+    d.named = !names.is_empty()
+    d.version += 1
+    d.keep(i)
+}
+priv fn Details.keep(mut d: Details, i: Item) {
+    let key = key_of(i)
+    d.cache.retain({ c => c.0 != key })
+    if d.cache.len() >= KEPT { let _ = d.cache.try_remove(0) }
+    if d.facts is .Some(f) { d.cache.push((key, f.clone(), d.named)) }
+}
+/// Plugins said more, or something else.
+pub fn Details.add(mut d: Details, move rows: Vec<(str, str)>) { if rows != d.more { d.more = move rows; d.version += 1 } }
+/// A large picture came.
+pub fn Details.came(mut d: Details, key: str) -> bool { let own = d.keys.contains(key); if own { d.version += 1 }; own }
+
+/// Does what is due. Answers when to come back, or 0.
+pub fn Details.tick(mut d: Details, now: i64) -> i64 {
+    let due: i64 = 0
+    if d.rest != 0 {
+        if now >= d.rest {
+            d.rest = 0
+            d.rested = if d.item is .Some(i) { i.path.clone() } else { "" }
+            d.ahead = d.beside.clone()
+            d.version += 1
+        } else { due = d.rest }
+    }
+    if d.held != 0 { if now >= d.held { d.held = 0; d.version += 1 } else { due = folio.front.soon(due, d.held) } }
+    due
+}
+
+// ---- what it says
+
+/// The kind and type of the item, as far as they are known.
+priv fn Details.kind(d: Details, i: Item) -> folio.mime.Kind { if d.facts is .Some(f) { f.kind } else { i.kind } }
+priv fn Details.mime(d: Details, i: Item) -> str { if d.facts is .Some(f) { if !f.mime.is_empty() { return f.mime.clone() } }; i.mime.clone() }
+/// Whether it lies in the trash and may be put back; that is only known once its note was read.
+priv fn Details.is_trashed(d: Details) -> bool { d.facts is .Some(f) && !f.origin.is_empty() }
+priv fn Details.is_noting(d: Details) -> bool { d.facts.is_none() && d.item is .Some(i) && i.trash }
+
+/// `pick` is the one with the button for programs.
+pub struct Fact { pub label: str, pub value: str, pub middle: bool = false, pub pick: bool = false }
+
+/// The rows of facts, in their order.
+pub fn Details.rows(d: Details, mut k: folio.kit.Kit, free: i64, chooser: bool = false) -> Vec<Fact> needs { folio.sys.Sys } {
+    let out: Vec<Fact> = []
+    let .Some(i) = d.item else { return out }
+    let dead = d.kind(i).is_dead()
+    let local = is_file(i) && !i.trash && i.own.is_none()
+    let f: Facts = if d.facts is .Some(f) { f.clone() } else { Facts {} }
+    let trashed = d.is_trashed()
+    if trashed { out.push(Fact { label: k.tr("Original location"), value: folio.text.shorten(folio.text.parent_of(f.origin), k.home), middle: true }) }
+    if !f.target.is_empty() { out.push(Fact { label: k.tr("Target"), value: folio.text.shorten(f.target, k.home), middle: true }) }
+    if f.created != 0 || d.describing && local { out.push(Fact { label: k.tr("Created"), value: stamp(mut k, f.created) }) }
+    if i.own.is_none() {
+        let deleted = trashed || d.is_noting()
+        out.push(Fact { label: k.tr(if deleted { "Deleted" } else { "Modified" }), value: stamp(mut k, if deleted { f.deleted } else { i.modified.div_floor(1000) }) })
+    }
+    // The row keeps its place while they are read.
+    if local && !dead { out.push(Fact { label: k.tr("Permissions"), value: f.modes.clone() }) }
+    if free >= 0 { out.push(Fact { label: k.tr("Free space"), value: k.words.size(free) }) }
+    // Another app's file dialog is no place to change one's programs.
+    if d.can_pick() && !chooser { out.push(Fact { label: k.tr("Opens with"), value: "", pick: true }) }
+    if f.wide != 0 || d.describing && i.kind == .Image {
+        out.push(Fact { label: k.tr("Dimensions"), value: if f.wide == 0 { "" } else { k.words.fill(k.tr("%1 × %2"), [k.words.integer(f.wide.to_i64()), k.words.integer(f.high.to_i64())]) } })
+    }
+    if i.own is .Some(own) { for r in own.details { out.push(Fact { label: r.0.clone(), value: r.1.clone(), middle: true }) } }
+    for r in d.more { out.push(Fact { label: r.0.clone(), value: r.1.clone(), middle: true }) }
+    out
+}
+priv fn stamp(mut k: folio.kit.Kit, at: i64) -> str needs { folio.sys.Sys } { if at == 0 { return "" }; let t = k.time(at); k.words.stamp(t) }
+
+/// Whether there is more than one program to choose from.
+pub fn Details.can_pick(d: Details) -> bool { d.facts is .Some(f) && f.apps.len() > 1 && !d.is_trashed() }
+
+/// The line under the name.
+priv fn Details.summary(d: Details, w: folio.words.Words, i: Item) -> str {
+    if i.own is .Some(own) { return own.subtitle.clone() }
+    match d.kind(i) {
+        .Broken => w.tr("Broken link"),
+        .Loop => w.tr("Link loop"),
+        .Unreadable => w.tr("Unreadable link"),
+        .Folder => w.tr("Folder"),
+        _ => w.fill(w.tr("%1 · %2"), [if d.facts is .Some(f) && !f.title.is_empty() { f.title.clone() } else { d.mime(i) }, w.size(i.size)]),
+    }
+}
+/// What the button says; nothing when there is none.
+pub fn Details.button(d: Details, w: folio.words.Words) -> str {
+    let .Some(i) = d.item else { return "" }
+    if d.is_trashed() || d.is_noting() { return w.tr("Restore") }
+    let kind = d.kind(i)
+    if kind.is_dead() { return "" }
+    if kind == .Folder { return w.tr("Open folder") }
+    if d.facts is .Some(f) {
+        if f.extracts { return w.tr("Extract") }
+        if !f.app.is_empty() { return w.fill(w.tr("Open with %1"), [f.app.clone()]) }
+    }
+    w.tr("Open")
+}
+/// What the button does, for the pane with that number.
+pub fn Details.press(d: Details, pane: u64) -> Option<folio.desk.Want> {
+    let .Some(i) = d.item else { return .None }
+    if d.is_noting() { return .None }
+    if d.is_trashed() { return .Some(.Do(pane, .Restore([i.path.clone()]))) }
+    .Some(.Open(pane, i.path.clone()))
+}
+/// Where the menu of programs opens, in the pane.
+pub fn Details.menu_spot(d: Details) -> folio.scene.Box { d.spot }
+
+// ---- drawing
+
+/// Draws it when something changed. `at` is where the pane is, `over` what the pointer is on.
+pub fn Details.draw(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, at: folio.scene.Box, view: folio.scene.Box, epoch: u64, over: u32, keyed: bool, free: i64, chooser: bool, scale: f64) needs { folio.sys.Sys } {
+    if at.w <= 0.0 || d.item.is_none() { l.empty(); d.drawn = Drawn {}; return }
+    let state = Drawn { version: d.version, epoch, w: at.w, h: at.h, over, keyed, free }
+    if state != d.drawn {
+        d.drawn = state
+        l.begin(scale)
+        l.ground = k.theme.ground
+        if d.item is .Some(i) { let i = i.clone(); d.fill(mut l, mut k, i, folio.scene.box(0.0, 0.0, at.w, at.h), over, keyed, free, chooser) }
+        l.end()
+    }
+    l.shown = true
+    l.box = l.area(at).and(l.area(view))
+    l.at = folio.scene.Spot { x: l.px(at.x), y: l.px(at.y) }
+}
+
+priv fn Details.fill(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i: Item, whole: folio.scene.Box, over: u32, keyed: bool, free: i64, chooser: bool) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let inner = whole.inset(28.0, 28.0)
+    if inner.w < 40.0 { return }
+    let wide = std.num.min(inner.w, (480.0 * t.text + 0.5).floor())
+    let x = inner.x + ((inner.w - wide) / 2.0).floor()
+    let gap = 22.0
+
+    // What is below the picture is measured first: that gets the room that is left.
+    let name = k.bold(15.0, t.bright)
+    let lines = k.ink.wrap(i.name, name, wide)
+    let shown = std.num.min(lines.len(), 3)
+    let step = k.ink.line_height(name.size)
+    let small = k.style(12.0, t.second)
+    let line = k.ink.line_height(small.size)
+    let names = shown.to_f64() * step + 4.0 + line
+    let rows = d.rows(mut k, free, chooser)
+    let chip = std.num.max(k.at(28.0), line + 8.0)
+    let facts = std.num.max(rows.len().to_f64() - 1.0, 0.0) * 12.0
+    for r in rows { facts += if r.pick { chip } else { line } }
+    let text = if chooser { "" } else { d.button(k.words) }
+    let button = if text.is_empty() { 0.0 } else { k.at(40.0) }
+    let full = (std.num.min(inner.w * 0.75, whole.h * 0.55) + 0.5).floor()
+    let gaps = if button > 0.0 { 4.0 } else { 3.0 }
+    let high = std.num.min(std.num.max(inner.h - gaps * gap - names - facts - button, 120.0), full)
+
+    d.draw_picture(mut l, mut k, i, folio.scene.box(inner.x, inner.y, inner.w, high))
+    let y = inner.y + high + gap
+    for n in 0..shown {
+        let end = if n + 1 == shown { i.name.len() } else { lines[n].1 }
+        let _ = k.ink.label(mut l, folio.scene.box(x, y, wide, step), i.name[lines[n].0..end].clone(), name, k.near())
+        y += step
+    }
+    y += 4.0
+    let _ = k.ink.label(mut l, folio.scene.box(x, y, wide, line), d.summary(k.words, i), small, k.near())
+    y += line + gap
+
+    let labels = 0.0
+    for r in rows { labels = std.num.max(labels, k.ink.width(r.label, small).ceil()) }
+    let ink = k.style(12.0, t.ink)
+    let own = folio.scene.box(x, 0.0, wide, 0.0)
+    for r in rows {
+        let h = if r.pick { chip } else { line }
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(x, y, std.num.min(labels, wide), h), own), r.label, small, k.near())
+        let value = folio.scene.box(x + labels + 16.0, y, std.num.max(wide - labels - 16.0, 0.0), h)
+        if r.pick { d.draw_pick(mut l, mut k, value, own, over == OPENS, keyed) } else { let _ = k.ink.label(mut l, k.side(value, own), r.value, ink, k.far(), r.middle) }
+        y += h + 12.0
+    }
+    if button > 0.0 {
+        let b = folio.scene.box(x, inner.y + inner.h - button, wide, button)
+        // Short of room, it stays under what is above it.
+        b.y = std.num.max(b.y, y - 12.0 + gap)
+        let off = d.is_noting()
+        l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * l.scale, if over == MAIN && !off { folio.theme.mix(t.accent, 0xffffffff, 0.08) } else { t.accent })
+        if !off { l.hit(l.area(b), MAIN) }
+        let enter = k.style(13.0, t.accent_ink)
+        let sign = k.ink.width("⏎", enter).ceil()
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(b.x + 14.0, b.y, b.w - 33.0 - sign, b.h), b), text, k.bold(13.0, t.accent_ink), k.near())
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(b.x + b.w - 14.0 - sign, b.y, sign, b.h), b), "⏎", enter, .Center)
+    }
+}
+
+/// The button that names the program for the file, and lists the others.
+priv fn Details.draw_pick(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, within: folio.scene.Box, hover: bool, keyed: bool) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let st = k.style(12.0, t.ink)
+    let name = k.tr("Choose")
+    if d.facts is .Some(f) { for a in f.apps { if a.is_default { name = a.name.clone() } } }
+    let arrow = k.ink.width("▾", st).ceil()
+    let w = std.num.min(std.num.max((88.0 * t.text + 0.5).floor(), k.ink.width(name, st).ceil() + arrow + 30.0), b.w)
+    let own = k.side(folio.scene.box(b.x + b.w - w, b.y, w, b.h), within)
+    let r = k.corner(4.0)
+    if keyed { l.round(mut k.ink.masks, l.area(own.inset(-3.0, -3.0)), (if r > 0.0 { r + 3.0 } else { 0.0 }) * l.scale, t.ground, 2 * l.hair(), t.accent); l.lift() }
+    l.round(mut k.ink.masks, l.area(own), r * l.scale, folio.theme.over(t.ground, t.ink, if hover { 0.10 } else { 0.05 }))
+    l.hit(l.area(own), OPENS)
+    let _ = k.ink.label(mut l, k.side(folio.scene.box(own.x + 12.0, own.y, own.w - 30.0 - arrow, own.h), own), name, st, .Center, true)
+    let _ = k.ink.label(mut l, k.side(folio.scene.box(own.x + own.w - 12.0 - arrow, own.y, arrow, own.h), own), "▾", st, .Center)
+    d.spot = own
+}
+
+/// The picture, the first lines, or the icon.
+priv fn Details.draw_picture(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i: Item, b: folio.scene.Box) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let kind = d.kind(i)
+    let mime = d.mime(i)
+    d.keys = []
+    if i.own.is_none() && !kind.is_dead() && (folio.preview.reads_as_text(kind, mime) || folio.preview.lists_archive(kind, mime)) {
+        l.round(mut k.ink.masks, l.area(b), 0.0, t.ground, l.hair(), folio.theme.over(t.ground, t.ink, 0.12))
+        l.lift()
+        let st = k.style(10.0, t.ink)
+        let page = b.inset(14.0, 14.0)
+        let most = (page.h / k.ink.line_height(st.size)).floor().to_u64()
+        if d.facts is .Some(f) { if most > 0 && !f.text.is_empty() { let _ = k.ink.paragraph(mut l, page.x, page.y, page.w, f.text, st, true, most) } }
+        return
+    }
+    if i.own.is_some() || kind.is_dead() || kind == .Folder { d.draw_icon(mut l, mut k, i, kind, b); return }
+
+    // Read in steps of size, so that not every width of the window has a picture of its own.
+    d.pixels = std.num.min((std.num.max(b.w, b.h) * l.scale / 512.0).ceil().to_i32() * 512, 8192)
+    let sharp = kind == .Image
+    let found = folio.kit.Thumb {}
+    let known = false
+    for a in d.ahead { if a.path == i.path { known = true } }
+    if d.rested == i.path || known {
+        for a in d.ahead { d.keys.push(folio.kit.large_key(a.path, a.modified, a.pixels(d.pixels), a.sharp)); let _ = k.large(a.path, a.mime, a.modified, d.pixels, a.sharp) }
+        let own = Shot { path: i.path.clone(), mime, modified: i.modified, sharp }
+        let key = folio.kit.large_key(own.path, own.modified, own.pixels(d.pixels), sharp)
+        found = k.large(own.path, own.mime, own.modified, d.pixels, sharp)
+        if found.picture != 0 { d.last = key.clone(); d.last_path = i.path.clone() }
+        d.keys.push(key)
+    }
+    let none = found.none
+    if found.picture == 0 && (d.held != 0 || d.last_path == i.path) { if k.thumbs.lookup(d.last) is .Some(old) { found = old } }
+    if found.picture == 0 { if k.small(i.path, i.modified) is .Some(s) { found = s } }
+    if found.picture != 0 { show(mut l, found, b) } else if none { d.draw_icon(mut l, mut k, i, kind, b) }
+}
+priv fn Shot.pixels(s: Shot, size: i32) -> i32 { if s.sharp { size } else { 1024 } }
+/// A picture in the middle of a box, as large as fits. One that is smaller grows.
+pub fn show(mut l: folio.scene.Layer, p: folio.kit.Thumb, b: folio.scene.Box) {
+    let (w, h) = (p.w.to_f64(), p.h.to_f64())
+    let fit = std.num.min(b.w / w, b.h / h)
+    l.show(p.picture - 1, l.area(b.middle(w * fit, h * fit)), folio.scene.Area { x0: 0, y0: 0, x1: p.w, y1: p.h })
+}
+priv fn Details.draw_icon(d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i: Item, kind: folio.mime.Kind, b: folio.scene.Box) {
+    let icon = if i.own is .Some(own) { folio.icon.named(own.icon) } else { folio.kit.icon_of(kind) }
+    let color = if kind == .Folder && i.own.is_none() { k.theme.accent } else { k.theme.second }
+    // Its line is no thicker than on a small one.
+    k.icon(mut l, icon, b, 72.0, color, 1.2)
+}
+
+// ---- tests
+
+test "permissions are written as ls does" {
+    assert modes(0o100644) == "rw-r--r--" && modes(0o104755) == "rwsr-xr-x" && modes(0o102644) == "rw-r-Sr--" && modes(0o041777) == "rwxrwxrwt" && modes(0o1000) == "--------T"
+}
+
+priv fn asked(path: str, kind: folio.mime.Kind, mime: str, home: folio.ops.Home, trash: bool = false) -> Facts needs { folio.sys.Sys } {
+    let types = folio.mime.Types.load(["/usr/share"])
+    let job = folio.work.Job.new()
+    let q = Query { path: path.clone(), kind, mime: mime.clone(), trash, home: home.clone(), language: "en" }
+    let f = read(q, job)
+    f.tell(types, q)
+    f.look(q)
+    job.release()
+    f
+}
+priv fn labels(d: Details, mut k: folio.kit.Kit) -> str needs { folio.sys.Sys } { std.text.join(d.rows(mut k, -1).map { r => r.label.clone() }, ",") }
+priv fn item(path: str, kind: folio.mime.Kind, mime: str) -> Item { Item { path: path.clone(), name: folio.text.name_of(path), mime: mime.clone(), kind, modified: 1000 } }
+
+test "a file tells what it is" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-details")?
+        let at = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let home = folio.ops.Home { trash: "$at/Trash" }
+        let long = ""
+        for i in 0..60 { long.push("line $i\n") }
+        let _ = folio.sys.replace_file("$at/a.txt", long, 0o640)
+        let _ = folio.sys.replace_file("$at/noname", "words\n")
+        let _ = folio.sys.replace_file("$at/b.zip", "PK")
+        let _ = folio.sys.symlink("/nowhere", "$at/dead")
+        let a = asked("$at/a.txt", .Text, "text/plain", home)
+        assert a.modes == "rw-r-----" && a.text.starts_with("line 0\n") && a.text.ends_with("line 40") && a.created > 0 && a.kinds.contains("text/plain") && !a.title.is_empty()
+        // One whose name says nothing is told by what is in it.
+        let b = asked("$at/noname", .Other, folio.mime.UNKNOWN, home)
+        assert b.kind == .Text && b.mime == "text/plain" && b.text == "words"
+        assert asked("$at/b.zip", .Archive, "application/zip", home).extracts
+        let c = asked("$at/dead", .Broken, "", home)
+        assert c.kind == .Broken && c.target == "/nowhere" && c.modes.is_empty() && c.created > 0
+        // A link that leads somewhere by now.
+        let _ = folio.sys.symlink("a.txt", "$at/found.txt")
+        let d = asked("$at/found.txt", .Broken, "", home)
+        assert d.kind == .Text && d.mime == "text/plain" && d.target.is_empty()
+        // In the trash it has the place it came from, and is not unpacked.
+        let _ = folio.sys.make_dirs("$at/Trash/files")
+        let _ = folio.sys.make_dirs("$at/Trash/info")
+        let _ = folio.sys.replace_file("$at/Trash/files/b.zip", "PK")
+        let _ = folio.sys.replace_file("$at/Trash/info/b.zip.trashinfo", "[Trash Info]\nPath=/home/me/b.zip\nDeletionDate=2026-01-02T03:04:05\n")
+        let t = asked("$at/Trash/files/b.zip", .Archive, "application/zip", home, true)
+        assert t.origin == "/home/me/b.zip" && t.deleted > 0 && t.created == 0 && !t.extracts
+    } }
+}
+
+test "what is said of the selected file" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let k = folio.kit.Kit.new()
+        let d = Details.new()
+        d.show(.Some(item("/a/x.png", .Image, "image/png")), [item("/a/y.png", .Image, "image/png"), item("/a/z.txt", .Text, "text/plain")], 0)
+        // While it is read, the rows that will come keep their places.
+        assert labels(d, mut k) == "Created,Modified,Permissions,Dimensions" && d.button(k.words) == "Open"
+        assert d.wanted.try_pop() is .Some(.Describe(1)) && d.beside.len() == 1
+        assert !d.known(7, Facts {})
+        assert d.known(1, Facts { kind: .Image, mime: "image/png", title: "PNG image", modes: "rw-r--r--", wide: 1200, high: 800, app: "Viewer", apps: [folio.apps.App { id: "a", name: "A" }, folio.apps.App { id: "b", name: "Viewer", is_default: true }] })
+        assert labels(d, mut k) == "Modified,Permissions,Opens with,Dimensions" && d.button(k.words) == "Open with Viewer" && d.rows(mut k, 5000, true).len() == 4
+        assert d.rows(mut k, -1)[3].value == "1200 × 800" && d.summary(k.words, item("/a/x.png", .Image, "image/png")) == "PNG image · 0 B"
+        assert d.press(3) is .Some(.Open(3, path)) && path == "/a/x.png"
+        // It is looked at closely once the cursor rests.
+        assert d.tick(100) == REST && d.rested.is_empty() && d.tick(REST) == 0 && d.rested == "/a/x.png" && d.ahead.len() == 1
+        // Another file, and back: what is known already shows at once.
+        d.show(.Some(item("/a/y.png", .Image, "image/png")), [], 200)
+        assert d.facts.is_none() && d.held == 200 + HOLD && d.rest == 200 + REST
+        d.show(.Some(item("/a/x.png", .Image, "image/png")), [], 300)
+        assert d.facts is .Some(f) && f.wide == 1200 && !d.describing
+        // An archive is listed once it is known to be one.
+        d.show(.Some(item("/a/c.zip", .Archive, "application/zip")), [], 400)
+        d.wanted = []
+        assert d.known(d.turn, Facts { kind: .Archive, mime: "application/zip", extracts: true }) && d.wanted.try_pop() is .Some(.Names(n, path)) && n == d.turn && path == "/a/c.zip"
+        d.told(d.turn, "one\ntwo")
+        assert d.facts is .Some(f) && f.text == "one\ntwo" && d.button(k.words) == "Extract"
+        // One in the trash can be put back once it is known where it was.
+        let trashed = item("/t/c.zip", .Archive, "application/zip")
+        trashed.trash = true
+        d.show(.Some(trashed), [], 500)
+        assert labels(d, mut k) == "Deleted" && d.button(k.words) == "Restore" && d.press(3).is_none()
+        assert d.known(d.turn, Facts { kind: .Archive, mime: "application/zip", origin: "/home/me/c.zip", deleted: 5 })
+        assert labels(d, mut k) == "Original location,Deleted" && d.press(3) is .Some(.Do(3, .Restore(paths))) && paths == ["/t/c.zip"]
+        // What a plugin lists has its own rows, and nothing is read.
+        d.wanted = []
+        let own = item("plugin:x/1", .Other, "")
+        own.own = .Some(folio.listing.Item { name: "Server", path: "plugin:x/1", icon: "server", subtitle: "Up", details: [("Address", "10.0.0.1")] })
+        d.show(.Some(own.clone()), [], 600)
+        assert labels(d, mut k) == "Address" && d.summary(k.words, own) == "Up" && !(d.wanted.try_pop() is .Some(.Describe(_)))
+        d.show(.None, [], 700)
+        assert d.rows(mut k, -1).is_empty() && d.button(k.words).is_empty() && d.keys.is_empty()
+    } }
+}

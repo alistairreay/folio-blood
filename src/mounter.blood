@@ -51,6 +51,9 @@ pub fn server_address(text: str) -> (str, folio.words.Said) {
     ("${u.scheme}://$user$host$port${if u.path.is_empty() { "/" } else { folio.text.encode(u.path) }}", folio.words.nothing())
 }
 
+/// What a server is called while it is connected to: its name in the address.
+pub fn host(url: str) -> str { url_of(url).host }
+
 /// The folders on a path, from the server's top. ".." goes no higher than that, as GVfs reads it;
 /// or an address could lead to a folder of this machine.
 priv fn steps(path: str) -> Vec<str> {
@@ -346,6 +349,7 @@ test "typed addresses of servers are told from paths" {
         ("webdav://10.0.0.5:8080", "dav://10.0.0.5:8080/"), ("sftp://[fe80::1]:22/x", "sftp://[fe80::1]:22/x"),
     ] { let (a, why) = server_address(typed); assert a == address && why.is_empty() }
     for typed in ["~/Work", "/etc", "Work/folio", "file:///etc", "http://example.com", "sftp://", "smb:/nas", "\\\\", ""] { let (a, why) = server_address(typed); assert a.is_empty() && why.is_empty() }
+    assert host("sftp://me@NAS:2222/srv") == "nas" && host("sftp://[fe80::1]:22/x") == "fe80::1"
     for typed in ["nfs://nas", "nfs://nas/", "sftp://me:secret@nas/"] { let (a, why) = server_address(typed); assert a.is_empty() && !why.is_empty() }
 }
 

@@ -1,0 +1,197 @@
+/// `folio --bench SECONDS PATH` scrolls a folder by itself and writes down what that takes, on
+/// machines where nothing else can measure it: how many pictures the screen showed and missed, the
+/// processor's time for each, and what each asked of the graphics processor and of memory.
+///
+/// It goes through the same loop as everything else. Every view is scrolled down and up for that
+/// long, at a steady speed and then with flicks, first drawn in software, then by the graphics
+/// processor.
+namespace folio.bench
+
+/// Interface pixels a second.
+priv const SPEED: f64 = 1500.0
+/// A flick is this many frames of a finger that moves by so many pixels in each.
+priv const PULLS: u32 = 6
+priv const PULL: f64 = 40.0
+/// How long pictures of files may delay the start, and how long a frame may take before this gives
+/// up, in ms.
+priv const PATIENCE: i64 = 3000
+priv const WARM: u32 = 4
+
+@derive(Copy)
+struct Run { hard: bool, mode: folio.pane.Mode, flicks: bool }
+
+/// Everything that is counted, since the program began; times in microseconds.
+@derive(Copy)
+struct Count { frames: u64 = 0, missed: u64 = 0, own: u64 = 0, all: u64 = 0, draws: u64 = 0, sent: u64 = 0, painted: u64 = 0, moved: u64 = 0 }
+
+pub struct Bench {
+    each: i64,
+    runs: Vec<Run> = [],
+    /// When the view was set up, and when it began to scroll; 0 before that.
+    ready: i64 = 0,
+    began: i64 = 0,
+    first: Count = Count {},
+    last: Count = Count {},
+    last_at: i64 = 0,
+    /// The processor's time for each frame, and the most that was sent and painted for one.
+    costs: Vec<u64> = [],
+    most_sent: u64 = 0,
+    most_painted: u64 = 0,
+    pulls: u32 = 0,
+    /// Frames that were shown before the count began.
+    warm: u32 = 0,
+    told: bool = false,
+}
+
+/// Runs of so many seconds. `renderer` leaves out the other one.
+pub fn new(seconds: i64, renderer: str) -> Bench {
+    let b = Bench { each: seconds * 1000 }
+    for hard in [false, true] {
+        if renderer == (if hard { "software" } else { "gpu" }) { continue }
+        for mode in [folio.pane.Mode.Columns, folio.pane.Mode.List, folio.pane.Mode.Grid] { for flicks in [false, true] { b.runs.push(Run { hard, mode, flicks }) } }
+    }
+    b
+}
+
+/// The compositor's socket, for who comes from another machine and has no variable that names it.
+pub fn display(runtime: str) -> str needs { folio.sys.Sys } {
+    for n in folio.sys.names(runtime) { if n.starts_with("wayland-") && !n.ends_with(".lock") { return n.clone() } }
+    ""
+}
+
+priv fn say(line: str) needs { folio.sys.Sys } { let _ = folio.sys.write_all(1, "$line\n") }
+
+/// Goes on with it, each time the loop comes round. Answers whether all is done.
+pub fn Bench.step(mut b: Bench, mut a: folio.app.App) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    if a.wins.is_empty() || b.runs.is_empty() { return true }
+    if !a.wins[0].shown { return false }
+    let now = a.desk.now
+    let r = b.runs[0]
+    if b.ready == 0 { return !b.prepare(mut a, r, now) }
+    let c = count(a)
+    if b.began == 0 {
+        let s = a.wins[0].front.halves[0].pane.here.scroll
+        if now - b.ready < PATIENCE && (s.most == 0.0 || c.frames == b.first.frames || a.wins[0].dirty) { return false }
+        if s.most == 0.0 { say("There is nothing to scroll in this folder."); return true }
+        if !b.told { b.told = true; heading(a, b.each / 1000) }
+        // What the last view took may go, so that the most is this one's.
+        let fd = folio.sys.open("/proc/self/clear_refs", 1)
+        if fd >= 0 { let _ = folio.sys.write_all(fd, "5"); let _ = folio.sys.Sys.close(fd) }
+        b.began = now
+        b.last_at = now
+        b.first = c
+        b.last = c
+    }
+    if c.frames != b.last.frames {
+        // Until every buffer showed this view once, frames cost more. That is not what scrolling costs.
+        if b.warm < WARM { b.warm += 1; b.first = c } else {
+            b.costs.push((c.own - b.last.own) / (c.frames - b.last.frames))
+            b.most_sent = std.num.max(b.most_sent, c.sent - b.last.sent)
+            b.most_painted = std.num.max(b.most_painted, c.painted - b.last.painted)
+        }
+        b.last = c
+        b.last_at = now
+        if r.flicks { b.flick(mut a, now) }
+    } else if now - b.last_at > PATIENCE { say("The compositor asks for no pictures. Is the screen on, and the window in sight?"); return true }
+    if now - b.began >= b.each {
+        b.report(a, r)
+        let _ = b.runs.try_remove(0)
+        b.ready = 0
+        b.began = 0
+        return b.runs.is_empty()
+    }
+    a.wins[0].dirty = true
+    if !r.flicks {
+        // Down for one half of the time and up for the other, sooner where the folder ends sooner.
+        let seen = a.wins[0].window.seen_at() - b.began.to_f64()
+        let most = std.num.min(a.wins[0].front.halves[0].pane.here.scroll.most, SPEED * b.each.to_f64() / 2000.0)
+        let way = std.num.max(seen, 0.0) * SPEED / 1000.0
+        let turns = (way / most).floor()
+        let on = way - turns * most
+        a.wins[0].front.halves[0].pane.here.scroll.jump(if turns.to_u64() % 2 == 0 { on } else { most - on })
+        a.wins[0].front.halves[0].pane.here.bar_until = now + 900
+    }
+    false
+}
+
+/// Has the next view drawn. False when there is none.
+priv fn Bench.prepare(mut b: Bench, mut a: folio.app.App, r: Run, now: i64) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    if r.hard && !a.wins[0].window.is_hard() {
+        let why = a.wins[0].window.use_gpu(mut a.gpu)
+        if !why.is_empty() { say("gpu      can't be used: $why"); return false }
+        if a.gpu is .Some(g) { say("OpenGL: ${g.name()}") }
+    }
+    a.wins[0].front.halves[0].pane.set_mode(mut a.desk, r.mode)
+    a.wins[0].front.halves[0].pane.here.scroll.jump(0.0)
+    a.wins[0].front.touch()
+    a.wins[0].dirty = true
+    b.first = count(a)
+    b.ready = now
+    b.pulls = 0
+    b.warm = 0
+    true
+}
+
+/// One more frame of a finger, which lets go in the end; then the list goes on by itself.
+priv fn Bench.flick(mut b: Bench, mut a: folio.app.App, now: i64) needs { folio.sys.Sys } {
+    let at = (now & 0xffff_ffff).to_u32()
+    let seen = a.wins[0].window.seen_at()
+    let up = (now - b.began) * 2 > b.each
+    if a.wins[0].front.halves[0].pane.here.scroll.is_moving() { return }
+    if b.pulls < PULLS { b.pulls += 1; a.wins[0].front.halves[0].pane.here.scroll.drag(if up { 0.0 - PULL } else { PULL }, at) }
+    else { b.pulls = 0; a.wins[0].front.halves[0].pane.here.scroll.let_go(at, seen) }
+}
+
+priv fn count(a: folio.app.App) -> Count needs { folio.sys.Sys } {
+    let w = a.wins[0].window
+    let c = Count { frames: w.frames, missed: w.missed, painted: w.painted, moved: w.moved, own: folio.sys.spent(false), all: folio.sys.spent(true) }
+    if a.gpu is .Some(g) { c.draws = g.draws; c.sent = g.sent }
+    c
+}
+
+priv fn Bench.report(mut b: Bench, a: folio.app.App, r: Run) needs { folio.sys.Sys } {
+    let (from, to) = (b.first, b.last)
+    let n = std.num.max(to.frames - from.frames, 1)
+    let costs = std.mem.replace(mut b.costs, [])
+    if costs.is_empty() { costs.push(0) }
+    costs.sort()
+    let sum: u64 = 0
+    for c in costs { sum += c }
+    let last = costs.len() - 1
+    row([
+        if a.wins[0].window.is_hard() { "gpu" } else { "software" }, r.mode.name(), if r.flicks { "flicks" } else { "steady" }, "$n", "${to.missed - from.missed}",
+        tenths(sum, 1000 * costs.len()), tenths(costs[last * 95 / 100], 1000), tenths(costs[last], 1000), tenths(to.all - from.all, 1000 * n),
+        tenths(to.draws - from.draws, n), tenths(to.sent - from.sent, 1024 * n), tenths(b.most_sent, 1024),
+        tenths(to.painted - from.painted, 1000 * n), tenths(b.most_painted, 1000), tenths(to.moved - from.moved, 1000 * n), tenths(peak(), 1024),
+    ])
+    b.most_sent = 0
+    b.most_painted = 0
+}
+priv fn heading(a: folio.app.App, seconds: i64) needs { folio.sys.Sys } {
+    let s = a.wins[0].front.scene
+    say("folio ${folio.VERSION}: ${s.w} by ${s.h} pixels, scale ${s.scale}, ${a.wins[0].front.halves[0].pane.here.folder.count()} files, $seconds s for each line")
+    say("cpu: the processor's ms for a frame, on average, for all but 5 of 100, at most, and with all threads.")
+    say("draws: calls to draw. sent: KB for the graphics processor, on average and at most. painted, moved: 1000 pixels in software.")
+    row(["renderer", "view", "scroll", "frames", "missed", "cpu", "95%", "worst", "threads", "draws", "sent", "most", "painted", "most", "moved", "peak MB"])
+}
+priv const WIDTHS: [u64; 16] = [8, 7, 6, 6, 6, 6, 6, 6, 7, 6, 7, 7, 7, 7, 7, 7]
+/// The first few are words and begin at the left; numbers end at the right.
+priv fn row(cells: Vec<str>) needs { folio.sys.Sys } {
+    let line = ""
+    for i in 0..cells.len() {
+        let gap = ""
+        while gap.len() + cells[i].len() < WIDTHS[i] { gap.push(" ") }
+        line = if i < 3 { "$line${cells[i]}$gap " } else { "$line$gap${cells[i]} " }
+    }
+    say(line)
+}
+/// So many units, with one digit behind the point.
+priv fn tenths(v: u64, unit: u64) -> str { let t = (v * 10 + unit / 2) / unit; "${t / 10}.${t % 10}" }
+/// The most memory the program had at once, in KB.
+priv fn peak() -> u64 needs { folio.sys.Sys } {
+    let kb: u64 = 0
+    for l in folio.sys.read_text("/proc/self/status").split("\n") {
+        if l.starts_with("VmHWM:") { for c in std.bytes.of_str(l) { if c >= 48 && c < 58 { kb = kb * 10 + (c - 48).to_u64() } } }
+    }
+    kb
+}

@@ -1,0 +1,218 @@
+/// The large previews of files, as the panes see them. Each runs as a program of its own, `folio
+/// preview`, so that a film or a PDF that brings a decoder down takes only the preview along, and
+/// all its memory goes when it closes. `folio.preview` says what the two write to each other.
+namespace folio.follow
+
+/// One pane's preview.
+struct Preview {
+    /// The pane, by its `id`.
+    pane: u64,
+    child: folio.child.Child,
+    /// The file it was told last, or told about.
+    path: str,
+    folders_first: bool,
+    /// It was told to close, which is no crash.
+    closing: bool = false,
+    /// What came from it without the end of its line.
+    rest: std.bytes.Bytes = std.bytes.Bytes.new(),
+    lines: Vec<str> = [],
+    /// Its last word when it ended by itself: how.
+    ended: Option<i32> = .None,
+}
+
+pub struct Previews {
+    priv list: Vec<Preview> = [],
+    /// This program, which is the preview's too.
+    priv program: str = "",
+    /// Who draws, if that was said.
+    pub renderer: str = "",
+}
+pub fn Previews.new() -> Previews needs { folio.sys.Sys } { Previews { program: folio.sys.read_link("/proc/self/exe") } }
+
+priv fn Previews.of(a: Previews, pane: u64) -> Option<u64> { a.list.find_index { p => p.pane == pane } }
+pub fn Previews.runs(a: Previews, pane: u64) -> bool { a.of(pane).is_some() }
+
+/// Shows the file with the cursor large, or closes the preview the pane has.
+pub fn Previews.toggle(mut a: Previews, p: folio.pane.Pane) needs { folio.sys.Sys } {
+    if a.runs(p.id) { a.close(p.id); return }
+    let path = selected(p)
+    if path.is_empty() { return }
+    let f = p.here.folder
+    let argv: Vec<str> = [a.program.clone(), "preview", "--follow", "--sort", f.sort.name()]
+    if f.folders_first { argv.push("--folders-first") }
+    if f.hidden { argv.push("--hidden") }
+    if !a.renderer.is_empty() { argv.push("--renderer"); argv.push(a.renderer.clone()) }
+    argv.push("--")
+    argv.push(path.clone())
+    let plan = folio.child.plan(move argv)
+    plan.input = true
+    plan.out = .Pipe
+    plan.err = .Same
+    let .Ok(child) = folio.child.start(plan) else { return }
+    // One that hangs must not hold the window up.
+    folio.sys.set_blocking(child.input, false)
+    a.list.push(Preview { pane: p.id, child, path, folders_first: f.folders_first })
+}
+
+/// Closes a pane's preview, if it has one: the pane is gone, or the drive it shows is let go.
+pub fn Previews.close(mut a: Previews, pane: u64) needs { folio.sys.Sys } {
+    if a.of(pane) is .Some(i) { a.list[i].closing = true; let _ = folio.sys.Sys.kill(a.list[i].child.pid, TERM) }
+}
+priv const TERM: i32 = 15
+
+/// The program ends, and the previews before it. They get a second.
+pub fn Previews.quit(mut a: Previews) needs { folio.sys.Sys } {
+    for p in a.list { let _ = folio.sys.Sys.kill(p.child.pid, TERM) }
+    let until = folio.sys.now_ms() + 1000
+    for p in mut a.list { while p.child.out >= 0 && folio.sys.wait(p.child.out, until - folio.sys.now_ms()) { p.read() } }
+}
+
+/// What can be read when a preview said something: call `hear` then.
+pub fn Previews.fds(a: Previews) -> Vec<i32> { let out: Vec<i32> = []; for p in a.list { if p.child.out >= 0 { out.push(p.child.out) } }; out }
+pub fn Previews.hear(mut a: Previews) needs { folio.sys.Sys } { for p in mut a.list { if p.child.out >= 0 && folio.sys.wait(p.child.out, 0) { p.read() } } }
+
+priv fn Preview.read(mut p: Preview) needs { folio.sys.Sys } {
+    let open = folio.child.drain(mut p.child.out, mut p.rest)
+    let all = std.mem.replace(mut p.rest, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(all.view_of(), at, all.len(), '\n')
+        if end == all.len() { break }
+        p.lines.push(std.text.from_utf8_lossy(all.view_of()[at..end]))
+        at = end + 1
+    }
+    p.rest.push_bytes(all.view_of()[at..])
+    // It closes its output by ending.
+    if !open { p.ended = p.child.ended(true); p.child.close_input() }
+}
+
+/// Does what a pane's preview asked for, and tells it what is selected there by now. For every
+/// pane, whenever something may have changed; it costs nothing while there is no preview.
+/// Answers whether the pane changed.
+pub fn Previews.tend(mut a: Previews, mut p: folio.pane.Pane) -> bool needs { folio.sys.Sys } {
+    let .Some(i) = a.of(p.id) else { return false }
+    let changed = false
+    for line in std.mem.replace(mut a.list[i].lines, []) {
+        changed = true
+        if line.starts_with("step ") {
+            step(mut p, if line == "step -1" { -1 } else { 1 })
+            // The new item, or none past the first and the last, comes before the word that arrows
+            // count again.
+            a.list[i].tell(selected(p))
+            a.list[i].write("stepped")
+            continue
+        }
+        a.list[i].path = line.clone()
+        // One in a folder that is opened in place is a row too, so that up and down go on from there.
+        let row = if folio.text.inside(line, p.path()) { p.here.folder.row_of(line) } else { -1 }
+        if row >= 0 { p.select(row, false) }
+    }
+    if a.list[i].ended is .Some(code) {
+        // A signal ended it that wasn't sent from here.
+        if code >= 256 && !a.list[i].closing { p.say(folio.words.said("The preview closed unexpectedly on %1.", [folio.text.name_of(a.list[i].path)])); changed = true }
+        let _ = a.list.try_remove(i)
+        return changed
+    }
+    a.list[i].tell(selected(p))
+    if p.here.folder.folders_first != a.list[i].folders_first {
+        a.list[i].folders_first = p.here.folder.folders_first
+        a.list[i].write(if a.list[i].folders_first { "folders-first 1" } else { "folders-first 0" })
+    }
+    changed
+}
+
+/// The file with the cursor. What a plugin lists isn't one, and while another folder is on its way
+/// the cursor is nowhere yet.
+priv fn selected(p: folio.pane.Pane) -> str {
+    let f = p.here.folder
+    if f.cursor < 0 || f.cursor.to_u64() >= f.count() || !p.is_settled() || f.item(f.cursor.to_u64()).is_some() { "" } else { f.current() }
+}
+/// The row above or below, as the arrow keys go: in a grid, a line of tiles.
+priv fn step(mut p: folio.pane.Pane, by: i64) {
+    if p.here.folder.count() > 0 && p.here.folder.step(by * p.grid.columns, .Select) { p.moved() }
+}
+
+/// The preview shows another file, if it doesn't already.
+priv fn Preview.tell(mut p: Preview, path: str) needs { folio.sys.Sys } {
+    // It would take one with a line's end in its name for two.
+    if path.is_empty() || path == p.path || path.contains("\n") { return }
+    if p.write(path) { p.path = path.clone() }
+}
+/// A line is written whole or not at all: they are shorter than what a pipe takes at once.
+priv fn Preview.write(p: Preview, line: str) -> bool needs { folio.sys.Sys } { p.child.input >= 0 && folio.sys.Sys.write(p.child.input, "$line\n") > 0 }
+
+// ---- tests
+
+/// Reads the folder a pane is to show, as the window's threads would.
+priv fn settle(mut p: folio.pane.Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    let job = folio.work.Job.new()
+    let types = folio.mime.Types.load([])
+    for w in std.mem.replace(mut p.here.folder.wanted, []) {
+        if w is .Ask(tag, ask) { if ask is .Read(want) {
+            let l = folio.listing.read(want, job)
+            l.tell(types, want.filter)
+            l.sort(want.sort, want.folders_first, folio.order.Order.of(want.language))
+            p.here.folder.done(tag, .Listed(move l), true, d.now, mut d.cache)
+        } }
+    }
+    p.here.folder.news = []
+    p.arrived()
+    job.release()
+}
+/// Waits until a preview has said something, or a file has some text.
+priv fn wait_for(mut a: Previews) needs { folio.sys.Sys } { for fd in a.fds() { let _ = folio.sys.wait(fd, 5000) }; a.hear() }
+priv fn has(path: str, text: str) -> bool needs { folio.sys.Sys } {
+    for _ in 0..500 { if folio.sys.read_text(path) == text { return true }; let _ = folio.sys.wait(-1, 10) }
+    false
+}
+
+test "the preview and its pane go together" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-follow")?
+        let at = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let _ = folio.sys.make_dirs("$at/files")
+        for name in ["a.txt", "b.txt", "c.txt"] { let _ = folio.sys.replace_file("$at/files/$name", name) }
+        // One that notes what it is told, and says what its file tells it to.
+        let _ = folio.sys.replace_file("$at/preview", "#!/bin/sh\nfor a; do echo \"$$a\"; done > $at/args\nwhile read -r line; do echo \"$$line\" >> $at/heard; case \"$$line\" in *b.txt) echo 'step 1' ;; stepped) cat $at/say ;; esac; done\n", 0o755)
+        let _ = folio.sys.replace_file("$at/say", "$at/files/a.txt\n")
+        let d = folio.desk.Desk.new(at)
+        let p = folio.pane.Pane.new(mut d)
+        p.mode = .List
+        p.navigate(mut d, "$at/files")
+        let a = Previews { program: "$at/preview" }
+        // Nothing is selected before the folder is read.
+        a.toggle(p)
+        assert !a.runs(p.id)
+        settle(mut p, mut d)
+        a.toggle(p)
+        assert a.runs(p.id) && a.fds().len() == 1 && !a.tend(mut p)
+        assert has("$at/args", "preview\n--follow\n--sort\nname\n--\n$at/files/a.txt\n")
+        // The cursor moves: told once. The preview's arrow moves it on, and that is told before "stepped".
+        p.select(1, false)
+        assert !a.tend(mut p) && !a.tend(mut p)
+        wait_for(mut a)
+        assert a.tend(mut p) && p.here.folder.cursor == 2
+        assert has("$at/heard", "$at/files/b.txt\n$at/files/c.txt\nstepped\n")
+        // What the preview shows is selected here, and isn't told back.
+        wait_for(mut a)
+        assert a.tend(mut p) && p.here.folder.current() == "$at/files/a.txt" && !a.tend(mut p)
+        p.here.folder.folders_first = !p.here.folder.folders_first
+        let first = if p.here.folder.folders_first { "1" } else { "0" }
+        assert !a.tend(mut p) && !a.tend(mut p) && has("$at/heard", "$at/files/b.txt\n$at/files/c.txt\nstepped\nfolders-first $first\n")
+        // Closed from here it says nothing.
+        a.toggle(p)
+        wait_for(mut a)
+        let _ = a.tend(mut p)
+        assert !a.runs(p.id) && a.fds().is_empty() && p.message.is_empty()
+        // Closed by itself neither, but a crash is told with the file it was at.
+        for (how, said) in [("exit 0", false), ("kill -SEGV $$$$", true)] {
+            let _ = folio.sys.replace_file("$at/preview", "#!/bin/sh\n$how\n", 0o755)
+            a.toggle(p)
+            wait_for(mut a)
+            let _ = a.tend(mut p)
+            assert !a.runs(p.id) && !p.message.is_empty() == said
+        }
+        assert p.message.key == "The preview closed unexpectedly on %1." && p.message.args == ["a.txt"]
+    } }
+}

@@ -18,6 +18,8 @@ pub struct Win {
     pub dirty: bool = true,
     held: Option<Held> = .None,
     title: str = "",
+    /// The half that had the keyboard when the title was made.
+    half: u64 = 0,
     /// What each half showed when it was last looked at.
     places: Vec<str> = ["", ""],
     pub closing: bool = false,
@@ -50,6 +52,10 @@ pub struct App {
     /// Pictures that are to be made; the last ones asked for are the first.
     pictures: Vec<folio.kit.Missing> = [],
     making: u64 = 0,
+    /// When those that have to wait are looked at again.
+    later: i64 = 0,
+    /// Work under way that writes to other machines.
+    far: Vec<u64> = [],
     /// When lists are drawn again with the pictures that came.
     fresh: i64 = 0,
     /// Folders that are watched, by the numbers of their watches.
@@ -85,6 +91,11 @@ pub struct App {
     pub mounter: folio.mounter.Mounter = folio.mounter.Mounter.new(),
     pub notes: folio.notify.Desktop = folio.notify.Desktop.new(),
     pub plugins: Option<folio.plugins.Plugins> = .None,
+    // Files that are looked at closely: what is being read about them, large pictures that are being
+    // made, and the previews of the panes.
+    readings: Vec<Reading> = [],
+    large: Vec<(u64, str)> = [],
+    pub previews: folio.follow.Previews,
     /// Files that are dragged over one of the windows.
     pub drag: folio.drag.Drag = folio.drag.Drag.new(),
     pub service: Service = .None,
@@ -98,9 +109,10 @@ pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, mo
     desk.settings = folio.settings.Settings.new(session.home)
     desk.settings.refresh()
     desk.data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "${session.home}/.local/share"
+    desk.machines = folio.mounter.root()
     let home = folio.ops.Home { trash: folio.ops.home_trash(desk.data) }
     desk.trashes = .Some(home.clone())
-    let a = App { desk, looks, session: session.clone(), places, drives: folio.drives.Drives.new(session.home), eyes: folio.sys.inotify(), history: folio.ops.History.new(home), apps: folio.apps.Apps.new("en") }
+    let a = App { desk, looks, session: session.clone(), places, drives: folio.drives.Drives.new(session.home), eyes: folio.sys.inotify(), history: folio.ops.History.new(home), apps: folio.apps.Apps.new("en"), previews: folio.follow.Previews.new() }
     a.kit.home = session.home.clone()
     a
 }
@@ -149,15 +161,17 @@ fn App.open_as(mut a: App, move o: Opening) -> bool needs { folio.sys.Sys } {
     a.rows = true
     true
 }
-priv fn App.show_in(mut a: App, mut f: folio.front.Front, path: str, within: bool) needs { folio.sys.Sys } {
-    if path.is_empty() || folio.folder.is_view(path) || !within && folio.sys.is_dir(path) {
-        let to = if path.is_empty() { a.desk.home.clone() } else { path.clone() }
+fn App.show_in(mut a: App, mut f: folio.front.Front, path: str, within: bool) needs { folio.sys.Sys } {
+    let view = folio.folder.is_view(path)
+    // A window has to show something, so it is home when what it was opened for isn't there.
+    let there = view || folio.sys.exists(if within { folio.text.parent_of(path) } else { path.clone() })
+    if !there || view || !within && folio.sys.is_dir(path) {
+        let to = if there { path.clone() } else { a.desk.home.clone() }
         f.halves[0].pane.begin_at(to)
         f.halves[0].pane.navigate(mut a.desk, to)
         return
     }
     if folio.text.name_of(path).starts_with(".") { f.halves[0].pane.set_hidden(mut a.desk, true) }
-    f.halves[0].pane.begin_at(folio.text.parent_of(path))
     f.halves[0].pane.show(mut a.desk, path)
 }
 
@@ -184,6 +198,7 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
         })
     }
     if a.plugins is .Some(p) {
+        a.desk.mounts.append_move(p.machines(a.mounter))
         for s in p.sections {
             for r in s.rows {
                 let root = r.root(a.mounter)
@@ -197,7 +212,15 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
             if !m.icon.is_empty() { rows[i].icon = m.icon.clone() }
         } } }
     }
-    for i in 0..a.wins.len() { a.wins[i].front.side.rows = rows.clone(); a.wins[i].front.touch(); a.wins[i].dirty = true }
+    for i in 0..a.wins.len() {
+        a.wins[i].front.side.rows = rows.clone()
+        // Rows that went from under the keyboard leave it on the last one.
+        a.wins[i].front.side.cursor = std.num.clamp(a.wins[i].front.side.cursor, 0, std.num.max(rows.len().to_i64() - 1, 0))
+        a.wins[i].front.touch()
+        a.wins[i].dirty = true
+        // Drives and languages have names that are in the title.
+        a.entitle(i)
+    }
 }
 
 // ---- drawing
@@ -205,8 +228,9 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
 /// Whether a window is about to draw.
 pub fn Win.draws(w: Win) -> bool { w.shown && w.dirty && w.window.room() }
 
-priv fn Win.show(mut w: Win, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
-    w.window.present(w.front.scene, mut ink, mut gpu, w.wide, w.high, w.dirty)
+priv fn Win.show(mut w: Win, round: bool, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+    w.window.round = round
+    w.window.present(mut w.front.scene, mut ink, mut gpu, w.wide, w.high, w.dirty)
     if w.window.is_late(gpu) { w.dirty = true }
 }
 
@@ -220,7 +244,7 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     // What the pointer or files are held over may have moved, or be something else.
     if folio.hand.look_again(mut a.wins[i].front, a.wins[i].hand) { a.wins[i].dirty = true }
     if a.drag.window == a.wins[i].id { a.aim(i) }
-    a.wins[i].show(mut a.kit.ink, mut a.gpu)
+    a.wins[i].show(a.kit.theme.radius > 0.0, mut a.kit.ink, mut a.gpu)
     let typing: Option<(i32, i32, i32, i32)> = if a.wins[i].front.caret() is .Some(b) { .Some((b.x.to_i32(), b.y.to_i32(), b.w.to_i32(), b.h.to_i32())) } else { .None }
     if typing != a.wins[i].typing || typing.is_some() && !a.wins[i].window.takes_input() {
         a.wins[i].window.take_input(typing.is_some(), typing ?? (0, 0, 0, 0))
@@ -290,11 +314,12 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
     match e {
         .Motion { x, y } => {
             folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand)
-            a.wins[i].front.top_motion(mut a.kit, x, y, whole)
+            a.wins[i].front.top_motion(mut a.kit, x, y, a.desk.now)
             a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
         },
         .Button { button, down, x, y } => {
-            if button != folio.wayland.LEFT && button != folio.wayland.RIGHT { return true }
+            // Other buttons only close a menu, by a press beside it.
+            if button != folio.wayland.LEFT && !(down && a.wins[i].front.top_aside(x, y)) { return true }
             if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
             a.wins[i].front.top_release(x, y)
         },
@@ -316,7 +341,7 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             // A finger scrolls what is too long, and else points.
             if a.wins[i].front.pop.menu.is_none() { a.wins[i].front.pop.wheel(a.wins[i].touched - y, 0, at, 0.0) }
             a.wins[i].touched = y
-            a.wins[i].front.top_motion(mut a.kit, x, y, whole)
+            a.wins[i].front.top_motion(mut a.kit, x, y, a.desk.now)
         },
         .TouchUp { id, at } => if id == a.wins[i].finger {
             a.wins[i].finger = -1
@@ -337,6 +362,7 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
     true
 }
 priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { folio.sys.Sys } {
+    if folio.keys.is_modifier(stroke.sym) { return }
     let whole = a.whole(i)
     a.wins[i].front.keyboard = true
     a.wins[i].front.pop.key(mut a.kit, mut a.desk, stroke, whole, a.wins[i].window.mouse)
@@ -345,9 +371,9 @@ priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { f
 priv fn App.button(mut a: App, i: u64, button: u32, down: bool, x: f64, y: f64) needs { folio.sys.Sys } {
     match button {
         folio.wayland.LEFT => if down { folio.hand.press(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y) } else { folio.hand.release(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk) },
-        folio.wayland.RIGHT => if down { folio.hand.menu(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y) },
-        folio.wayland.BACK => if down { let n = a.wins[i].front.active; a.wins[i].front.halves[n].pane.back(mut a.desk) },
-        folio.wayland.FORWARD => if down { let n = a.wins[i].front.active; a.wins[i].front.halves[n].pane.forward(mut a.desk) },
+        folio.wayland.RIGHT => folio.hand.right(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, down),
+        folio.wayland.BACK => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, true) },
+        folio.wayland.FORWARD => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, false) },
         _ => {},
     }
 }
@@ -378,6 +404,7 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
                 for t in 0..a.wins[i].front.halves[h].pane.trail.len() { collect(mut a.desk, mut a.wins[i].front.halves[h].pane.trail[t]) }
             }
         }
+        a.look_closely(mut j)
         a.settle(mut j)
         a.settle_dialogs()
         if a.desk.wants.is_empty() { break }
@@ -390,12 +417,11 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
 }
 priv fn collect(mut d: folio.desk.Desk, mut c: folio.pane.Column) { if c.folder.wanted.is_empty() { return }; let all = std.mem.replace(mut c.folder.wanted, []); for w in move all { d.wants.push(.Work(c.number, move w)) } }
 
-/// Folders come first in all panes or in none. Another Folio, such as a file chooser, may have
-/// changed that.
+/// A folder has one order in all panes, and folders come first in all or in none. Another Folio,
+/// such as a file chooser, may have changed that.
 pub fn App.same_order(mut a: App) needs { folio.sys.Sys } {
-    let on = a.desk.settings.folders_first()
     for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() {
-        if a.wins[i].front.halves[h].pane.here.folder.folders_first != on { a.wins[i].front.halves[h].pane.resort(mut a.desk); a.wins[i].dirty = true }
+        if a.wins[i].front.halves[h].pane.resort(mut a.desk) { a.wins[i].front.touch(); a.wins[i].dirty = true }
     } }
 }
 /// Takes note of what a pane's folders say, and of where it went.
@@ -408,6 +434,7 @@ priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
             .Closed(said) => a.wins[i].front.halves[h].pane.say(said),
         }
     }
+    if h == a.wins[i].front.active && h != a.wins[i].half { a.entitle(i) }
     let path = a.wins[i].front.halves[h].pane.path()
     if path == a.wins[i].places[h] { return }
     a.wins[i].places[h] = path.clone()
@@ -415,10 +442,18 @@ priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
     a.same_order()
     folio.hand.moved_on(mut a.wins[i].front, h)
     a.wins[i].front.touch()
-    if h == a.wins[i].front.active {
-        let title = if a.wins[i].front.ask.request.title.is_empty() { a.desk.title(a.kit.words, path) } else { a.wins[i].front.ask.request.title.clone() }
-        if title != a.wins[i].title { a.wins[i].title = title.clone(); a.wins[i].window.title(title) }
-    }
+    // A new folder was to be made in the one that was left.
+    let asks = if a.wins[i].front.pop.dialog is .Some(d) { d.subject is .NewFolder(_) && d.half == h.to_i64() } else { false }
+    if asks { a.wins[i].front.pop.close() }
+    if h == a.wins[i].front.active { a.entitle(i) }
+}
+/// A window is named after the folder in it, that of the half used last, or as the program asked that wants files.
+priv fn App.entitle(mut a: App, i: u64) {
+    let h = a.wins[i].front.active
+    a.wins[i].half = h
+    let asked = a.wins[i].front.ask.request.title
+    let title = if asked.is_empty() { a.desk.title(a.kit.words, a.wins[i].front.halves[h].pane.path()) } else { asked.clone() }
+    if title != a.wins[i].title { a.wins[i].title = title.clone(); a.wins[i].window.title(title) }
 }
 
 priv fn App.grant(mut a: App, mut j: folio.jobs.Jobs, move w: folio.desk.Want) needs { folio.sys.Sys, std.sys.Env, std.sys.Threads } {
@@ -447,12 +482,20 @@ pub fn App.deliver(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys } {
         match move answer {
             .Pictured(key, image) => {
                 a.making -= 1
+                if a.large.find_index({ l => l.0 == ticket }) is .Some(n) {
+                    let _ = a.large.try_remove(n)
+                    // One that was stopped is not one that can't be had.
+                    if !a.is_wanted(key) && image.is_empty() { a.kit.unasked(key); continue }
+                }
+                for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() { if a.wins[i].front.halves[h].details.came(key) { a.wins[i].dirty = true } } }
                 if !image.is_empty() && a.fresh == 0 { a.fresh = a.desk.now + SOON }
                 a.kit.pictured(key, move image)
             },
             .Drove(answer) => { a.drives.done(move answer); a.written(ticket) },
-            .Filed(answer) => a.filed(ticket, move answer),
+            .Filed(answer) => { a.far.retain({ t => t != ticket }); a.filed(ticket, move answer) },
             .Plugged(answer) => if std.mem.take(mut a.plugins) is .Some(p) { let p = p; p.done(move answer); a.plugins = .Some(p) },
+            .Described(f) => a.read_of(ticket, move f),
+            .Named(names) => a.names_of(ticket, names),
             .Forgot(ok) => a.forgot(ok),
             .Landed(pane, to) => a.landed(pane, to),
             answer => {
@@ -477,14 +520,27 @@ priv const SOON: i64 = 80
 /// How many are made at a time, and how many may wait.
 priv const AT_ONCE: u64 = 2
 priv const LINE: u64 = 300
+/// GVfs has only one hand for each file on another machine: whoever writes it can't go on once
+/// someone looks into it, and a copy that was under way fails. So what is written now, or was a
+/// moment ago, isn't looked into.
+priv const DRY: i64 = 5000
 priv fn App.make_pictures(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.sys.Threads } {
+    a.later = 0
     // What was asked for long ago is likely out of sight.
     while a.pictures.len() > LINE { if a.pictures.try_remove(0) is .Some(m) { a.kit.unasked(m.key) } }
-    while a.making < AT_ONCE {
-        let .Some(m) = a.pictures.try_pop() else { break }
+    let next = a.pictures.len()
+    while a.making < AT_ONCE && next > 0 {
+        next -= 1
+        if a.desk.is_far(a.pictures[next].path) {
+            let age = a.desk.today - a.pictures[next].modified
+            if age.abs() < DRY { a.later = folio.front.soon(a.later, a.desk.now + DRY - std.num.max(age, 0)) }
+            if !a.far.is_empty() || age.abs() < DRY { continue }
+        }
+        let .Some(m) = a.pictures.try_remove(next) else { break }
         a.making += 1
         let page: Option<folio.jobs.Paper> = if m.page { .Some(folio.jobs.Paper { ground: a.kit.theme.lighter, ink: a.kit.theme.ink, font: a.looks.font.clone() }) } else { .None }
-        let _ = j.ask(.Picture(folio.jobs.Portrait { key: m.key.clone(), path: m.path.clone(), mime: m.mime.clone(), size: m.size, most: m.most, page }))
+        let ticket = j.ask(.Picture(folio.jobs.Portrait { key: m.key.clone(), path: m.path.clone(), mime: m.mime.clone(), size: m.size, most: m.most, page, sharp: m.sharp }))
+        if m.sharp { a.large.push((ticket, m.key.clone())) }
     }
 }
 
@@ -497,7 +553,7 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
         .Nothing => {},
         news => { if news == .Everything { a.rows = true; if a.desk.language != a.looks.language { a.speak() } }; a.renew() },
     }
-    let due = a.looks.due()
+    let due = folio.front.soon(a.looks.due(), a.later)
     if std.mem.take(mut a.plugins) is .Some(p) {
         let p = p
         p.tick(now)
@@ -527,6 +583,9 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
                 a.wins[i].front.touch()
                 a.wins[i].dirty = true
             }
+            let was = a.wins[i].front.halves[h].details.version
+            due = folio.front.soon(due, a.wins[i].front.halves[h].details.tick(now))
+            if a.wins[i].front.halves[h].details.version != was { a.wins[i].dirty = true }
             due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.here, now))
             due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.inside, now))
             for t in 0..a.wins[i].front.halves[h].pane.trail.len() { due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.trail[t], now)) }
@@ -534,6 +593,8 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
         let (tip, changed) = folio.tips.tend(mut a.wins[i].front, a.kit.words, now)
         if changed { a.wins[i].dirty = true }
         due = folio.front.soon(due, tip)
+        let opens = a.wins[i].front.pop.tend(mut a.kit, a.whole(i), now)
+        if opens == now { a.wins[i].dirty = true } else { due = folio.front.soon(due, opens) }
         let own = a.wins[i].due(now)
         if own != 0 && own <= now { a.wins[i].dirty = true; own = now + 16 }
         due = folio.front.soon(due, own)
@@ -547,13 +608,27 @@ priv fn tend_column(mut c: folio.pane.Column, now: i64) -> i64 { c.folder.tick(n
 
 // Made, deleted, moved here or away, written and closed, attributes changed; itself gone.
 priv const CHANGES: u32 = 0xfcc
+/// Adds what a folder needs watched. One on another machine only begins once it was read: asked
+/// for a watch, a machine that stopped answering would hold up the window. And one that broke off
+/// is watched anew when it is back.
+priv fn App.heed(a: App, f: folio.folder.Folder, mut want: Vec<str>) {
+    for p in f.watched() {
+        if want.contains(p) { continue }
+        if a.desk.is_far(p) {
+            let known = false
+            for (_, q) in a.seen { if q == p { known = true; break } }
+            if f.loading && !known || !f.error.is_empty() { continue }
+        }
+        want.push(p.clone())
+    }
+}
 /// Watches the folders that are shown, and no others.
 pub fn App.watch(mut a: App) needs { folio.sys.Sys } {
     let want: Vec<str> = []
     for w in a.wins { for h in w.front.halves {
-        for p in h.pane.here.folder.watched() { if !want.contains(p) { want.push(p.clone()) } }
-        for p in h.pane.inside.folder.watched() { if !want.contains(p) { want.push(p.clone()) } }
-        for t in h.pane.trail { if t.box.w > 0.0 { for p in t.folder.watched() { if !want.contains(p) { want.push(p.clone()) } } } }
+        a.heed(h.pane.here.folder, mut want)
+        a.heed(h.pane.inside.folder, mut want)
+        for t in h.pane.trail { if t.box.w > 0.0 { a.heed(t.folder, mut want) } }
     } }
     if want.len() == a.seen.len() {
         let same = true

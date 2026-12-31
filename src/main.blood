@@ -3,58 +3,83 @@ namespace folio
 
 const VERSION: str = "0.1.0"
 
-priv const HELP: str = "Usage: folio [options] [path]
-       folio [options] chooser
-Files for Omarchy
+const USAGE: str = "usage: folio [PATH|URI]
+       folio preview [--hidden] [--folders-first] [--sort name|kind|modified|oldest|size] [--follow] FILE
+       folio chooser
 
 Options:
-  -h, --help      Shows this.
-  -v, --version   Shows the version.
-  --renderer <r>  Who draws: software or gpu.
-
-A folder is opened, a file is shown in its folder. An address that begins with file:// works too.
-With chooser it is the file dialog of other programs, which the desktop's portal opens.
+  -h, --help              Show this help and exit
+  -v, --version           Show the version and exit
+  --renderer software|gpu Say who draws, in the preview too
+  --bench SECONDS         Scroll each view of PATH and tell what that takes
 "
 
-struct Options { path: str = "", renderer: str = "", service: folio.app.Service = .None }
+/// `bench` is how many seconds each view scrolls by itself, to see what that costs; 0 for not at all.
+struct Options {
+    path: str = "", renderer: str = "", service: folio.app.Service = .None, bench: i64 = 0,
+    /// What to print instead of starting: to the output, or as an error.
+    says: str = "", wrong: bool = false,
+}
 
-/// `.None` when there is nothing more to do; `code` says how that went.
-priv fn parse(args: Vec<str>, mut code: u8) -> Option<Options> needs { folio.sys.Sys } {
+/// Understands the command line. The first path counts; `-` alone is one.
+fn parse(args: Vec<str>) -> Options {
     let o = Options {}
+    // Whoever asks for help gets it, whatever else is wrong.
+    for a in args { if a == "--" { break }; if a == "-h" || a == "--help" { return Options { says: USAGE } } }
     let i: u64 = 0
     let plain = false
-    let words: u64 = 0
+    let first = true
     while i < args.len() {
         let a = args[i].clone()
         i += 1
-        if plain || !a.starts_with("-") {
-            if !plain && words == 0 && a == "chooser" { o.service = .Chooser } else { o.path = a }
-            words += 1
+        if !plain && a == "--" { plain = true; first = false; continue }
+        if plain || !a.starts_with("-") || a == "-" {
+            if first && a == "chooser" { o.service = .Chooser } else if o.service != .Chooser && o.path.is_empty() { o.path = a }
+            first = false
             continue
         }
         // The desktop's bus starts it so.
-        if a == "--file-manager-service" && o.service == .None { o.service = .Manager; continue }
-        if a == "--" { plain = true; continue }
-        if a == "-h" || a == "--help" { let _ = folio.sys.write_all(1, HELP); return .None }
-        if a == "-v" || a == "--version" { let _ = folio.sys.write_all(1, "folio $VERSION\n"); return .None }
-        let renderer = if a.starts_with("--renderer=") { a[11..].clone() } else if a == "--renderer" && i < args.len() { i += 1; args[i - 1].clone() } else { "" }
-        if renderer != "software" && renderer != "gpu" {
-            let _ = folio.sys.write_all(2, "folio: can't make sense of '$a'; see --help\n")
-            code = 1
-            return .None
-        }
-        o.renderer = renderer
+        if a == "--file-manager-service" && o.service != .Chooser { o.service = .Manager; continue }
+        if a == "-v" || a == "--version" { return Options { says: "folio $VERSION\n" } }
+        let at = a.find("=") ?? 0
+        let (name, value) = if at > 0 { (a[..at].clone(), a[at + 1..].clone()) } else if i < args.len() { i += 1; (a.clone(), args[i - 1].clone()) } else { (a.clone(), "") }
+        if name == "--bench" { o.bench = folio.text.number(value) ?? 0; if o.bench > 0 { continue } }
+        if name == "--renderer" && (value == "software" || value == "gpu") { o.renderer = value; continue }
+        return Options { says: "folio: unknown option: $a\n$USAGE", wrong: true }
     }
-    .Some(o)
+    o
+}
+
+test "the command line is understood as the original does" {
+    assert parse(["a", "b"]).path == "a" && parse(["-"]).path == "-" && parse(["--", "-x"]).path == "-x" && parse(["", "b"]).path == "b"
+    assert parse(["chooser"]).service == .Chooser && parse(["--renderer", "gpu", "chooser"]).service == .Chooser
+    assert parse(["--", "chooser"]).path == "chooser" && parse(["a", "chooser"]).service == .None && parse(["chooser", "a"]).path == ""
+    assert parse(["--file-manager-service"]).service == .Manager && parse(["chooser", "--file-manager-service"]).wrong
+    assert parse(["--renderer=gpu", "a"]).renderer == "gpu" && parse(["--renderer", "x"]).wrong && parse(["--bench", "2", "a"]).bench == 2 && parse(["--bench", "a"]).wrong
+    let bad = parse(["--bogus", "a"])
+    assert bad.wrong && bad.says == "folio: unknown option: --bogus\n$USAGE"
+    assert parse(["--bogus", "--help"]).says == USAGE && !parse(["--help"]).wrong && parse(["--", "--help"]).path == "--help"
 }
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? fallback.clone() }
 
+/// What the environment says of the desktop. `display` is the one to use when it names none.
+priv fn session(home: str, display: str) -> folio.wayland.Session needs { folio.sys.Sys, std.sys.Env } {
+    folio.wayland.Session {
+        home: home.clone(), runtime: env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}"), wayland: env("WAYLAND_DISPLAY", display), socket: env("WAYLAND_SOCKET", ""),
+        cursor_theme: env("XCURSOR_THEME", "default"), cursor_size: (std.num.parse_f64_bytes(env("XCURSOR_SIZE", "24")) catch { _ => 24.0 }).to_u32(),
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
-            let code: u8 = 0
-            if parse(std.os.args(), mut code) is .Some(o) { run(o) } else { code }
+            let args = std.os.args()
+            if args.len() > 0 && args[0] == "preview" { return folio.viewer.main(args[1..], session(env("HOME", "/"), ""), PREFERS_GPU) }
+            let o = parse(args)
+            if o.says.is_empty() { return run(o) }
+            let _ = folio.sys.write_all(if o.wrong { 2 } else { 1 }, o.says)
+            if o.wrong { 1 } else { 0 }
         }
     }
 }
@@ -72,19 +97,18 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
     // Whoever pastes from here may be gone before it has read everything.
     folio.sys.Sys.ignore_pipes()
     let gpu_wanted = if o.renderer.is_empty() { PREFERS_GPU } else { o.renderer == "gpu" }
-    if gpu_wanted { folio.sys.set_env(folio.gpu.NO_TURN.0, folio.gpu.NO_TURN.1) }
+    let bench = folio.bench.new(o.bench, o.renderer)
+    if gpu_wanted || o.bench > 0 { folio.sys.set_env(folio.gpu.NO_TURN.0, folio.gpu.NO_TURN.1) }
     let home = env("HOME", "/")
     let looks = folio.looks.Looks.new(home)
-    let session = folio.wayland.Session {
-        home: home.clone(), runtime: env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}"), wayland: env("WAYLAND_DISPLAY", ""), socket: env("WAYLAND_SOCKET", ""),
-        cursor_theme: env("XCURSOR_THEME", "default"), cursor_size: (std.num.parse_f64_bytes(env("XCURSOR_SIZE", "24")) catch { _ => 24.0 }).to_u32(),
-    }
+    let session = session(home, if o.bench > 0 { folio.bench.display(env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}")) } else { "" })
     let places = folio.places.Places.new(home, env("XDG_CONFIG_HOME", "$home/.config"), env("XDG_DATA_HOME", "$home/.local/share"))
     let a = folio.app.App.new(session, move looks, move places)
+    a.previews.renderer = o.renderer.clone()
     a.clock()
     a.looks.read(mut a.kit)
     a.desk.language = a.looks.language.clone()
-    let path = if o.path.starts_with("file://") { folio.text.path_of(o.path) } else if o.path.is_empty() || folio.folder.is_view(o.path) { o.path.clone() } else { folio.text.clean(if o.path.starts_with("/") { o.path.clone() } else { folio.text.join(folio.sys.here(), o.path) }) }
+    let path = if o.path.starts_with("file:/") { folio.text.path_of(o.path) } else if o.path.is_empty() || folio.folder.is_view(o.path) { o.path.clone() } else { folio.text.clean(if o.path.starts_with("/") { o.path.clone() } else { folio.text.join(folio.sys.here(), o.path) }) }
     let jobs = folio.jobs.Jobs.new(folio.mime.data_dirs())
     if o.service != .None {
         if !a.begin_service(o.service) {
@@ -110,6 +134,10 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         a.clock()
         let due = folio.front.soon(folio.front.soon(a.tend(), a.report(jobs)), a.ends())
         a.serve(mut jobs)
+        if o.bench > 0 {
+            if bench.step(mut a) { break }
+            due = folio.front.soon(due, a.desk.now + 50)
+        }
         for i in 0..a.wins.len() {
             a.wins[i].window.show_next()
             if a.wins[i].draws() { a.draw(i); rest_at = a.desk.now + REST }
@@ -128,7 +156,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         // What the first frame does not wait for.
         if !settled && rest_at != 0 && !drawn {
             settled = true
-            if gpu_wanted {
+            if gpu_wanted && o.bench == 0 {
                 gpu_wanted = false
                 for i in 0..a.wins.len() {
                     let why = a.wins[i].window.use_gpu(mut a.gpu)
@@ -154,6 +182,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         for w in a.wins { fds.push(readable(w.window.fd)) }
         let pipes: Vec<u64> = []
         for i in 0..a.wins.len() { for (fd, events) in a.wins[i].window.pipes() { fds.push(folio.sys.PollFd { fd, events, revents: 0 }); pipes.push(i) } }
+        for fd in a.preview_fds() { fds.push(readable(fd)) }
         let _ = folio.sys.Sys.poll(mut fds.view_of_mut(), wait)
         a.clock()
         let now = a.desk.now
@@ -162,17 +191,19 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         for i in 0..windows { if fds[own + i].revents != 0 { a.receive(i) } }
         if fds[3].revents != 0 { a.hear() }
         for n in 0..pipes.len() { if fds[own + windows + n].revents != 0 { a.wins[pipes[n]].window.pump(); a.receive(pipes[n]) } }
+        a.hear_previews()
         if fds[0].revents != 0 { a.deliver(mut jobs) }
         if fds[1].revents != 0 { a.notice() }
         if fds[2].revents & (PRIORITY | 8) != 0 || look_at != 0 && now >= look_at { a.places.refresh(); a.drives.refresh(); look_at = now + DRIVES }
         for n in 0..5u64 { if fds[4 + n].revents != 0 { if a.looks.notice(n, now, mut a.kit) != .Nothing { a.renew() } } }
         if rest_at != 0 && now >= rest_at {
             rest_at = 0
-            for i in 0..a.wins.len() { a.wins[i].window.rest(a.gpu) }
+            for i in 0..a.wins.len() { if a.wins[i].window.rest(a.gpu) { a.wins[i].dirty = true } }
             a.kit.ink.rest()
             folio.sys.Sys.trim()
         }
     }
+    a.previews.quit()
     jobs.quit(500)
     0
 }

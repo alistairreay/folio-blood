@@ -59,6 +59,8 @@ pub struct Pane {
     priv loaded: str = "",
     priv loaded_query: str = "",
     priv let_go: bool = false,
+    /// Something made in a folder opened in place, until that lists it.
+    priv made: str = "",
     priv picked: Vec<str> = [],
     /// What went wrong, stays until it is dismissed; what went well, a few seconds.
     pub message: folio.words.Said = folio.words.nothing(),
@@ -76,6 +78,10 @@ pub struct Pane {
     pub step: f64 = 261.0,
     pub details: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
     pub grid: Grid = Grid {},
+    /// The file whose contents or details were last brought into sight beside the folder.
+    priv beside: str = "",
+    /// Whether this is some drive's trash, or a folder in it.
+    pub trashed: bool = false,
     /// Goes up when something other than a folder changed.
     pub version: u64 = 1,
     /// Whether the folder shown answers a file chooser, and so nothing in it is chosen by itself.
@@ -86,6 +92,8 @@ pub struct Pane {
 pub fn Pane.new(mut d: folio.desk.Desk) -> Pane { Pane { id: d.number(), here: Column.new(mut d), inside: Column.new(mut d) } }
 
 pub fn Pane.path(p: Pane) -> str { p.here.folder.path.clone() }
+/// Whether the list and its cursor are those of the folder that is shown, not of the last one.
+pub fn Pane.is_settled(p: Pane) -> bool { p.here.folder.path == p.loaded }
 pub fn Pane.can_back(p: Pane) -> bool { p.at > 0 }
 pub fn Pane.can_forward(p: Pane) -> bool { p.at + 1 < p.history.len().to_i64() }
 
@@ -102,7 +110,7 @@ priv fn Pane.go(mut p: Pane, mut d: folio.desk.Desk, path: str, record: bool, ar
         let known = false
         for v in d.views { if v.path == clean { known = true } }
         if !known { p.say(folio.words.said("%1 doesn't exist.", [clean])); return false }
-    } else if clean != folio.folder.RECENT && (!clean.starts_with("/") || !folio.sys.is_dir(clean)) { p.say(folio.words.said("%1 isn't a folder.", [clean])); return false }
+    } else if clean != folio.folder.RECENT && (!clean.starts_with("/") || !d.is_far(clean) && !folio.sys.is_dir(clean)) { p.say(folio.words.said("%1 isn't a folder.", [clean])); return false }
     p.say(folio.words.nothing())
     if record {
         if p.at >= 0 && p.history[p.at.to_u64()] == clean { return true }
@@ -113,6 +121,7 @@ priv fn Pane.go(mut p: Pane, mut d: folio.desk.Desk, path: str, record: bool, ar
     p.pending = selection.clone()
     p.arrival = arrival
     d.settings.refresh()
+    p.trashed = if d.trashes is .Some(home) { folio.ops.in_trash(home, clean) } else { clean == d.trash }
     p.here.folder.items = items_of(d, clean)
     p.here.folder.also = []
     if clean == d.trash { if d.trashes is .Some(home) { for t in folio.ops.trash_dirs(home) { if "$t/files" != clean { p.here.folder.also.push("$t/files") } } } }
@@ -187,8 +196,9 @@ pub fn Pane.expect(mut p: Pane, name: str) { p.pending = name.clone(); p.arrival
 /// Something was made in a folder: it is selected, here or in a folder opened in place.
 pub fn Pane.pick_made(mut p: Pane, folder: str, name: str) {
     let row = p.here.folder.row_of(folio.text.join(folder, name))
-    if folder == p.path() { if row >= 0 { p.select(row, false) } else { p.expect(name) } }
-    else if row >= 0 { p.select(row, false) }
+    if row >= 0 { p.select(row, false) }
+    else if folder == p.path() { p.expect(name) }
+    else if p.here.folder.expandable() && folder.starts_with("${p.path()}/") { p.made = folio.text.join(folder, name) }
 }
 /// Files came or went somewhere: what folders say of their contents may be wrong.
 pub fn Pane.recount(mut p: Pane) {
@@ -217,21 +227,25 @@ pub fn Pane.close(mut p: Pane, mut d: folio.desk.Desk) { for i in 0..p.trail.len
 
 /// Opens what is at a path: a folder here, a file in its program.
 pub fn Pane.open(mut p: Pane, mut d: folio.desk.Desk, path: str) needs { folio.sys.Sys } {
-    if folio.folder.is_view(path) || path.starts_with("/") && folio.sys.is_dir(path) { p.navigate(mut d, path); return }
+    let row = if d.is_far(path) && folio.text.parent_of(path) == p.path() { p.here.folder.row_named(folio.text.name_of(path)) } else { -1 }
+    let folder = if row >= 0 { p.here.folder.is_dir(row.to_u64()) } else { path.starts_with("/") && folio.sys.is_dir(path) }
+    if folio.folder.is_view(path) || folder { p.navigate(mut d, path); return }
     d.wants.push(.Open(p.id, path.clone()))
 }
 
 pub fn Pane.set_sort(mut p: Pane, mut d: folio.desk.Desk, sort: folio.listing.Sort) needs { folio.sys.Sys } {
     if !p.path().is_empty() { d.settings.set_sort(p.path(), sort) }
-    p.resort(mut d)
+    let _ = p.resort(mut d)
 }
-/// Takes the orders from the settings again.
-pub fn Pane.resort(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+/// Takes the orders from the settings again. Lists whose order is another one now are read again.
+/// Answers whether the folder's own was.
+pub fn Pane.resort(mut p: Pane, mut d: folio.desk.Desk) -> bool needs { folio.sys.Sys } {
     let ff = d.settings.folders_first()
+    let (sort, first) = (p.here.folder.sort, p.here.folder.folders_first)
     p.here.folder.set_sort(d.settings.sort_of(p.here.folder.path), ff, d.now)
     if !p.inside.folder.path.is_empty() { p.inside.folder.set_sort(d.settings.sort_of(p.inside.folder.path), ff, d.now) }
     for i in 0..p.trail.len() { if p.trail[i].folder.loading || p.trail[i].folder.count() > 0 { p.trail[i].folder.set_sort(d.settings.sort_of(p.trail[i].folder.path), ff, d.now) } }
-    p.version += 1
+    sort != p.here.folder.sort || first != p.here.folder.folders_first
 }
 /// Only files that match are listed; see `folio.mime.Types.accepts`.
 pub fn Pane.set_filter(mut p: Pane, mut d: folio.desk.Desk, patterns: Vec<str>) {
@@ -249,12 +263,15 @@ pub fn Pane.set_hidden(mut p: Pane, mut d: folio.desk.Desk, on: bool) {
 
 pub fn Pane.select(mut p: Pane, row: i64, keep: bool) { p.here.folder.select(row, keep); p.let_go = false; p.moved() }
 /// The cursor went somewhere: that comes into sight, and is remembered for when the list is new.
-pub fn Pane.moved(mut p: Pane) {
+pub fn Pane.moved(mut p: Pane) { p.remember(); p.reveal_cursor() }
+priv fn Pane.remember(mut p: Pane) {
     let path = p.here.folder.current()
     if !path.is_empty() { p.last = path; p.let_go = false }
+    p.made = ""
     p.version += 1
-    p.reveal_cursor()
 }
+/// A click on a row. The list stays where it is, so that a second click finds the same row.
+pub fn Pane.click(mut p: Pane, row: i64, range: bool, adds: bool) { p.here.folder.click(row, range, adds); p.remember() }
 pub fn Pane.release(mut p: Pane) { p.here.folder.let_go(); p.let_go = true; p.version += 1 }
 
 /// Puts the cursor where it belongs when a list is there, or there again.
@@ -265,6 +282,8 @@ pub fn Pane.arrived(mut p: Pane) {
     p.loaded_query = p.here.folder.query.clone()
     let pending = std.mem.replace(mut p.pending, "")
     let how = std.mem.replace(mut p.arrival, .First)
+    if !same { p.made = "" }
+    let made = p.here.folder.row_of(p.made)
     let row = p.here.folder.row_of(p.last)
     let arrived = if pending.is_empty() { !same } else { how == .LeftBehind }
     if !pending.is_empty() || !same { p.let_go = false }
@@ -272,6 +291,7 @@ pub fn Pane.arrived(mut p: Pane) {
     if (p.answers || how == .Unselected) && arrived { p.here.folder.select_none(); p.release() }
     else if !pending.is_empty() { p.here.folder.select(p.here.folder.row_named(pending), false) }
     else if !same || search { p.here.folder.select(-1, false) }
+    else if made >= 0 { p.made = ""; p.let_go = false; p.here.folder.select(made, false) }
     else if p.answers && !p.last.is_empty() && row < 0 && p.here.folder.selected == 0 { p.release() }
     else if !p.let_go { p.here.folder.select(if row >= 0 { row } else { std.num.min(p.here.folder.cursor, f - 1) }, true) }
     p.pick()
@@ -305,8 +325,10 @@ pub fn Pane.deeper(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } 
     if at < 0 || !p.here.folder.is_dir(at.to_u64()) { return }
     let i = at.to_u64()
     if p.mode == .Columns {
-        // Only once its column shows something, so that the keyboard isn't ahead of the eyes.
-        if !p.inside.folder.loading || p.inside.folder.count() > 0 { p.navigate(mut d, p.here.folder.path_of(i)) }
+        // There is nothing to go to in a folder that is known to be empty.
+        let path = p.here.folder.path_of(i)
+        let next = p.inside.folder
+        if next.path != path || next.loading || next.count() > 0 || !next.error.is_empty() { p.navigate(mut d, path) }
         return
     }
     if !p.here.folder.expandable() { p.navigate(mut d, p.here.folder.path_of(i)) }
@@ -332,7 +354,9 @@ pub fn Pane.set_mode(mut p: Pane, mut d: folio.desk.Desk, mode: Mode) {
 // ---- columns
 
 /// Opened at a folder, the columns begin with it. Those above it are a scroll away.
-pub fn Pane.begin_at(mut p: Pane, path: str) { p.start_at = path.clone() }
+pub fn Pane.begin_at(mut p: Pane, path: str) {
+    if path == p.path() { p.start_at = ""; p.first = p.trail.len(); p.follow = "snap"; p.version += 1 } else { p.start_at = path.clone() }
+}
 
 /// Brings the columns that lead here in line with the path.
 priv fn Pane.lead(mut p: Pane, mut d: folio.desk.Desk) {
@@ -415,6 +439,8 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
     let start = n * p.step
     let floor = p.first.to_f64() * p.step
     let slot = if !into.is_empty() { across } else if room && !folder.is_empty() { p.details.w } else { 0.0 }
+    // The cursor on something else brings the folder and what is beside it into sight again.
+    if folder != p.beside { p.beside = folder.clone(); if !folder.is_empty() && p.follow.is_empty() { p.follow = "go" } }
     if resized { p.follow = "snap" }
     if !p.follow.is_empty() && (p.here.folder.path == p.loaded || p.here.folder.path.is_empty()) {
         // With room for details the folder's column keeps its place beside them; else as much is

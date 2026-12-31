@@ -279,9 +279,15 @@ pub fn open(path: str, flags: i32 = 0) -> i32 needs { Sys } { Sys.openat(AT_FDCW
 pub fn exists(path: str) -> bool needs { Sys } { stat(path, false).is_some() }
 
 /// All of a small file, or nothing.
-pub fn read_file(path: str, most: u64 = 4194304) -> std.bytes.Bytes needs { Sys } {
+pub fn read_file(path: str, most: u64 = 4194304) -> std.bytes.Bytes needs { Sys } { let e: i64 = 0; read_whole(path, mut e, most) }
+
+/// The same for a file that is to be written again: `error` is 0 only when this is all it says, or
+/// when there is none. Else writing it would lose the rest.
+pub fn read_whole(path: str, mut error: i64, most: u64 = 4194304) -> std.bytes.Bytes needs { Sys } {
     let out = std.bytes.Bytes.new()
-    let fd = open(path)
+    // A pipe in its place would hold up an open that waits.
+    let fd = open(path, O_NONBLOCK)
+    error = if fd >= 0 { -EFBIG } else if fd.to_i64() == -ENOENT { 0 } else { fd.to_i64() }
     if fd < 0 { return out }
     let step: u64 = 4096
     while out.len() < most {
@@ -289,7 +295,8 @@ pub fn read_file(path: str, most: u64 = 4194304) -> std.bytes.Bytes needs { Sys 
         out.resize(at + step, 0)
         let n = Sys.read(fd, mut out.slice_mut(at, at + step))
         out.resize(at + std.num.max(n, 0).to_u64(), 0)
-        if n <= 0 && n != -EINTR { break }
+        if n == -EINTR { continue }
+        if n <= 0 { error = n; break }
         if n.to_u64() == step && step < 262144 { step *= 4 }
     }
     let _ = Sys.close(fd)
@@ -322,16 +329,33 @@ pub fn write_all(fd: i32, d: [u8]) -> i64 needs { Sys } {
     0
 }
 
-/// Writes a file whole or not at all. Answers 0 or `-errno`.
-pub fn replace_file(path: str, d: [u8], mode: u32 = 0o600) -> i64 needs { Sys } {
+/// Writes a file whole or not at all; `mode` is for a new one. What is `lasting` is on the disk
+/// before it takes the old one's place, or a loss of power could leave neither. Answers 0 or
+/// `-errno`.
+pub fn replace_file(path: str, d: [u8], mode: u32 = 0o600, lasting: bool = false) -> i64 needs { Sys } {
     // A link stays one: what it points to is replaced.
     let real = real_path(path)
     let path = if real.is_empty() { path } else { real }
-    let part = "$path.${Sys.getpid()}.part"
-    let fd = Sys.openat(AT_FDCWD, part, O_WRONLY | O_CREAT | O_TRUNC, mode)
+    let old = stat(path)
+    // Threads can write the same file at the same time, each its own part.
+    let part = ""
+    let fd: i32 = 0 - EEXIST.to_i32()
+    let n: u64 = 0
+    while fd.to_i64() == -EEXIST {
+        part = "$path.${Sys.getpid()}-$n.part"
+        n += 1
+        fd = Sys.openat(AT_FDCWD, part, O_WRONLY | O_CREAT | O_EXCL, if old is .Some(s) { s.mode & 0o777 | 0o200 } else { mode })
+    }
     if fd < 0 { return fd.to_i64() }
     let done = write_all(fd, d)
-    let _ = Sys.close(fd)
+    if done == 0 { if old is .Some(s) { let _ = chmod("/proc/self/fd/$fd", s.mode & 0o777) } }
+    if done == 0 && lasting {
+        // Some drives don't know how, and that is no failure.
+        let r = fsync(fd)
+        if r == -EIO || r == -ENOSPC || r == -EDQUOT { done = r }
+    }
+    let closed = Sys.close(fd)
+    if done == 0 && closed < 0 { done = -EIO }
     if done == 0 { done = rename(part, path) }
     if done < 0 { let _ = unlink(part) }
     done
@@ -389,7 +413,9 @@ pub fn is_dir(path: str) -> bool needs { Sys } { if stat(path) is .Some(s) { s.i
 
 /// Calls `visit` with every name in the open directory `fd` and its kind: 4 for a directory, 8 a
 /// file, 10 a link, 0 unknown. Answers 0 or `-errno`.
-pub fn each_name(fd: i32, visit: |str, u8| -> ()) -> i64 needs { Sys } {
+pub fn each_name(fd: i32, visit: |str, u8| -> ()) -> i64 needs { Sys } { each_entry(fd) { name, kind => visit(std.text.from_utf8_lossy(name[..name.len() - 1]), kind) } }
+/// The same with the names as they are, which need not be text, and a zero after each.
+pub fn each_entry(fd: i32, visit: |[u8], u8| -> ()) -> i64 needs { Sys } {
     let b: Vec<u8> = Vec.filled(32768, 0)
     while true {
         let n = Sys.getdents_c(fd, mut b.view_of_mut()).to_i64() catch { std.os.Errno { code } => bad(code) }
@@ -399,9 +425,9 @@ pub fn each_name(fd: i32, visit: |str, u8| -> ()) -> i64 needs { Sys } {
         let end = n.to_u64()
         while at + 19 <= end {
             let next = at + (b[at + 16].to_u64() | b[at + 17].to_u64() << 8)
-            let name = b[at + 19..std.bytes.find_byte(b, at + 19, next, 0)]
-            let dots = name.len() <= 2 && name.len() > 0 && name[0] == '.' && (name.len() == 1 || name[1] == '.')
-            if !dots { visit(std.text.from_utf8_lossy(name), b[at + 18]) }
+            let name = b[at + 19..std.bytes.find_byte(b, at + 19, next, 0) + 1]
+            let dots = name[0] == '.' && (name.len() == 2 || name.len() == 3 && name[1] == '.')
+            if !dots { visit(name, b[at + 18]) }
             at = next
         }
     }
@@ -425,11 +451,14 @@ pub fn glance(dir: i32, path: [u8], follow: bool, mut mode: u32, mut bytes: i64,
 }
 
 /// The names in a directory, sorted; nothing when it can't be read.
-pub fn names(path: str) -> Vec<str> needs { Sys } {
+pub fn names(path: str) -> Vec<str> needs { Sys } { let e: i64 = 0; names_or(path, mut e) }
+/// The same; `error` is 0 only when these are all.
+pub fn names_or(path: str, mut error: i64) -> Vec<str> needs { Sys } {
     let out: Vec<str> = []
     let fd = open(path, o_directory())
+    error = std.num.min(fd.to_i64(), 0)
     if fd < 0 { return out }
-    let _ = each_name(fd) { name, _ => out.push(name.clone()) }
+    error = each_name(fd) { name, _ => out.push(name.clone()) }
     let _ = Sys.close(fd)
     out.sort()
     out
@@ -461,6 +490,9 @@ pub fn rename_new(from: str, to: str) -> i64 needs { Sys } { Sys.renameat2_c(AT_
 pub fn exchange(a: str, b: str) -> i64 needs { Sys } { Sys.renameat2_c(AT_FDCWD, "$a\0", AT_FDCWD, "$b\0", 2).to_i64() catch { std.os.Errno { code } => bad(code) } }
 pub fn unlink(path: str) -> i64 needs { Sys } { Sys.unlinkat_c(AT_FDCWD, "$path\0", 0).to_i64() catch { std.os.Errno { code } => bad(code) } }
 pub fn unlink_at(dir: i32, name: str, directory: bool) -> i64 needs { Sys } { Sys.unlinkat_c(dir, "$name\0", if directory { AT_REMOVEDIR } else { 0 }).to_i64() catch { std.os.Errno { code } => bad(code) } }
+/// These two take a name of `each_entry`.
+pub fn unlink_entry(dir: i32, name: [u8], directory: bool) -> i64 needs { Sys } { Sys.unlinkat_c(dir, name, if directory { AT_REMOVEDIR } else { 0 }).to_i64() catch { std.os.Errno { code } => bad(code) } }
+pub fn open_entry(dir: i32, name: [u8], flags: i32) -> i32 needs { Sys } { Sys.openat_c(dir, name, flags | O_CLOEXEC, 0) catch { std.os.Errno { code } => 0 - code } }
 pub fn rmdir(path: str) -> i64 needs { Sys } { unlink_at(AT_FDCWD, path, true) }
 pub fn mkdir(path: str, mode: u32 = 0o777) -> i64 needs { Sys } { Sys.mkdirat_c(AT_FDCWD, "$path\0", mode).to_i64() catch { std.os.Errno { code } => bad(code) } }
 pub fn symlink(target: str, path: str) -> i64 needs { Sys } { Sys.symlinkat_c("$target\0", AT_FDCWD, "$path\0").to_i64() catch { std.os.Errno { code } => bad(code) } }
@@ -492,6 +524,13 @@ pub fn read_link(path: str) -> str needs { Sys } {
     let b: [u8; 4096] = [0; 4096]
     let n = Sys.readlinkat_c(AT_FDCWD, "$path\0", mut b).to_i64() catch { std.os.Errno { .. } => 0i64 }
     if n <= 0 { "" } else { std.text.from_utf8_lossy(b[0..n.to_u64()]) }
+}
+
+/// Makes a link that points where another does. That goes by its bytes, which need not be text.
+pub fn copy_link(from: str, to: str) -> i64 needs { Sys } {
+    let b: [u8; 4097] = [0; 4097]
+    let n = Sys.readlinkat_c(AT_FDCWD, "$from\0", mut b[0..4096]).to_i64() catch { std.os.Errno { code } => return bad(code) }
+    Sys.symlinkat_c(b[0..n.to_u64() + 1], AT_FDCWD, "$to\0").to_i64() catch { std.os.Errno { code } => bad(code) }
 }
 
 /// A path without links, or an empty string when there is nothing there.
@@ -731,6 +770,12 @@ pub fn clock() -> i64 needs { Sys } {
     let _ = if f == 0 { Sys.time_c(0, mut b) } else { Sys.time_from_c(f, 0, mut b) }
     if narrow() && f == 0 { u32_at(b, 0).to_i64() * 1_000_000_000 + u32_at(b, 4).to_i64() } else { u64_at(b, 0).to_i64() * 1_000_000_000 + u32_at(b, 8).to_i64() }
 }
+/// Microseconds that the processor worked for this thread, or for the whole program.
+pub fn spent(all: bool) -> u64 needs { Sys } {
+    let b: [u8; 16] = [0; 16]
+    let _ = Sys.time_c(if all { 2 } else { 3 }, mut b)
+    native_at(b, 0) * 1_000_000 + native_at(b, WORD) / 1000
+}
 /// A moment in the user's time zone; `at` is in seconds since 1970.
 pub fn local_time(at: i64) -> Tm needs { Sys } {
     let out = Tm {}
@@ -790,4 +835,22 @@ pub fn reap(pid: i32, wait: bool) -> Option<i32> needs { Sys } {
     if r == 0 { return .None }
     if r != pid { return .Some(255) }
     .Some(if status & 0x7f == 0 { (status >> 8) & 0xff } else { 256 + (status & 0x7f) })
+}
+
+test "a file that is replaced keeps its permissions, its link and nothing beside it" {
+    provide { std.Unsafe, Sys } {
+        let at = "/tmp/folio-replace-${Sys.getpid()}"
+        let _ = make_dirs("$at/real")
+        assert replace_file("$at/real/a", "one", 0o640) == 0 && chmod("$at/real/a", 0o604) == 0 && symlink("real/a", "$at/a") == 0
+        // Left by one that was killed.
+        assert replace_file("$at/real/a.${Sys.getpid()}-0.part", "half") == 0
+        assert replace_file("$at/a", "two", 0o600, true) == 0 && read_text("$at/real/a") == "two" && read_link("$at/a") == "real/a"
+        assert stat("$at/a").get()?.mode & 0o777 == 0o604
+        assert std.text.join(names("$at/real"), ", ") == "a, a.${Sys.getpid()}-0.part"
+        let error: i64 = 0
+        assert read_whole("$at/real/a", mut error, 3).len() == 3 && error == -EFBIG && read_whole("$at/none", mut error).is_empty() && error == 0
+        assert read_whole(at, mut error).is_empty() && error < 0
+        for n in ["real/a", "real/a.${Sys.getpid()}-0.part", "a"] { let _ = unlink("$at/$n") }
+        for n in ["real", ""] { let _ = rmdir("$at/$n") }
+    }
 }
