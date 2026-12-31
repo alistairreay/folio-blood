@@ -16,7 +16,8 @@ A folder is opened, a file is shown in its folder. An address that begins with f
 With chooser it is the file dialog of other programs, which the desktop's portal opens.
 "
 
-struct Options { path: str = "", renderer: str = "", service: folio.app.Service = .None }
+/// `bench` is how many seconds each view scrolls by itself, to see what that costs; 0 for not at all.
+struct Options { path: str = "", renderer: str = "", service: folio.app.Service = .None, bench: i64 = 0 }
 
 /// `.None` when there is nothing more to do; `code` says how that went.
 priv fn parse(args: Vec<str>, mut code: u8) -> Option<Options> needs { folio.sys.Sys } {
@@ -37,6 +38,7 @@ priv fn parse(args: Vec<str>, mut code: u8) -> Option<Options> needs { folio.sys
         if a == "--" { plain = true; continue }
         if a == "-h" || a == "--help" { let _ = folio.sys.write_all(1, HELP); return .None }
         if a == "-v" || a == "--version" { let _ = folio.sys.write_all(1, "folio $VERSION\n"); return .None }
+        if a == "--bench" && i < args.len() { i += 1; o.bench = folio.text.number(args[i - 1]) ?? 0; if o.bench > 0 { continue } }
         let renderer = if a.starts_with("--renderer=") { a[11..].clone() } else if a == "--renderer" && i < args.len() { i += 1; args[i - 1].clone() } else { "" }
         if renderer != "software" && renderer != "gpu" {
             let _ = folio.sys.write_all(2, "folio: can't make sense of '$a'; see --help\n")
@@ -72,11 +74,12 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
     // Whoever pastes from here may be gone before it has read everything.
     folio.sys.Sys.ignore_pipes()
     let gpu_wanted = if o.renderer.is_empty() { PREFERS_GPU } else { o.renderer == "gpu" }
-    if gpu_wanted { folio.sys.set_env(folio.gpu.NO_TURN.0, folio.gpu.NO_TURN.1) }
+    let bench = folio.bench.new(o.bench, o.renderer)
+    if gpu_wanted || o.bench > 0 { folio.sys.set_env(folio.gpu.NO_TURN.0, folio.gpu.NO_TURN.1) }
     let home = env("HOME", "/")
     let looks = folio.looks.Looks.new(home)
     let session = folio.wayland.Session {
-        home: home.clone(), runtime: env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}"), wayland: env("WAYLAND_DISPLAY", ""), socket: env("WAYLAND_SOCKET", ""),
+        home: home.clone(), runtime: env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}"), wayland: env("WAYLAND_DISPLAY", if o.bench > 0 { folio.bench.display(env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}")) } else { "" }), socket: env("WAYLAND_SOCKET", ""),
         cursor_theme: env("XCURSOR_THEME", "default"), cursor_size: (std.num.parse_f64_bytes(env("XCURSOR_SIZE", "24")) catch { _ => 24.0 }).to_u32(),
     }
     let places = folio.places.Places.new(home, env("XDG_CONFIG_HOME", "$home/.config"), env("XDG_DATA_HOME", "$home/.local/share"))
@@ -110,6 +113,10 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         a.clock()
         let due = folio.front.soon(folio.front.soon(a.tend(), a.report(jobs)), a.ends())
         a.serve(mut jobs)
+        if o.bench > 0 {
+            if bench.step(mut a) { break }
+            due = folio.front.soon(due, a.desk.now + 50)
+        }
         for i in 0..a.wins.len() {
             a.wins[i].window.show_next()
             if a.wins[i].draws() { a.draw(i); rest_at = a.desk.now + REST }
@@ -128,7 +135,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         // What the first frame does not wait for.
         if !settled && rest_at != 0 && !drawn {
             settled = true
-            if gpu_wanted {
+            if gpu_wanted && o.bench == 0 {
                 gpu_wanted = false
                 for i in 0..a.wins.len() {
                     let why = a.wins[i].window.use_gpu(mut a.gpu)
@@ -154,6 +161,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         for w in a.wins { fds.push(readable(w.window.fd)) }
         let pipes: Vec<u64> = []
         for i in 0..a.wins.len() { for (fd, events) in a.wins[i].window.pipes() { fds.push(folio.sys.PollFd { fd, events, revents: 0 }); pipes.push(i) } }
+        for fd in a.preview_fds() { fds.push(readable(fd)) }
         let _ = folio.sys.Sys.poll(mut fds.view_of_mut(), wait)
         a.clock()
         let now = a.desk.now
@@ -162,6 +170,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         for i in 0..windows { if fds[own + i].revents != 0 { a.receive(i) } }
         if fds[3].revents != 0 { a.hear() }
         for n in 0..pipes.len() { if fds[own + windows + n].revents != 0 { a.wins[pipes[n]].window.pump(); a.receive(pipes[n]) } }
+        a.hear_previews()
         if fds[0].revents != 0 { a.deliver(mut jobs) }
         if fds[1].revents != 0 { a.notice() }
         if fds[2].revents & (PRIORITY | 8) != 0 || look_at != 0 && now >= look_at { a.places.refresh(); a.drives.refresh(); look_at = now + DRIVES }
@@ -173,6 +182,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
             folio.sys.Sys.trim()
         }
     }
+    a.previews.quit()
     jobs.quit(500)
     0
 }

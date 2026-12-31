@@ -1,0 +1,135 @@
+/// The files that are looked at closely: the selected one's details beside it, and its preview in a
+/// window of its own.
+namespace folio.app
+
+/// Who asked for something to be read about a file: the pane, and its details' number for it.
+@derive(Copy)
+struct Reading { ticket: u64, pane: u64, turn: u64 }
+
+/// Tells every pane's details and preview what is selected in it, and has done what they want.
+fn App.look_closely(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.sys.Threads } {
+    for i in 0..a.wins.len() {
+        for h in 0..a.wins[i].front.halves.len() {
+            if a.previews.tend(mut a.wins[i].front.halves[h].pane) { a.wins[i].dirty = true }
+            a.look_beside(i, h)
+            let pane = a.wins[i].front.halves[h].pane.id
+            let wanted = std.mem.replace(mut a.wins[i].front.halves[h].details.wanted, [])
+            for w in move wanted {
+                a.wins[i].dirty = true
+                match move w {
+                    .Describe(turn) => if a.wins[i].front.halves[h].details.item is .Some(item) {
+                        let ask = folio.jobs.Ask.Describe(folio.details.Query { path: item.path.clone(), kind: item.kind, mime: item.mime.clone(), trash: item.trash, home: a.history.home.clone(), language: a.desk.language.clone() })
+                        a.readings.push(Reading { ticket: j.ask(move ask), pane, turn })
+                    },
+                    .Names(turn, path) => a.readings.push(Reading { ticket: j.ask(.Names(path)), pane, turn }),
+                    .Stop(turn) => for r in a.readings { if r.pane == pane && r.turn == turn { j.stop(r.ticket) } },
+                }
+            }
+        }
+    }
+    // Pictures that no one waits for any longer aren't made, however far they are.
+    let gone: Vec<str> = []
+    for (ticket, key) in a.large { if !a.is_wanted(key) { j.stop(ticket); gone.push(key.clone()) } }
+    for m in a.pictures { if m.sharp && !a.is_wanted(m.key) { gone.push(m.key.clone()) } }
+    if gone.is_empty() { return }
+    for key in gone { a.kit.unasked(key) }
+    a.pictures.retain({ m => !gone.contains(m.key) })
+}
+fn App.is_wanted(a: App, key: str) -> bool { for w in a.wins { for h in w.front.halves { if h.details.keys.contains(key) { return true } } }; false }
+
+/// Tells a half's details what is selected, where there is room for them.
+priv fn App.look_beside(mut a: App, i: u64, h: u64) {
+    let p = a.wins[i].front.halves[h].pane
+    // While another folder is on its way, the cursor is on no file yet.
+    if !p.is_settled() || p.here.folder.loading && p.here.folder.count() == 0 { return }
+    let f = p.here.folder
+    let some = p.details.w > 0.0 && f.cursor >= 0 && f.cursor.to_u64() < f.count() && !f.is_dir(f.cursor.to_u64())
+    let path = p.path()
+    let state = folio.front.Stand { version: f.version, column: p.here.number, row: if some { f.cursor } else { -1 }, }
+    let trash = path == f.trash || folio.text.inside(path, f.trash)
+    if state != a.wins[i].front.halves[h].stood {
+        a.wins[i].front.halves[h].stood = state
+        let item: Option<folio.details.Item> = if some { .Some(item_at(a.wins[i].front.halves[h].pane.here.folder, f.cursor.to_u64(), trash)) } else { .None }
+        let now = a.wins[i].front.halves[h].details.item
+        if (item is .Some(x) && now is .Some(y) && folio.details.alike(x, y)) || item.is_none() && now.is_none() { return }
+        let beside: Vec<folio.details.Item> = []
+        if some {
+            let f = a.wins[i].front.halves[h].pane.here.folder
+            for n in [f.cursor + 1, f.cursor - 1] { if n >= 0 && n.to_u64() < f.count() && !f.is_dir(n.to_u64()) { beside.push(item_at(f, n.to_u64(), trash)) } }
+        }
+        a.wins[i].front.halves[h].details.show(item, beside, a.desk.now)
+        a.wins[i].dirty = true
+        if a.plugins is .Some(_) { a.look_away(a.wins[i].front.halves[h].pane.id) }
+    }
+    if a.wins[i].front.halves[h].details.item is .Some(item) {
+        let free: i64 = -1
+        for d in a.drives.rows { if d.free >= 0 && (d.path == item.path || d.path == path) { free = d.free } }
+        a.wins[i].front.halves[h].free = free
+    }
+}
+priv fn item_at(f: folio.folder.Folder, n: u64, trash: bool) -> folio.details.Item {
+    let r = f.row(n)
+    folio.details.Item { path: f.path_of(n), name: folio.text.name_of(f.name(n)), mime: f.mime(n), kind: f.kind(n), size: r.size, modified: r.modified, trash, own: f.item(n) }
+}
+
+/// Who asked for what was read, and where that pane is.
+priv fn App.reader(mut a: App, ticket: u64) -> Option<(u64, u64, u64)> {
+    let n = a.readings.find_index({ r => r.ticket == ticket }) ?? return .None
+    let r = a.readings.try_remove(n) ?? return .None
+    let (i, h) = a.half_of(r.pane) ?? return .None
+    a.wins[i].dirty = true
+    .Some((i, h, r.turn))
+}
+/// What was read about a file.
+fn App.read_of(mut a: App, ticket: u64, move f: folio.details.Facts) {
+    let (i, h, turn) = a.reader(ticket) ?? return
+    let kinds = f.kinds.clone()
+    let real = f.target.is_empty()
+    if !a.wins[i].front.halves[h].details.known(turn, move f) { return }
+    a.wins[i].front.leave_details()
+    // Plugins say things about real files, but not about those in the trash.
+    let .Some(item) = a.wins[i].front.halves[h].details.item else { return }
+    if !real || item.trash { return }
+    let item = item.clone()
+    if std.mem.take(mut a.plugins) is .Some(p) {
+        let p = p
+        p.describe(a.wins[i].front.halves[h].pane.id, item.path, kinds, item.modified)
+        a.plugins = .Some(p)
+    }
+    a.hear_plugins(i, h)
+}
+fn App.names_of(mut a: App, ticket: u64, names: str) { if a.reader(ticket) is .Some((i, h, turn)) { a.wins[i].front.halves[h].details.told(turn, names) } }
+priv fn App.look_away(mut a: App, pane: u64) { if std.mem.take(mut a.plugins) is .Some(p) { let p = p; p.look_away(pane); a.plugins = .Some(p) } }
+/// Gives a half's details the rows of plugins.
+fn App.hear_plugins(mut a: App, i: u64, h: u64) {
+    let rows: Vec<(str, str)> = []
+    if a.wins[i].front.halves[h].details.item is .Some(item) && item.own.is_none() && !item.trash { if a.plugins is .Some(p) { rows = p.details(item.path, item.modified) } }
+    a.wins[i].front.halves[h].details.add(move rows)
+}
+
+/// The programs that open the file beside a pane.
+fn App.programs_menu(a: App, i: u64, h: u64) -> Vec<folio.popup.Entry> {
+    let out: Vec<folio.popup.Entry> = []
+    let d = a.wins[i].front.halves[h].details
+    if d.item is .Some(item) && d.facts is .Some(f) {
+        for p in f.apps { let e = folio.popup.entry(p.name, "", .Prefer { path: item.path.clone(), app: p.id.clone() }); e.on = p.is_default; out.push(e) }
+    }
+    out
+}
+/// Files of that type open with that program from now on.
+fn App.prefer(mut a: App, pane: u64, path: str, app: str) needs { folio.sys.Sys, std.sys.Env } {
+    a.know()
+    let why = a.apps.set_default(a.types, path, app, a.looks.language)
+    if !why.is_empty() { a.say(pane, why) }
+    a.look_again([])
+}
+/// Something was done to files that their rows don't show. Without paths it may be any.
+fn App.look_again(mut a: App, paths: Vec<str>) {
+    for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() {
+        if a.wins[i].front.halves[h].details.item is .Some(item) && (paths.is_empty() || paths.contains(item.path)) { a.wins[i].front.halves[h].details.again() }
+    } }
+}
+
+/// What previews say: call `hear_previews` when one of these can be read.
+pub fn App.preview_fds(a: App) -> Vec<i32> { a.previews.fds() }
+pub fn App.hear_previews(mut a: App) needs { folio.sys.Sys } { a.previews.hear() }

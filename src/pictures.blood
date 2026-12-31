@@ -12,6 +12,8 @@ pub struct Picture {
     /// Tells this one from others that had the same number.
     pub stamp: u32,
     pub live: bool,
+    /// It has changed before, and will again: its memory is kept for that.
+    pub moves: bool = false,
 }
 
 pub struct Pictures {
@@ -28,8 +30,7 @@ pub fn Pictures.new() -> Pictures { Pictures {} }
 
 /// Takes a picture over. Answers its number.
 pub fn Pictures.add(mut p: Pictures, w: i32, h: i32, move pixels: Vec<u32>) -> u32 {
-    let solid = true
-    for v in pixels { if v >> 24 != 255 { solid = false; break } }
+    let solid = is_solid(pixels)
     p.stamps += 1
     p.total += (w * h).to_u64()
     let one = Picture { w, h, pixels: move pixels, solid, stamp: p.stamps, live: true }
@@ -48,14 +49,18 @@ pub fn Pictures.drop(mut p: Pictures, n: u32) {
     p.gone.push(n)
 }
 
-/// Another content for a picture that keeps its number and size: a film's next frame.
-pub fn Pictures.change(mut p: Pictures, n: u32, move pixels: Vec<u32>) {
+/// Another content for a picture that keeps its number and size: a film's next frame. Hands back
+/// the memory of the old one.
+pub fn Pictures.change(mut p: Pictures, n: u32, mut pixels: Vec<u32>) {
     let i = n.to_u64()
     if i >= p.list.len() || !p.list[i].live { return }
     p.stamps += 1
     p.list[i].stamp = p.stamps
-    p.list[i].pixels = move pixels
+    p.list[i].solid = is_solid(pixels)
+    p.list[i].moves = true
+    std.mem.swap(mut p.list[i].pixels, mut pixels)
 }
+priv fn is_solid(pixels: Vec<u32>) -> bool { for v in pixels { if v >> 24 != 255 { return false } }; true }
 
 /// Straight red, green, blue and alpha as the pixels used here.
 pub fn from_rgba(d: [u8]) -> Vec<u32> {

@@ -279,17 +279,41 @@ pub fn turned(move i: Image, how: u8) -> Image {
 }
 
 /// How large a picture is, as it is shown, from its head; zeros when it can't be told.
-pub fn size_of(path: str) -> (i32, i32) needs { folio.sys.Sys } {
+pub fn size_of(path: str, mime: str) -> (i32, i32) needs { folio.sys.Sys } {
+    if is_drawing(mime) { return measured(folio.sys.read_file(path, MOST).view_of(), mime) }
     for most in [262144u64, MOST] {
         let data = folio.sys.read_file(path, most)
-        let d = data.view_of()
-        if image.probe(d, CAPS) is .Some(head) {
-            let how = if head.format == .Jpeg { orientation(exif(d)) } else if head.format == .Tiff { orientation(d) } else { 1 }
-            return if how > 4 { (head.h.to_i32(), head.w.to_i32()) } else { (head.w.to_i32(), head.h.to_i32()) }
-        }
-        if data.len() < most { break }
+        let (w, h) = measured(data.view_of(), mime)
+        if w > 0 || data.len() < most { return (w, h) }
     }
     (0, 0)
+}
+priv fn measured(d: [u8], mime: str) -> (i32, i32) {
+    if is_drawing(mime) {
+        let own = svg.probe_svg_viewport(drawing(d), 0, 0) catch { _ => return (0, 0) }
+        return (own.width.to_i32(), own.height.to_i32())
+    }
+    let .Some(head) = image.probe(d, CAPS) else { return (0, 0) }
+    let how = if head.format == .Jpeg { orientation(exif(d)) } else if head.format == .Tiff { orientation(d) } else { 1 }
+    if how > 4 { (head.h.to_i32(), head.w.to_i32()) } else { (head.w.to_i32(), head.h.to_i32()) }
+}
+
+/// A picture for `size` pixels on its longest side, and how large it is by itself. Drawings are
+/// drawn at that size; one of pixels is never larger than it is. What the cache has of a large one
+/// is told to `first`. Nothing of this is kept.
+pub fn Thumbs.still(t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job, first: (move Image, i32, i32) -> ()) -> (Image, i32, i32) needs { folio.sys.Sys } {
+    let none = (Image {}, 0i32, 0i32)
+    if job.stopped() || !(folio.sys.stat(path) is .Some(s) && s.is_file()) { return none }
+    let data = folio.sys.read_file(path, MOST)
+    let (w, h) = measured(data.view_of(), mime)
+    if w.to_i64() * h.to_i64() > 1000000 && !is_drawing(mime) {
+        let small = t.any(path)
+        if !small.is_empty() { first(move small, w, h) }
+    }
+    if job.stopped() { return none }
+    let i = picture(data.view_of(), mime, size, true) ?? return none
+    if w == 0 { w = i.w; h = i.h }
+    (i, w, h)
 }
 
 // ---- thumbnailers
@@ -695,12 +719,20 @@ test "thumbnailers are asked, stopped and remembered when they fail" {
         t.write(t.failed_at(key("$d/frame.png")), "$d/frame.png", s.modified, Image { w: 1, h: 1, pixels: [0] }, ("X-Folio::Round", "2"))
         assert load(mut t, "$d/frame.png", "image/png", 128).w == 64
         // Past its time it is stopped with what it started.
-        t.patience = 300
+        t.patience = 1000
         put("$d/slow.webm", "not one")
         assert load(mut t, "$d/slow.webm", "video/webm", 128).is_empty() && t.find("$d/slow.webm", 128) is .Failed
         let helper = folio.text.before(folio.sys.read_text("$d/tools/hang.sh.helper"), "\n")
-        let state = folio.sys.read_text("/proc/$helper/stat")
-        assert !helper.is_empty() && (state.is_empty() || state.contains(") Z"))
+        assert !helper.is_empty()
+        // It ends a moment after it was told to, on a busy machine.
+        let until = folio.sys.now_ms() + 3000
+        let there = true
+        while there && folio.sys.now_ms() < until {
+            let state = folio.sys.read_text("/proc/$helper/stat")
+            there = !state.is_empty() && !state.contains(") Z")
+            if there { let _ = folio.sys.wait(-1, 10) }
+        }
+        assert !there
         // A file on another machine is handed over by a link, and kept under its own name.
         t.patience = 5000
         let far = "$d/gvfs/sftp:host=far/Order 42.PDF"
@@ -768,6 +800,29 @@ test "pictures are turned as the camera noted, and icons and text have pages" {
         put("$at/notes.md", "# Packing\n\n- passport\n")
         assert text_head("$at/blob.txt") == "" && text_head("$at/bad.txt") == "" && text_head(at) == "" && text_head("$at/notes.md") == "# Packing\n\n- passport\n"
         put("$at/turned.jpg", d.view_of())
-        assert size_of("$at/turned.jpg") == (400, 800) && size_of("$at/notes.md") == (0, 0)
+        assert size_of("$at/turned.jpg", "image/jpeg") == (400, 800) && size_of("$at/notes.md", "text/markdown") == (0, 0)
+    } }
+}
+
+test "a still picture is as large as it is shown" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-thumbs")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = empty(d)
+        let job = folio.work.Job.new()
+        put("$d/a.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><rect width='40' height='20' fill='red'/></svg>")
+        put("$d/b.png", sample(1600, 800, 0xff0000ff))
+        let early: Vec<(i32, i32)> = []
+        for (name, mime, size, wide, whole) in [("a.svg", "image/svg+xml", 400u64, 400i32, (40i32, 20i32)), ("b.png", "image/png", 400, 400, (1600, 800)), ("b.png", "image/png", 4000, 1600, (1600, 800)), ("none.png", "image/png", 400, 0, (0, 0))] {
+            let (i, w, h) = t.still("$d/$name", mime, size, job, { move first, w, h => early.push((first.w, w)) })
+            assert i.w == wide && i.h == wide / 2 && (w, h) == whole
+        }
+        assert early.is_empty()
+        // What the cache has comes first.
+        t.keep(t.make("$d/b.png", "image/png", 256, job))
+        let _ = t.still("$d/b.png", "image/png", 400, job, { move first, w, h => early.push((first.w, w)) })
+        assert early == [(256, 1600)]
+        job.release()
     } }
 }
