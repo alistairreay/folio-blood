@@ -50,6 +50,8 @@ pub struct Facts {
     pub high: i32 = 0,
     /// The first lines of a text, or the names in an archive.
     pub text: str = "",
+    /// The preview has more to show of it than its icon.
+    pub shows: bool = false,
     /// The programs that can open it, and the name of the one that does.
     pub apps: Vec<folio.apps.App> = [],
     pub app: str = "",
@@ -112,6 +114,7 @@ pub fn Facts.tell(mut f: Facts, types: folio.mime.Types, q: Query) needs { folio
         if told != folio.mime.UNKNOWN { f.mime = told; f.kind = types.refined(f.kind, f.mime, extension) }
     }
     f.head = std.bytes.Bytes.new()
+    f.shows = folio.preview.viewer_for(types, f.mime, f.dir, extension) != .Other
     f.title = types.title(f.mime, q.language)
     f.kinds = types.ancestry(f.mime)
 }
@@ -148,12 +151,23 @@ pub enum Wish { Describe(u64), Names(u64, str), Stop(u64) }
 // What can be pressed.
 pub const OPENS: u32 = 1
 pub const MAIN: u32 = 2
+pub const SHOWS: u32 = 3
+
+/// Where it is shown: after the columns, at the side of a grid or a list, or, like that or from below,
+/// on a sheet over them.
+@derive(Copy, Eq)
+pub enum Place { Column, Side, Below }
+
+/// What else it looks like that for: what the pointer is on, whether the keyboard is on the button for
+/// programs, how much room the drive has, or -1, and whether it is in a file dialog.
+@derive(Copy, Eq)
+pub struct Look { pub place: Place = .Column, pub epoch: u64 = 0, pub over: u32 = 0, pub keyed: bool = false, pub free: i64 = -1, pub chooser: bool = false }
 
 /// A picture as it is asked for.
 struct Shot { path: str, mime: str, modified: i64, sharp: bool }
 
 @derive(Copy, Eq)
-struct Drawn { version: u64 = 0, epoch: u64 = 0, w: f64 = 0.0, h: f64 = 0.0, over: u32 = 0, keyed: bool = false, free: i64 = -1 }
+struct Drawn { version: u64 = 0, w: f64 = 0.0, h: f64 = 0.0, look: Look = Look {} }
 
 pub struct Details {
     pub item: Option<Item> = .None,
@@ -334,8 +348,17 @@ priv fn Details.summary(d: Details, w: folio.words.Words, i: Item) -> str {
         _ => w.fill(w.tr("%1 · %2"), [if d.facts is .Some(f) && !f.title.is_empty() { f.title.clone() } else { d.mime(i) }, w.size(i.size)]),
     }
 }
-/// What the button says; nothing when there is none.
-pub fn Details.button(d: Details, w: folio.words.Words) -> str {
+/// Whether some program opens it, as far as that is known.
+priv fn Details.opens(d: Details) -> bool { !(d.facts is .Some(f) && f.file && !f.extracts && f.apps.is_empty()) || d.is_trashed() || d.is_noting() }
+/// Whether touch mode has a button for its preview: a tap brings these details rather than that.
+pub fn Details.can_show(d: Details) -> bool {
+    let .Some(i) = d.item else { return false }
+    if !is_file(i) || d.is_trashed() || d.is_noting() { return false }
+    if d.facts is .Some(f) { f.shows && !f.dir } else { i.kind is .Image | .Video | .Audio | .Pdf | .Text | .Code | .Archive }
+}
+/// What the button says; nothing when there is none. In touch mode it says so when it can't open the
+/// file, rather than answer a tap with a message.
+pub fn Details.button(d: Details, w: folio.words.Words, touch: bool = false) -> str {
     let .Some(i) = d.item else { return "" }
     if d.is_trashed() || d.is_noting() { return w.tr("Restore") }
     let kind = d.kind(i)
@@ -343,6 +366,7 @@ pub fn Details.button(d: Details, w: folio.words.Words) -> str {
     if kind == .Folder { return w.tr("Open folder") }
     if d.facts is .Some(f) {
         if f.extracts { return w.tr("Extract") }
+        if touch && !d.opens() { return w.tr("No app opens this") }
         if !f.app.is_empty() { return w.fill(w.tr("Open with %1"), [f.app.clone()]) }
     }
     w.tr("Open")
@@ -364,23 +388,48 @@ pub fn Details.menu_spot(d: Details) -> folio.scene.Box { d.spot }
 
 // ---- drawing
 
-/// Draws it when something changed. `at` is where the pane is, `over` what the pointer is on.
-pub fn Details.draw(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, at: folio.scene.Box, view: folio.scene.Box, epoch: u64, over: u32, keyed: bool, free: i64, chooser: bool, scale: f64) needs { folio.sys.Sys } {
-    if at.w <= 0.0 || d.item.is_none() { l.empty(); d.drawn = Drawn {}; return }
-    let state = Drawn { version: d.version, epoch, w: at.w, h: at.h, over, keyed, free }
+/// Draws it when something changed. `at` is where the pane is.
+pub fn Details.draw(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, at: folio.scene.Box, view: folio.scene.Box, look: Look, scale: f64) needs { folio.sys.Sys } {
+    if at.w <= 0.0 || d.item.is_none() && look.place == .Column { l.empty(); d.drawn = Drawn {}; return }
+    let state = Drawn { version: d.version, w: at.w, h: at.h, look }
     if state != d.drawn {
         d.drawn = state
+        let whole = folio.scene.box(0.0, 0.0, at.w, at.h)
+        let ground = k.theme.ground
+        if look.place != .Column { k.theme.ground = k.theme.dark }
         l.begin(scale)
         l.ground = k.theme.ground
-        if d.item is .Some(i) { let i = i.clone(); d.fill(mut l, mut k, i, folio.scene.box(0.0, 0.0, at.w, at.h), over, keyed, free, chooser) }
+        edge(mut l, mut k, whole, look.place)
+        if look.place == .Below {
+            whole.w = std.num.min(at.w, k.at(420.0))
+            whole.x = ((at.w - whole.w) / 2.0).floor()
+            whole.y = 16.0
+            whole.h -= 16.0
+        }
+        if d.item is .Some(i) { let i = i.clone(); d.fill(mut l, mut k, i, whole, look) }
+        else { let _ = k.ink.label(mut l, whole, k.tr("Nothing selected"), k.style(13.0, k.theme.second), .Center) }
         l.end()
+        k.theme.ground = ground
     }
     l.shown = true
     l.box = l.area(at).and(l.area(view))
     l.at = folio.scene.Spot { x: l.px(at.x), y: l.px(at.y) }
 }
+/// The line towards the files, and what a finger pulls a sheet from below by.
+priv fn edge(mut l: folio.scene.Layer, mut k: folio.kit.Kit, whole: folio.scene.Box, place: Place) {
+    let line = folio.theme.over(k.theme.ground, k.theme.ink, 0.12)
+    match place {
+        .Column => {},
+        .Side => l.fill(l.area(k.side(folio.scene.box(0.0, 0.0, 1.0, whole.h), whole)), line),
+        .Below => {
+            l.fill(l.area(folio.scene.box(0.0, 0.0, whole.w, 1.0)), line)
+            l.round(mut k.ink.masks, l.area(folio.scene.box(((whole.w - 44.0) / 2.0).floor(), 8.0, 44.0, 4.0)), k.corner(2.0) * l.scale, folio.theme.over(k.theme.ground, k.theme.ink, 0.3))
+        },
+    }
+    l.part()
+}
 
-priv fn Details.fill(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i: Item, whole: folio.scene.Box, over: u32, keyed: bool, free: i64, chooser: bool) needs { folio.sys.Sys } {
+priv fn Details.fill(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i: Item, whole: folio.scene.Box, look: Look) needs { folio.sys.Sys } {
     let t = k.theme.clone()
     let inner = whole.inset(28.0, 28.0)
     if inner.w < 40.0 { return }
@@ -396,18 +445,24 @@ priv fn Details.fill(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.
     let small = k.style(12.0, t.second)
     let line = k.ink.line_height(small.size)
     let names = shown.to_f64() * step + 4.0 + line
-    let rows = d.rows(mut k, free, chooser)
+    let rows = d.rows(mut k, look.free, look.chooser)
     let chip = std.num.max(k.at(28.0), line + 8.0)
     let facts = std.num.max(rows.len().to_f64() - 1.0, 0.0) * 12.0
     for r in rows { facts += if r.pick { chip } else { line } }
-    let text = if chooser { "" } else { d.button(k.words) }
-    let button = if text.is_empty() { 0.0 } else { k.at(40.0) }
+    let text = if look.chooser { "" } else { d.button(k.words, k.touch) }
+    let shows = k.touch && d.can_show()
+    let button = k.tall(40.0)
+    let count: f64 = if text.is_empty() && !shows { 0.0 } else if text.is_empty() || !shows { 1.0 } else { 2.0 }
+    let foot = count * button + std.num.max(count - 1.0, 0.0) * gap
     let full = (std.num.min(inner.w * 0.75, whole.h * 0.55) + 0.5).floor()
-    let gaps = if button > 0.0 { 4.0 } else { 3.0 }
-    let high = std.num.min(std.num.max(inner.h - gaps * gap - names - facts - button, 120.0), full)
+    let gaps = if foot > 0.0 { 4.0 } else { 3.0 }
+    let room = inner.h - gaps * gap - names - facts - foot
+    // In a low window a sheet does without the picture, and its buttons share a line.
+    let low = look.place != .Column && room < 48.0
+    let high = if low { 0.0 } else { std.num.min(std.num.max(room, if look.place == .Column { 120.0 } else { 48.0 }), full) }
 
-    d.draw_picture(mut l, mut k, i, folio.scene.box(inner.x, inner.y, inner.w, high))
-    let y = inner.y + high + gap
+    let y = inner.y
+    if !low { d.draw_picture(mut l, mut k, i, folio.scene.box(inner.x, y, inner.w, high)); y += high + gap }
     for n in 0..shown {
         let end = if n + 1 == shown { i.name.len() } else { lines[n].1 }
         let _ = k.ink.label(mut l, folio.scene.box(x, y, wide, step), i.name[lines[n].0..end].clone(), name, k.near())
@@ -425,21 +480,35 @@ priv fn Details.fill(mut d: Details, mut l: folio.scene.Layer, mut k: folio.kit.
         let h = if r.pick { chip } else { line }
         let _ = k.ink.label(mut l, k.side(folio.scene.box(x, y, std.num.min(labels, wide), h), own), r.label, small, k.near())
         let value = folio.scene.box(x + labels + 16.0, y, std.num.max(wide - labels - 16.0, 0.0), h)
-        if r.pick { d.draw_pick(mut l, mut k, value, own, over == OPENS, keyed) } else { let _ = k.ink.label(mut l, k.side(value, own), r.value, ink, k.far(), r.middle) }
+        if r.pick { d.draw_pick(mut l, mut k, value, own, look.over == OPENS, look.keyed) } else { let _ = k.ink.label(mut l, k.side(value, own), r.value, ink, k.far(), r.middle) }
         y += h + 12.0
     }
-    if button > 0.0 {
-        let b = folio.scene.box(x, inner.y + inner.h - button, wide, button)
-        // Short of room, it stays under what is above it, with the gaps around the stretch between.
-        b.y = std.num.max(b.y, y - 12.0 + 2.0 * gap)
-        let off = d.is_noting()
-        l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * l.scale, if over == MAIN && !off { folio.theme.mix(t.accent, 0xffffffff, 0.08) } else { t.accent })
-        if !off { l.hit(l.area(b), MAIN) }
-        let enter = k.style(13.0, t.accent_ink)
-        let sign = k.ink.width("⏎", enter).ceil()
-        let _ = k.ink.label(mut l, k.side(folio.scene.box(b.x + 14.0, b.y, b.w - 33.0 - sign, b.h), b), text, k.bold(13.0, t.accent_ink), k.near())
-        let _ = k.ink.label(mut l, k.side(folio.scene.box(b.x + b.w - 14.0 - sign, b.y, sign, b.h), b), "⏎", enter, .Center)
+    // Short of room, the buttons stay under what is above them, with the gaps around the stretch between.
+    let foot = if low { button } else { foot }
+    let b = folio.scene.box(x, std.num.max(inner.y + inner.h - foot, y - 12.0 + (if low { gap } else { 2.0 * gap })), wide, button)
+    if shows {
+        let own = b
+        if low && count > 1.0 { own.w = ((wide - 12.0) / 2.0).floor(); b.w = wide - own.w - 12.0; b.x += own.w + 12.0; own = k.side(own, folio.scene.box(x, 0.0, wide, 0.0)); b = k.side(b, folio.scene.box(x, 0.0, wide, 0.0)) }
+        else { b.y += button + gap }
+        folio.controls.button(mut l, mut k, own, k.tr("Preview"), .Plain, folio.controls.State { hover: look.over == SHOWS })
+        l.hit(l.area(own), SHOWS)
     }
+    if !text.is_empty() { d.draw_main(mut l, mut k, b, text, look.over == MAIN) }
+}
+/// The button that opens the file.
+priv fn Details.draw_main(d: Details, mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, text: str, hover: bool) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let opens = !k.touch || d.opens()
+    let off = d.is_noting() || !opens
+    let ground = if hover && !off { folio.theme.mix(t.accent, 0xffffffff, 0.08) } else { t.accent }
+    let ink = t.accent_ink
+    if !opens { ground = folio.theme.over(t.ground, ground, 0.45); ink = folio.theme.over(t.ground, ink, 0.45) }
+    l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * l.scale, ground)
+    if !off { l.hit(l.area(b), MAIN) }
+    let enter = k.style(13.0, ink)
+    let sign = if opens { k.ink.width("⏎", enter).ceil() } else { 0.0 }
+    let _ = k.ink.label(mut l, k.side(folio.scene.box(b.x + 14.0, b.y, b.w - (if opens { 33.0 } else { 28.0 }) - sign, b.h), b), text, k.bold(13.0, ink), k.near())
+    if opens { let _ = k.ink.label(mut l, k.side(folio.scene.box(b.x + b.w - 14.0 - sign, b.y, sign, b.h), b), "⏎", enter, .Center) }
 }
 
 /// The button that names the program for the file, and lists the others.

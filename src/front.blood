@@ -211,6 +211,8 @@ pub fn Front.touch(mut f: Front) { f.version += 1 }
 
 fn layer(half: u64, n: u64) -> u64 { HALF + half * EACH + n }
 pub fn acts(half: u64) -> u64 { layer(half, ACTS) }
+/// A length that grows with the text.
+fn Front.grown(f: Front, v: f64) -> f64 { (v * f.text + 0.5).floor() }
 /// How much of the window the sidebar takes, with the line beside it: nothing where it lies over the files.
 pub fn Front.left(f: Front, k: folio.kit.Kit) -> f64 { if f.form == .Wide { k.at(190.0) + 1.0 } else { 0.0 } }
 priv fn nowhere() -> folio.scene.Box { folio.scene.box(0.0, 0.0, 0.0, 0.0) }
@@ -630,15 +632,18 @@ priv fn Front.draw_details(mut f: Front, mut k: folio.kit.Kit, i: u64, scale: f6
     let over: u32 = match f.over { .Details(h, what, _) if h == i && !f.keyboard => what, _ => 0 }
     let keyed = f.keyboard && f.focus == .Details && f.active == i && !f.pop.is_open()
     let n = layer(i, DETAILS)
-    let (at, view, free) = (f.halves[i].pane.details, f.halves[i].pane.view, f.halves[i].free)
-    f.halves[i].details.draw(mut f.scene.layers[n], mut k, at, view, f.epoch, over, keyed, free, f.chooser, scale)
+    // They have one place to be drawn in, and that is the sheet while it shows.
+    if folio.sheet.covers(f, i) { f.scene.layers[n].shown = false; return }
+    let (at, view) = (f.halves[i].pane.details, f.halves[i].pane.view)
+    let look = folio.details.Look { place: if f.halves[i].pane.mode == .Columns { .Column } else { .Side }, epoch: f.epoch, over, keyed, free: f.halves[i].free, chooser: f.chooser }
+    f.halves[i].details.draw(mut f.scene.layers[n], mut k, at, view, look, scale)
 }
 /// Whether the keyboard can go to a half's details: only while there is a program to pick there.
 pub fn Front.details_take_keys(f: Front, i: u64) -> bool { !f.chooser && f.halves[i].pane.details.w > 0.0 && f.halves[i].details.item.is_some() && f.halves[i].details.can_pick() }
 /// The files have the keyboard again when what had it is gone.
 pub fn Front.leave_details(mut f: Front) { if f.focus == .Details && !f.details_take_keys(f.active) { f.focus = .Files; f.touch() } }
 /// Where the button for programs is.
-pub fn Front.programs_spot(f: Front) -> folio.scene.Box { let (b, at) = (f.halves[f.active].details.menu_spot(), f.halves[f.active].pane.details); folio.scene.box(at.x + b.x, at.y + b.y, b.w, b.h) }
+pub fn Front.programs_spot(f: Front) -> folio.scene.Box { let (b, at) = (f.halves[f.active].details.menu_spot(), if folio.sheet.covers(f, f.active) { folio.sheet.place(f) } else { f.halves[f.active].pane.details }); folio.scene.box(at.x + b.x, at.y + b.y, b.w, b.h) }
 
 /// What stands in for files when there are none.
 priv fn Front.draw_note(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, i: u64, scale: f64) needs { folio.sys.Sys } {

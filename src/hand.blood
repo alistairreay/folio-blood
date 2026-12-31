@@ -409,15 +409,29 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
         },
         .Details(i, what, _) if now == h.over => {
             activate(mut f, i)
-            if what == folio.details.OPENS { f.focus = .Details; f.touch(); d.wants.push(.Do(f.halves[i].pane.id, .ProgramsMenu)) }
-            else { to_files(mut f, mut d); if what == folio.details.MAIN { if f.halves[i].details.press(f.halves[i].pane.id) is .Some(w) { d.wants.push(w) } } }
+            if what == folio.details.OPENS { f.focus = .Details }
+            details_click(mut f, mut d, what)
         },
+        .Sheet(what, _) if now == h.over => details_click(mut f, mut d, what),
         .Foot(what) if now == h.over => foot(mut f, mut d, what),
         .Act(i, what) if now == h.over => { activate(mut f, i); folio.picking.press_bar(mut f, mut d, i, what) },
         .Ask(what) if now == h.over => foot_click(mut f, mut d, what),
         .Side(what, n) if now == h.over || what == folio.side.ROW && row_under(now) == n.to_i64() => side_click(mut f, mut d, what, n.to_u64()),
         .Blank(i) => if twice && !h.path.is_empty() { let path = std.mem.replace(mut h.path, ""); to_files(mut f, mut d); f.halves[i].pane.open(mut d, path) },
         _ => {},
+    }
+}
+
+/// A button of the details, beside the files or over them.
+priv fn details_click(mut f: folio.front.Front, mut d: folio.desk.Desk, what: u32) {
+    let i = f.active
+    if what == folio.details.OPENS { f.touch(); d.wants.push(.Do(number(f), .ProgramsMenu)); return }
+    to_files(mut f, mut d)
+    if what == folio.details.SHOWS { d.wants.push(.Do(number(f), .Preview(f.halves[i].pane.here.folder.current()))) }
+    if what == folio.details.MAIN {
+        if f.halves[i].details.press(number(f)) is .Some(w) { d.wants.push(w) }
+        // The folder that opens is what is looked at next.
+        if f.sheet.open && f.halves[i].details.item is .Some(item) && item.kind == .Folder { f.sheet.go(false) }
     }
 }
 
@@ -935,6 +949,7 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
             _ => {},
         }
     }
+    if f.sheet.open && sym == folio.keys.ESCAPE { f.sheet.go(false); return }
     if bare && s.text == '/' && f.halves[i].pane.path() != folio.folder.RECENT { f.focus = .Files; search(mut f, mut d); return }
     match f.focus {
         .Side => side_key(mut f, mut d, s, sym),

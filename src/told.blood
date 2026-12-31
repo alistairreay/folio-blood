@@ -37,12 +37,16 @@ pub fn front(f: folio.front.Front, k: folio.kit.Kit) -> Vec<folio.access.Thing> 
     for i in 0..f.halves.len() {
         let l = f.scene.layers[folio.front.layer(i, folio.front.FRAME)]
         if l.shown { for h in l.hits { bar(f, w, i, h, place(l, h), shut, free, mut out) } }
-        let l = f.scene.layers[folio.front.layer(i, folio.front.DETAILS)]
-        if l.shown { for h in l.hits {
-            let keyed = free && f.keyboard && f.focus == .Details && f.active == i
-            if h.what == folio.details.MAIN { out.push(button("open_$i", f.halves[i].details.button(w), place(l, h), shut, keyed)) }
-            else if h.what == folio.details.OPENS { out.push(button("opens_$i", f.halves[i].details.opener(w), place(l, h), shut)) }
-        } }
+        for n in [folio.front.layer(i, folio.front.DETAILS), folio.front.SHEET] {
+            let l = f.scene.layers[n]
+            if !l.shown || n == folio.front.SHEET && !folio.sheet.covers(f, i) { continue }
+            for h in l.hits {
+                let keyed = free && f.keyboard && f.focus == .Details && f.active == i
+                if h.what == folio.details.MAIN { out.push(button("open_$i", f.halves[i].details.button(w), place(l, h), shut, keyed)) }
+                else if h.what == folio.details.OPENS { out.push(button("opens_$i", f.halves[i].details.opener(w), place(l, h), shut)) }
+                else if h.what == folio.details.SHOWS { out.push(button("shows_$i", w.tr("Preview"), place(l, h), shut)) }
+            }
+        }
     }
     let l = f.scene.layers[folio.front.ASK]
     if f.chooser && l.shown { for h in l.hits {
