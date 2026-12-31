@@ -280,3 +280,90 @@ test "flying through a folder reads only where it stops" {
         assert r.done().split("still").len() == 2
     } }
 }
+
+/// Whether a buffer that is brought up to date, and what the graphics processor draws, are what the
+/// software paints anew. Answers how many bytes the latter was sent.
+priv fn Rig.compare(mut r: Rig, mut g: folio.gpu.Gpu, t: folio.gpu.Target, map: u64, mut shown: folio.scene.Shown, what: str) -> u64 needs { folio.sys.Sys, folio.gpu.Gl } {
+    let s = r.view.scene
+    let whole: Vec<u32> = []
+    folio.soft.paint(s, r.kit.ink, s.whole(), mut whole)
+    let pixels: Vec<u32> = []
+    let _ = folio.soft.renew(map, s, r.kit.ink, s.changes(shown, true), mut pixels)
+    s.note(mut shown)
+    let have = std.bytes.Bytes.new()
+    have.resize(whole.len() * 4, 0)
+    folio.sys.Sys.copy_from(mut have.slice_mut(0, whole.len() * 4), map)
+    let sent = g.sent
+    // The driver takes the pictures' pixels over, and the software wants them again.
+    let pictures = r.kit.ink.pictures.clone()
+    for _ in 0..20 { g.paint(s, mut r.kit.ink, 1, t, 0); if !g.is_late(1) { break } }
+    r.kit.ink.pictures = move pictures
+    let hard = g.pixels(t, s.w, s.h)
+    let off: u64 = 0
+    for i in 0..whole.len() {
+        if std.bytes.load_u32_le(have.view_of(), i * 4) != whole[i] { let _ = folio.sys.write_all(2, "$what: the buffer is wrong at ${i.to_i32() % s.w}, ${i.to_i32() / s.w}\n"); assert false }
+        for c in 0u64..3u64 { if ((whole[i] >> (16 - c * 8).to_u32() & 255).to_i32() - hard.byte(i * 4 + c).to_i32()).abs() > 6 { off += 1; break } }
+    }
+    if off > 0 { let _ = folio.sys.write_all(2, "$what: $off pixels differ\n"); assert false }
+    g.sent - sent
+}
+priv fn speckled(w: i32, h: i32, by: u32) -> folio.thumbs.Image {
+    let i = folio.thumbs.Image { w, h }
+    for y in 0..h { for x in 0..w { i.pixels.push(0xff000000 | (x * 255 / w).to_u32() << 16 | (y * 255 / h).to_u32() << 8 | by) } }
+    i
+}
+
+test "both painters show the same, and scrolling sends little" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let opened = match folio.gpu.open(-1, []) { .Ok(g) => g, .Err(why) => { let _ = folio.sys.write_all(2, "left out, because $why\n"); return } }
+        let g = opened
+        put("$d/a.mp4", "x")
+        put("$d/b.png", "x")
+        put("$d/c.txt", std.text.repeat("a line of words\n", 3000))
+        let r = shows(d, "a.mp4")
+        let font = folio.child.run(["fc-match", "-f", "%{file}|%{index}|%{fontvariations}", "monospace"]).out
+        r.kit.ink.set_fonts(font, font)
+        r.view.renew()
+        r.settle()
+        let .Some(t) = g.target(1100, 760) else { assert false; return }
+        let map = folio.sys.pages(1100 * 760 * 4)
+        let shown = folio.scene.Shown.nothing()
+        for n in 0u32..3u32 {
+            let next = speckled(320, 180, n * 100)
+            r.view.played(mut r.kit, folio.media.Now { duration: 9000, position: n.to_i64() * 900, w: 320, h: 180 }, mut next, true)
+            r.settle()
+            let _ = r.compare(mut g, t, map, mut shown, "picture $n of a film")
+        }
+        r.key(folio.keys.RIGHT)
+        r.view.came(mut r.kit, .Still, .Still(speckled(900, 700, 50), 900, 700), true)
+        r.settle()
+        let _ = r.compare(mut g, t, map, mut shown, "a picture")
+        r.view.zoom_to(1.7, 300.0, 500.0)
+        r.settle()
+        let _ = r.compare(mut g, t, map, mut shown, "a picture that is zoomed")
+        r.view.zoom_to(16.0, 300.0, 500.0)
+        r.view.scale = 2.0
+        r.settle()
+        assert r.view.scene.layers[PAGE].shots[0].area.wide() <= 2 * 1200
+        r.view.scale = 1.0
+        r.key(folio.keys.RIGHT)
+        let _ = r.compare(mut g, t, map, mut shown, "a text")
+        let (quiet, most): (u32, u64) = (0, 0)
+        for step in 1..121 {
+            r.view.down.jump(step.to_f64() * 12.0)
+            r.settle()
+            let sent = if step % 20 == 0 { r.compare(mut g, t, map, mut shown, "a text that was scrolled $step times") } else { let was = g.sent; g.paint(r.view.scene, mut r.kit.ink, 1, t, 0); g.sent - was }
+            if sent == 0 { quiet += 1 }
+            most = std.num.max(most, sent)
+        }
+        // Each half of a view that comes into reach is sent, and nothing else.
+        if quiet < 110 || most > 60000 { let _ = folio.sys.write_all(2, "$quiet frames sent nothing, others up to $most bytes\n"); assert false }
+        assert !g.failed()
+        folio.sys.Sys.munmap(map, 1100 * 760 * 4)
+        g.drop(t)
+        g.close()
+    }
+}
