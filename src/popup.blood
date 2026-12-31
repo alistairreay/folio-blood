@@ -422,6 +422,24 @@ priv fn Dialog.changed(mut d: Dialog, i: u64) {
     }
     if d.rows.is_some() { d.narrow() }
 }
+/// What a drive can be formatted as is known now, maybe only after the dialog was opened. What was
+/// picked stays so. Gives its place, or nothing when no drive is about to be formatted.
+pub fn Popup.set_kinds(mut p: Popup, move kinds: Vec<(str, str)>) -> Option<u64> {
+    let .Some(found) = p.take() else { return .None }
+    let d = found
+    let at: Option<u64> = .None
+    if !kinds.is_empty() && std.mem.replace(mut d.drive, .None) is .Some(v) {
+        let v = v
+        let now = v.kinds[v.kind].0.clone()
+        v.kinds = move kinds
+        v.kind = 0
+        for n in 0..v.kinds.len() { if v.kinds[n].0 == now { v.kind = n } }
+        at = .Some(v.kind)
+        d.drive = .Some(v)
+    }
+    p.dialog = .Some(d)
+    at
+}
 /// The filesystem was picked, and with it how long a name may be.
 pub fn Popup.set_system(mut p: Popup, n: u64, most: u64) {
     let .Some(found) = p.take() else { return }

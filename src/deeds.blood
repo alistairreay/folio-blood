@@ -348,7 +348,7 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
         },
         .Burnt { path, identity } => a.write(pane) { mut d => d.burn(path, identity) },
         .Format { root } => {
-            if a.drives.kinds.is_empty() { a.drives.wanted.push(.Kinds) }
+            a.drives.wanted.push(.Kinds)
             if a.drives.disk_at(root) is .Some(d) { a.ask(i, pane, a.ask_format(h, d)) }
         },
         .Plugin { plugin, action, paths, target } => if std.mem.take(mut a.plugins) is .Some(p) { let p = p; let run = p.act(plugin, action, paths, target); a.plugins = .Some(p); a.started(pane, run) },
@@ -510,6 +510,9 @@ fn App.tidings(mut a: App) needs { folio.sys.Sys, std.sys.Env } {
         let pane = if a.writing is .Some(w) { w.pane } else if a.current() is .Some((i, h)) { a.wins[i].front.halves[h].pane.id } else { 0 }
         match t {
             .Changed => a.rows = true,
+            .Kinds => {
+                for i in 0..a.wins.len() { if a.wins[i].front.pop.set_kinds(a.drives.kinds.map { k => (k.id.clone(), k.name.clone()) }) is .Some(n) { a.wins[i].front.pop.set_system(n, a.drives.kinds[n].most); a.wins[i].dirty = true } }
+            },
             .Leave(root) => {
                 if folio.text.inside(folio.sys.here(), root) { a.place = a.desk.home.clone(); folio.sys.go(a.place) }
                 for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() {
