@@ -219,6 +219,11 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
         a.wins[i].typing = typing
     }
     if !a.kit.missing.is_empty() { let more = std.mem.replace(mut a.kit.missing, []); for m in move more { a.pictures.push(move m) } }
+    if a.kit.is_full() {
+        let held: Map<u32, bool> = Map.new()
+        for w in a.wins { w.front.scene.hold(mut held) }
+        a.kit.make_room(held)
+    }
 }
 
 // ---- what happens to a window

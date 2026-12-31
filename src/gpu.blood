@@ -49,45 +49,46 @@ priv const BYTE: u32 = 0x1401
 priv const SHORT: u64 = 0x1402
 priv const ALPHA: u32 = 0x1906
 priv const RGBA: u32 = 0x1908
+priv const BGRA: u32 = 0x80E1
 
 /// Colours leave the vertices multiplied by their alpha. `turn` is how the picture is rotated,
 /// `place` where the layer's contents begin and how much of it shows. There are three programs,
-/// none with a branch: rectangles, masks and pictures. Where in the atlas a mask lies comes from
+/// none with a branch: rectangles, masks and pictures. Where in a texture something lies comes from
 /// the vertices as it is: a program that works it out for each pixel can't have the texture read
-/// ahead.
+/// ahead. Colours need no more than the least precision; places in a large texture need the most.
 priv const VERTEX: str = "
-attribute vec2 at; attribute vec4 color; attribute vec2 from;
-uniform vec2 size; uniform vec4 turn; uniform vec2 atlas_size; uniform vec4 place;
-varying vec2 v_from; varying mediump vec4 v_color;
+attribute vec2 at; attribute vec4 color;
+uniform vec2 size; uniform vec4 turn; uniform vec4 place;
+varying lowp vec4 v_color;
+#ifdef TEXTURED
+attribute vec2 from; uniform vec2 atlas_size; varying vec2 v_from;
+#endif
 void main() {
     vec2 p = (at + place.xy) * size - 1.0;
-    v_from = from * atlas_size; v_color = vec4(color.bgr * color.a, color.a) * place.z;
+    v_color = vec4(color.bgr * color.a, color.a) * place.z;
+#ifdef TEXTURED
+    v_from = from * atlas_size;
+#endif
     gl_Position = vec4(dot(p, turn.xy), dot(p, turn.zw), 0.0, 1.0);
 }
 "
+priv const TEXTURED: str = "#define TEXTURED\n"
 priv const FLAT: str = "
-varying mediump vec4 v_color;
+varying lowp vec4 v_color;
 void main() { gl_FragColor = v_color; }
 "
-priv const MASK: str = "
+priv const PRECISION: str = "
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
 precision mediump float;
 #endif
-varying vec2 v_from; varying mediump vec4 v_color;
-uniform sampler2D atlas;
-void main() { gl_FragColor = v_color * texture2D(atlas, v_from).a; }
+varying vec2 v_from; varying lowp vec4 v_color;
+uniform lowp sampler2D atlas;
 "
-priv const PICTURE: str = "
-#ifdef GL_FRAGMENT_PRECISION_HIGH
-precision highp float;
-#else
-precision mediump float;
-#endif
-varying vec2 v_from; varying mediump vec4 v_color;
-uniform sampler2D atlas;
-void main() { gl_FragColor = texture2D(atlas, v_from).bgra * v_color.a; }
+priv const MASK: str = "void main() { gl_FragColor = v_color * texture2D(atlas, v_from).a; }
+"
+priv const PICTURE: str = "void main() { gl_FragColor = v_color * texture2D(atlas, v_from); }
 "
 
 /// The functions used, found by name in `Gpu.f`.
@@ -106,16 +107,19 @@ pub struct Plane { pub fd: i32, pub offset: u32, pub stride: u32 }
 /// takes the target closes them.
 pub struct Target { bo: u64 = 0, image: u64 = 0, render: u32 = 0, frame: u32 = 0, pub planes: Vec<Plane> = [], pub modifier: u64 = NO_MODIFIER }
 
-/// A program, and where its settings are.
+/// A program, where its settings are, and those it has: they stay from one frame to the next.
 @derive(Copy)
-struct Program { id: u32 = 0, size: i32 = -1, turn: i32 = -1, atlas_size: i32 = -1, place: i32 = -1 }
+struct Program { id: u32 = 0, size: i32 = -1, turn: i32 = -1, atlas_size: i32 = -1, place: i32 = -1, shape: (i32, i32, i32), atlas: (i32, i32), put: (folio.scene.Spot, u32) }
 
-/// Vertices drawn at once: from which on, as fours. `kind` is one of the programs, or GLASS.
+/// Vertices drawn at once: from which on, as fours. `kind` is one of the programs, and `mix` says
+/// that something shines through.
 @derive(Copy)
-struct Run { kind: u32, texture: u32, w: i32, h: i32, from: u64, count: u64 }
+struct Run { kind: u32, mix: bool, texture: u32, w: i32, h: i32, from: u64, count: u64 }
 
-/// What the driver keeps of a layer.
-struct Kept { window: u32, layer: u64, buffer: u32 = 0, room: u64 = 0, version: u32 = 0, epoch: u32 = 0, runs: Vec<Run> = [] }
+/// What the driver keeps of a layer. `area` is where its contents are.
+struct Kept { buffer: u32 = 0, version: u32 = 0, epoch: u32 = 0, area: folio.scene.Area = folio.scene.NOWHERE, runs: Vec<Run> = [] }
+/// The layers of a window. `late` when pictures in it are still to be sent.
+struct Shelf { window: u32, layers: Vec<Kept> = [], late: bool = false }
 
 /// Where a picture lies: its texture, and where in it.
 @derive(Copy)
@@ -142,21 +146,20 @@ pub struct Gpu {
     priv pictures: Vec<Place> = [],
     /// Counts the times what vertices say about textures became wrong.
     priv epoch: u32 = 1,
-    priv kept: Vec<Kept> = [],
+    priv shelves: Vec<Shelf> = [],
     priv elements: u32 = 0,
     /// The corners of a layer, as they go to the driver.
     priv sheet: Vec<u32> = [],
-    /// What is set already: the program, the texture, whether colours mix, the window's size and
-    /// turn for each program.
+    /// What is set already: the program, the texture, whether colours mix.
     priv program: u32 = 9,
     priv texture: u32 = 0,
     priv mixing: bool = false,
     /// The driver does not make the compositor wait for it, so this program has to.
     priv wait: bool = false,
+    /// Textures can have colours in the order they are kept in here.
+    priv straight: bool = false,
     /// Pictures' pixels that may still be sent before the next frame, so that none takes too long.
-    pub budget: i64 = 0,
-    /// Pictures had to wait: another frame is needed.
-    pub late: bool = false,
+    priv budget: i64 = 0,
     /// How much was asked of the driver, for `--bench`.
     pub draws: u64 = 0,
     pub sent: u64 = 0,
@@ -168,12 +171,10 @@ priv const WIDE: i32 = 1024
 priv const MOST: u64 = 4096
 /// Pictures up to this size share a texture.
 priv const SMALL: i32 = 96
-// Kinds of runs. The first three are programs.
+// The programs.
 priv const FLATS: u32 = 0
 priv const MASKS: u32 = 1
 priv const PICTURES: u32 = 2
-/// Rectangles something shines through.
-priv const GLASS: u32 = 3
 
 @inline
 priv fn low(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
@@ -196,6 +197,10 @@ priv fn Gpu.library(mut g: Gpu, file: str, names: str, must: bool = true) -> boo
     }
     true
 }
+
+/// What the driver has to hear before anything runs. Where the screen is built in upside down, it might
+/// turn what it draws by itself; this program does that, because only it can tell the compositor.
+pub const NO_TURN: (str, str) = ("MESA_GL_PREROTATE", "0")
 
 /// Opens the driver of the DRM device `fd`, which this takes over; -1 for one that draws into
 /// memory of its own, for tests. `modifiers` are the layouts the compositor can read. Answers
@@ -238,8 +243,10 @@ priv fn Gpu.start(mut g: Gpu) -> str needs { folio.sys.Sys, Gl } {
     if context == 0 { return "there is no OpenGL ES 2" }
     if low(g.do("eglMakeCurrent", g.display, 0, 0, context)) == 0 { return "OpenGL needs a surface" }
     g.wait = folio.sys.text_at(g.do("glGetString", 0x1F00)).starts_with("NVIDIA")
-    for source in [FLAT, MASK, PICTURE] {
-        let p = g.link(source)
+    let extensions = folio.sys.text_at(g.do("glGetString", 0x1F03))
+    g.straight = extensions.contains("GL_EXT_texture_format_BGRA8888")
+    for (vertex, fragment) in [(VERTEX.clone(), FLAT.clone()), ("$TEXTURED$VERTEX", "$PRECISION$MASK"), ("$TEXTURED$VERTEX", "$PRECISION$PICTURE")] {
+        let p = g.link(vertex, fragment)
         if p.id == 0 { return "the driver refuses the shaders" }
         g.programs.push(p)
     }
@@ -285,13 +292,14 @@ pub fn Gpu.close(mut g: Gpu) needs { folio.sys.Sys } {
     g.fd = -1
 }
 
-/// The vertices' program with that one for the pixels; its id is 0 when the driver refuses.
-priv fn Gpu.link(mut g: Gpu, fragment: str) -> Program needs { folio.sys.Sys, Gl } {
+/// A program for vertices and one for pixels; the id is 0 when the driver refuses.
+priv fn Gpu.link(mut g: Gpu, vertex: str, fragment: str) -> Program needs { folio.sys.Sys, Gl } {
+    let none = Program { shape: (0, 0, 0), atlas: (0, 0), put: (folio.scene.ORIGIN, 0xffff) }
     let program = low(g.do("glCreateProgram"))
     let ok: i32 = 0
     let page = folio.sys.pages(4096)
-    if page == 0 { return Program {} }
-    for (kind, source) in [(0x8B31u64, VERTEX.clone()), (0x8B30u64, fragment.clone())] {
+    if page == 0 { return none }
+    for (kind, source) in [(0x8B31u64, vertex.clone()), (0x8B30u64, fragment.clone())] {
         let shader = low(g.do("glCreateShader", kind))
         // The address of the text, then the text.
         folio.sys.Sys.copy_to(page, folio.sys.native([page + 64]).view_of())
@@ -303,13 +311,18 @@ priv fn Gpu.link(mut g: Gpu, fragment: str) -> Program needs { folio.sys.Sys, Gl
         let _ = g.do("glAttachShader", program.to_u64(), shader.to_u64())
     }
     folio.sys.Sys.munmap(page, 4096)
-    if ok == 0 { return Program {} }
+    if ok == 0 { return none }
     for (n, name) in [(0u32, "at\0"), (1u32, "color\0"), (2u32, "from\0")] { let _ = Gl.attribute_c(g.fp("glBindAttribLocation"), program, n, name) }
     let _ = g.do("glLinkProgram", program.to_u64())
     let _ = Gl.number_c(g.fp("glGetProgramiv"), program, 0x8B82, mut ok)
-    if ok == 0 { return Program {} }
+    if ok == 0 { return none }
     let where = g.fp("glGetUniformLocation")
-    Program { id: program, size: Gl.uniform_c(where, program, "size\0"), turn: Gl.uniform_c(where, program, "turn\0"), atlas_size: Gl.uniform_c(where, program, "atlas_size\0"), place: Gl.uniform_c(where, program, "place\0") }
+    none.id = program
+    none.size = Gl.uniform_c(where, program, "size\0")
+    none.turn = Gl.uniform_c(where, program, "turn\0")
+    none.atlas_size = Gl.uniform_c(where, program, "atlas_size\0")
+    none.place = Gl.uniform_c(where, program, "place\0")
+    none
 }
 
 // ---- buffers
@@ -418,87 +431,91 @@ pub fn Gpu.drop(g: Gpu, t: Target) needs { folio.sys.Sys, Gl } {
 /// that draws in tiles would have to fetch what is to stay, which takes longer than drawing it.
 /// `window` tells windows apart.
 pub fn Gpu.paint(mut g: Gpu, s: folio.scene.Scene, mut ink: folio.ink.Ink, window: u32, t: Target, quarters: i32) needs { folio.sys.Sys, Gl } {
-    g.late = false
+    let own = g.shelf(window)
     g.budget = BUDGET
     // Vertices first, so that nothing has to be sent while a picture is drawn.
     for _ in 0..4 {
         let epoch = g.epoch
+        g.shelves[own].late = false
         if g.generation != ink.masks.generation { g.generation = ink.masks.generation; g.empty() }
         g.forget_pictures(mut ink.pictures)
-        for n in 0..s.layers.len() { if s.layers[n].shown { g.keep(s.layers[n], n, window, mut ink) } }
+        for n in 0..s.layers.len() { g.keep(s.layers[n], own, n, mut ink) }
         if epoch == g.epoch { break }
     }
     let (w, h) = if quarters & 1 == 0 { (s.w, s.h) } else { (s.h, s.w) }
     let _ = g.do("glBindFramebuffer", FRAMEBUFFER, t.frame.to_u64())
     let _ = g.do("glViewport", 0, 0, w.to_u64(), h.to_u64())
-    let _ = g.do("glDisable", SCISSOR)
-    g.clear(s.page)
-    let turn: [f32; 4] = match quarters { 1 => [0.0, 1.0, -1.0, 0.0], 2 => [-1.0, 0.0, 0.0, -1.0], 3 => [0.0, -1.0, 1.0, 0.0], _ => [1.0, 0.0, 0.0, 1.0] }
-    let scale: [f32; 2] = [2.0f32 / s.w.to_f32(), 2.0f32 / s.h.to_f32()]
-    // Programs that know the size of this picture already.
-    let told: [bool; 3] = [false; 3]
-    let cut = false
+    let _ = Gl.color_c(g.fp("glClearColor"), part(s.page, 16), part(s.page, 8), part(s.page, 0), 1.0)
+    let _ = g.do("glClear", 0x4000)
+    let _ = g.do("glEnable", SCISSOR)
+    let cut = folio.scene.NOWHERE
     let under = folio.scene.NOWHERE
     for n in 0..s.layers.len() {
-        if !s.layers[n].shown { continue }
         let box = s.layers[n].box.and(s.whole())
-        if box.empty() { continue }
-        let whole = box == s.whole()
-        if whole == cut { let _ = g.do(if whole { "glDisable" } else { "glEnable" }, SCISSOR); cut = !whole }
-        if !whole {
+        if !s.layers[n].shown || box.empty() { continue }
+        // The first thing in a layer is its ground. It need not be drawn where it already is.
+        let spare: u64 = if s.layers[n].ground | 0xff000000 == s.page | 0xff000000 && s.layers[n].ground >> 24 == 255 && under.and(box).empty() { 1 } else { 0 }
+        if s.layers[n].ground != 0 { under = under.with(box) }
+        if g.shelves[own].layers[n].area.moved(s.layers[n].at).and(box).empty() && (spare == 1 || s.layers[n].ground == 0) { continue }
+        if box != cut {
+            cut = box
             let a = turned(box, s.w, s.h, quarters)
             let _ = g.do("glScissor", a.x0.to_u64(), a.y0.to_u64(), a.wide().to_u64(), a.high().to_u64())
         }
-        let ground = s.layers[n].ground
-        if ground != 0 && (ground | 0xff000000 != s.page | 0xff000000 || !under.and(box).empty()) { g.clear(ground) }
-        under = under.with(box)
-        let .Some(k) = g.find(window, n) else { continue }
-        if g.kept[k].runs.is_empty() { continue }
-        let _ = g.do("glBindBuffer", ARRAY.to_u64(), g.kept[k].buffer.to_u64())
-        g.point_at(0)
-        let base: u64 = 0
-        let placed: [bool; 3] = [false; 3]
-        for i in 0..g.kept[k].runs.len() {
-            let r = g.kept[k].runs[i]
-            let p = if r.kind == GLASS { FLATS } else { r.kind }
-            let program = g.programs[p.to_u64()]
-            if g.program != p { g.program = p; let _ = g.do("glUseProgram", program.id.to_u64()) }
-            if !told[p.to_u64()] {
-                told[p.to_u64()] = true
-                let _ = Gl.floats_c(g.fp("glUniform2fv"), program.size, 1, scale)
-                let _ = Gl.floats_c(g.fp("glUniform4fv"), program.turn, 1, turn)
-            }
-            if !placed[p.to_u64()] {
-                placed[p.to_u64()] = true
-                let at = s.layers[n].at
-                let _ = Gl.floats_c(g.fp("glUniform4fv"), program.place, 1, [at.x.to_f32(), at.y.to_f32(), s.layers[n].fade.to_f32() / 256.0, 0.0f32])
-            }
-            if p != FLATS {
-                g.look_at(r.texture)
-                let _ = Gl.floats_c(g.fp("glUniform2fv"), program.atlas_size, 1, [1.0f32 / r.w.to_f32(), 1.0f32 / r.h.to_f32()])
-            }
-            let mix = r.kind != FLATS || s.layers[n].fade < 256
-            if mix != g.mixing { g.mixing = mix; let _ = g.do(if mix { "glEnable" } else { "glDisable" }, 0x0BE2) } // GL_BLEND
-            let from = r.from
-            while from < r.from + r.count {
-                if from - base >= MOST { base = from; g.point_at(base) }
-                let count = std.num.min(r.from + r.count - from, MOST - (from - base))
-                let _ = g.do("glDrawElements", 4, count * 6, 0x1403, (from - base) * 12)
-                g.draws += 1
-                from += count
-            }
-        }
+        g.layer(own, n, spare, s, quarters)
     }
+    let _ = g.do("glDisable", SCISSOR)
     let _ = g.do(if g.wait { "glFinish" } else { "glFlush" })
 }
-priv const SCISSOR: u64 = 0x0C11
-/// Pixels of pictures sent before one frame: a bit more than four large thumbnails.
-priv const BUDGET: i64 = 400000
 
-priv fn Gpu.clear(g: Gpu, color: u32) needs { folio.sys.Sys, Gl } {
-    let _ = Gl.color_c(g.fp("glClearColor"), part(color, 16), part(color, 8), part(color, 0), 1.0)
-    let _ = g.do("glClear", 0x4000)
+/// Draws a layer from the vertices the driver has, without the first `spare` things.
+priv fn Gpu.layer(mut g: Gpu, own: u64, n: u64, spare: u64, s: folio.scene.Scene, quarters: i32) needs { folio.sys.Sys, Gl } {
+    let _ = g.do("glBindBuffer", ARRAY.to_u64(), g.shelves[own].layers[n].buffer.to_u64())
+    g.point_at(0)
+    let base: u64 = 0
+    for i in 0..g.shelves[own].layers[n].runs.len() {
+        let r = g.shelves[own].layers[n].runs[i]
+        let from = std.num.max(r.from, spare)
+        let end = r.from + r.count
+        if from >= end { continue }
+        g.use_program(r, s, n, quarters)
+        let mix = r.mix || s.layers[n].fade < 256
+        if mix != g.mixing { g.mixing = mix; let _ = g.do(if mix { "glEnable" } else { "glDisable" }, 0x0BE2) } // GL_BLEND
+        while from < end {
+            if from - base >= MOST { base = from; g.point_at(base) }
+            let count = std.num.min(end - from, MOST - (from - base))
+            let _ = g.do("glDrawElements", 4, count * 6, 0x1403, (from - base) * 12)
+            g.draws += 1
+            from += count
+        }
+    }
 }
+
+/// Takes a program into use and tells it what it doesn't know yet.
+priv fn Gpu.use_program(mut g: Gpu, r: Run, s: folio.scene.Scene, layer: u64, quarters: i32) needs { folio.sys.Sys, Gl } {
+    let n = r.kind
+    let p = g.programs[n.to_u64()]
+    if g.program != n { g.program = n; let _ = g.do("glUseProgram", p.id.to_u64()) }
+    if p.shape != (s.w, s.h, quarters) {
+        p.shape = (s.w, s.h, quarters)
+        let turn: [f32; 4] = match quarters { 1 => [0.0, 1.0, -1.0, 0.0], 2 => [-1.0, 0.0, 0.0, -1.0], 3 => [0.0, -1.0, 1.0, 0.0], _ => [1.0, 0.0, 0.0, 1.0] }
+        let _ = Gl.floats_c(g.fp("glUniform2fv"), p.size, 1, [2.0f32 / s.w.to_f32(), 2.0f32 / s.h.to_f32()])
+        let _ = Gl.floats_c(g.fp("glUniform4fv"), p.turn, 1, turn)
+    }
+    let put = (s.layers[layer].at, s.layers[layer].fade)
+    if p.put != put {
+        p.put = put
+        let _ = Gl.floats_c(g.fp("glUniform4fv"), p.place, 1, [put.0.x.to_f32(), put.0.y.to_f32(), put.1.to_f32() / 256.0, 0.0f32])
+    }
+    if n != FLATS {
+        g.look_at(r.texture)
+        if p.atlas != (r.w, r.h) { p.atlas = (r.w, r.h); let _ = Gl.floats_c(g.fp("glUniform2fv"), p.atlas_size, 1, [1.0f32 / r.w.to_f32(), 1.0f32 / r.h.to_f32()]) }
+    }
+    g.programs[n.to_u64()] = p
+}
+priv const SCISSOR: u64 = 0x0C11
+/// Pixels of pictures sent before one frame, and what is left of the last one: three large thumbnails.
+priv const BUDGET: i64 = 140000
 
 /// Has the driver read vertices from the thing number `base` on.
 priv fn Gpu.point_at(g: Gpu, base: u64) needs { folio.sys.Sys } {
@@ -509,38 +526,49 @@ priv fn Gpu.point_at(g: Gpu, base: u64) needs { folio.sys.Sys } {
 }
 priv const STRIDE: u64 = 12
 
-priv fn Gpu.find(g: Gpu, window: u32, layer: u64) -> Option<u64> {
-    for i in 0..g.kept.len() { if g.kept[i].window == window && g.kept[i].layer == layer { return .Some(i) } }
-    .None
+priv fn Gpu.shelf(mut g: Gpu, window: u32) -> u64 {
+    for i in 0..g.shelves.len() { if g.shelves[i].window == window { return i } }
+    g.shelves.push(Shelf { window })
+    g.shelves.len() - 1
 }
+/// Whether pictures of a window still have to be sent, so that it needs another frame.
+pub fn Gpu.is_late(g: Gpu, window: u32) -> bool { for s in g.shelves { if s.window == window { return s.late } }; false }
 
 /// Forgets a window that is gone.
 pub fn Gpu.forget(mut g: Gpu, window: u32) needs { folio.sys.Sys, Gl } {
-    for k in g.kept { if k.window == window { let id = k.buffer; let _ = Gl.name_c(g.fp("glDeleteBuffers"), 1, mut id) } }
-    g.kept.retain { k => k.window != window }
+    for s in g.shelves { if s.window == window { for k in s.layers { g.free(k.buffer) } } }
+    g.shelves.retain { s => s.window != window }
 }
+priv fn Gpu.free(g: Gpu, buffer: u32) needs { folio.sys.Sys, Gl } { let id = buffer; if id != 0 { let _ = Gl.name_c(g.fp("glDeleteBuffers"), 1, mut id) } }
 
-/// Sends a layer's vertices to the driver, unless it has them.
-priv fn Gpu.keep(mut g: Gpu, l: folio.scene.Layer, n: u64, window: u32, mut ink: folio.ink.Ink) needs { folio.sys.Sys, Gl } {
-    let k: u64 = 0
-    if g.find(window, n) is .Some(i) { k = i } else { k = g.kept.len(); g.kept.push(Kept { window, layer: n }) }
-    if g.kept[k].version == l.version && g.kept[k].epoch == g.epoch { return }
+/// Sends a layer's vertices to the driver, unless it has them. Vertices of an empty one go.
+priv fn Gpu.keep(mut g: Gpu, l: folio.scene.Layer, own: u64, n: u64, mut ink: folio.ink.Ink) needs { folio.sys.Sys, Gl } {
+    while g.shelves[own].layers.len() <= n { g.shelves[own].layers.push(Kept {}) }
+    if !l.shown {
+        if l.parts.is_empty() && g.shelves[own].layers[n].buffer != 0 { g.free(g.shelves[own].layers[n].buffer); g.shelves[own].layers[n] = Kept {} }
+        return
+    }
+    if g.shelves[own].layers[n].version == l.version && g.shelves[own].layers[n].epoch == g.epoch { return }
     let runs: Vec<Run> = []
     g.sheet.clear()
+    if l.ground != 0 {
+        run(mut runs, FLATS, l.ground >> 24 < 255, 0, 1, 1)
+        g.quad(folio.scene.Area { x0: -32768, y0: -32768, x1: 32767, y1: 32767 }, l.ground, folio.scene.NOWHERE)
+    }
     let from = folio.scene.Sheet {}
     let waiting = false
     for e in l.sheets {
         for i in from.flats..e.flats {
             let f = l.flats[i]
-            run(mut runs, if f.color >> 24 == 255 { FLATS } else { GLASS }, 0, 1, 1)
+            run(mut runs, FLATS, f.color >> 24 < 255, 0, 1, 1)
             g.quad(f.area, f.color, folio.scene.NOWHERE)
         }
         for i in from.shots..e.shots {
             let t = l.shots[i]
             let p = g.picture(t.picture, mut ink.pictures)
             if p.texture == 0 { waiting = true; continue }
-            run(mut runs, PICTURES, p.texture, p.w, p.h)
-            g.quad(t.area, t.fade << 24, folio.scene.Area { x0: p.x + t.from.x0, y0: p.y + t.from.y0, x1: p.x + t.from.x1, y1: p.y + t.from.y1 })
+            run(mut runs, PICTURES, t.fade < 255 || !ink.pictures.list[t.picture.to_u64()].solid, p.texture, p.w, p.h)
+            g.quad(t.area, t.fade << 24 | 0xffffff, folio.scene.Area { x0: p.x + t.from.x0, y0: p.y + t.from.y0, x1: p.x + t.from.x1, y1: p.y + t.from.y1 })
         }
         for i in from.stamps..e.stamps {
             let t = l.stamps[i]
@@ -550,33 +578,36 @@ priv fn Gpu.keep(mut g: Gpu, l: folio.scene.Layer, n: u64, window: u32, mut ink:
             // To flip a mask is to begin at its other end.
             let (u0, u1) = if t.flip & 1 != 0 { (x + m.w, x) } else { (x, x + m.w) }
             let (v0, v1) = if t.flip & 2 != 0 { (y + m.h, y) } else { (y, y + m.h) }
-            run(mut runs, MASKS, g.masks.texture, WIDE, 0)
+            run(mut runs, MASKS, true, g.masks.texture, WIDE, 0)
             g.quad(folio.scene.Area { x0: t.x, y0: t.y, x1: t.x + m.w, y1: t.y + m.h }, t.color, folio.scene.Area { x0: u0, y0: v0, x1: u1, y1: v1 })
         }
         from = e
     }
     // The atlas may have grown on the way.
     for i in 0..runs.len() { if runs[i].kind == MASKS { runs[i].h = std.num.max(g.masks.high, 1) } }
-    if g.kept[k].buffer == 0 { let _ = Gl.name_c(g.fp("glGenBuffers"), 1, mut g.kept[k].buffer) }
-    let _ = g.do("glBindBuffer", ARRAY.to_u64(), g.kept[k].buffer.to_u64())
-    let bytes = g.sheet.len() * 4
-    // A whole new buffer each time: the driver may still draw from the last one.
-    let _ = Gl.words_c(g.fp("glBufferData"), ARRAY, std.ffi.CSsize.from_i64(bytes.to_i64()), g.sheet.view_of(), 0x88E8)
-    g.sent += bytes
-    g.kept[k].runs = move runs
-    g.kept[k].version = l.version
+    let area = folio.scene.NOWHERE
+    for p in l.parts { if p.hash != 0 { area = area.with(p.area) } }
+    let buffer = g.shelves[own].layers[n].buffer
+    if buffer == 0 { let _ = Gl.name_c(g.fp("glGenBuffers"), 1, mut buffer) }
+    if !g.sheet.is_empty() {
+        let _ = g.do("glBindBuffer", ARRAY.to_u64(), buffer.to_u64())
+        let bytes = g.sheet.len() * 4
+        // A whole new buffer each time: the driver may still draw from the last one.
+        let _ = Gl.words_c(g.fp("glBufferData"), ARRAY, std.ffi.CSsize.from_i64(bytes.to_i64()), g.sheet.view_of(), 0x88E8)
+        g.sent += bytes
+    }
     // With pictures still on their way the layer is put together again next time.
-    g.kept[k].epoch = if waiting { 0 } else { g.epoch }
-    if waiting { g.late = true }
+    g.shelves[own].layers[n] = Kept { buffer, version: l.version, epoch: if waiting { 0 } else { g.epoch }, area, runs: move runs }
+    if waiting { g.shelves[own].late = true }
 }
 
 /// Counts one more thing to the last run, or begins another.
 @inline
-priv fn run(mut runs: Vec<Run>, kind: u32, texture: u32, w: i32, h: i32) {
+priv fn run(mut runs: Vec<Run>, kind: u32, mix: bool, texture: u32, w: i32, h: i32) {
     let n = runs.len()
-    if n > 0 && runs[n - 1].kind == kind && runs[n - 1].texture == texture { runs[n - 1].count += 1; return }
+    if n > 0 && runs[n - 1].kind == kind && runs[n - 1].mix == mix && runs[n - 1].texture == texture { runs[n - 1].count += 1; return }
     let from = if n > 0 { runs[n - 1].from + runs[n - 1].count } else { 0 }
-    runs.push(Run { kind, texture, w, h, from, count: 1 })
+    runs.push(Run { kind, mix, texture, w, h, from, count: 1 })
 }
 
 @inline
@@ -636,7 +667,7 @@ priv fn Gpu.mask(mut g: Gpu, masks: folio.raster.Masks, n: u64) -> u32 needs { f
         g.look_at(g.masks.texture)
         if y + m.h > g.masks.high {
             // A larger one starts empty, so everything is put in again.
-            let high = std.num.max(g.masks.high * 2, 256)
+            let high = std.num.max(g.masks.high * 2, 512)
             while high < y + m.h { high *= 2 }
             let _ = Gl.storage_c(g.fp("glTexImage2D"), TEXTURE, 0, ALPHA.to_i32(), WIDE, high, 0, ALPHA, BYTE, size(0))
             g.masks.high = high
@@ -681,6 +712,16 @@ priv fn Gpu.forget_pictures(mut g: Gpu, mut p: folio.pictures.Pictures) needs { 
     p.gone.clear()
 }
 
+/// Puts pixels into the texture that is bound. A program that swapped their colours for each pixel
+/// drawn would cost more than doing it here once, where the driver can't do without.
+priv fn Gpu.colors(g: Gpu, x: i32, y: i32, w: i32, h: i32, pixels: Vec<u32>) needs { folio.sys.Sys, Gl } {
+    let shape = g.fp("glTexSubImage2D")
+    if g.straight { let _ = Gl.colors_c(shape, TEXTURE, 0, x, y, w, h, BGRA, BYTE, pixels.view_of()); return }
+    let swapped: Vec<u32> = Vec.with_capacity(pixels.len())
+    for v in pixels { swapped.push(v & 0xff00ff00 | v >> 16 & 0xff | (v & 0xff) << 16) }
+    let _ = Gl.colors_c(shape, TEXTURE, 0, x, y, w, h, RGBA, BYTE, swapped.view_of())
+}
+
 /// Where a picture lies; its texture is 0 while its pixels wait to be sent.
 priv fn Gpu.picture(mut g: Gpu, n: u32, mut all: folio.pictures.Pictures) -> Place needs { folio.sys.Sys, Gl } {
     let i = n.to_u64()
@@ -692,7 +733,7 @@ priv fn Gpu.picture(mut g: Gpu, n: u32, mut all: folio.pictures.Pictures) -> Pla
     if g.budget <= 0 { return old }
     g.budget -= (w * h).to_i64()
     let p = Place { w, h, stamp: all.list[i].stamp }
-    let shape = g.fp("glTexSubImage2D")
+    let order = if g.straight { BGRA } else { RGBA }
     if w <= SMALL && h <= SMALL {
         if g.small.texture == 0 { g.small.texture = g.new_texture(true) }
         g.look_at(g.small.texture)
@@ -700,7 +741,7 @@ priv fn Gpu.picture(mut g: Gpu, n: u32, mut all: folio.pictures.Pictures) -> Pla
         let (x, y) = if old.shared && old.w == w && old.h == h { (old.x, old.y) } else { g.small.room(w + 1, h + 1) }
         if g.small.high == 0 || y + h > WIDE {
             // Full: it starts anew, and pictures come again as they are needed.
-            let _ = Gl.storage_c(g.fp("glTexImage2D"), TEXTURE, 0, RGBA.to_i32(), WIDE, WIDE, 0, RGBA, BYTE, size(0))
+            let _ = Gl.storage_c(g.fp("glTexImage2D"), TEXTURE, 0, order.to_i32(), WIDE, WIDE, 0, order, BYTE, size(0))
             let first = g.small.high == 0
             g.small.high = WIDE
             if !first {
@@ -712,13 +753,13 @@ priv fn Gpu.picture(mut g: Gpu, n: u32, mut all: folio.pictures.Pictures) -> Pla
             }
         }
         p = Place { texture: g.small.texture, x, y, w: WIDE, h: WIDE, stamp: p.stamp, shared: true }
-        let _ = Gl.colors_c(shape, TEXTURE, 0, x, y, w, h, RGBA, BYTE, all.list[i].pixels.view_of())
+        g.colors(x, y, w, h, all.list[i].pixels)
     } else {
         p.texture = if old.texture != 0 && !old.shared && old.w == w && old.h == h { old.texture } else { g.new_texture(true) }
         if old.texture != 0 && old.texture != p.texture && !old.shared { let id = old.texture; let _ = Gl.name_c(g.fp("glDeleteTextures"), 1, mut id) }
         g.look_at(p.texture)
-        if p.texture != old.texture { let _ = Gl.storage_c(g.fp("glTexImage2D"), TEXTURE, 0, RGBA.to_i32(), w, h, 0, RGBA, BYTE, size(0)) }
-        let _ = Gl.colors_c(shape, TEXTURE, 0, 0, 0, w, h, RGBA, BYTE, all.list[i].pixels.view_of())
+        if p.texture != old.texture { let _ = Gl.storage_c(g.fp("glTexImage2D"), TEXTURE, 0, order.to_i32(), w, h, 0, order, BYTE, size(0)) }
+        g.colors(0, 0, w, h, all.list[i].pixels)
         // The driver has it now. Those that share a texture may have to be sent again.
         all.list[i].pixels = []
     }
