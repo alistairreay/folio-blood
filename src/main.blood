@@ -3,52 +3,62 @@ namespace folio
 
 const VERSION: str = "0.1.0"
 
-priv const HELP: str = "Usage: folio [options] [path]
-       folio [options] chooser
-       folio preview [options] <file>
-Files for Omarchy
+const USAGE: str = "usage: folio [PATH|URI]
+       folio preview [--hidden] [--folders-first] [--sort name|kind|modified|oldest|size] [--follow] FILE
+       folio chooser
 
 Options:
-  -h, --help      Shows this.
-  -v, --version   Shows the version.
-  --renderer <r>  Who draws: software or gpu.
-
-A folder is opened, a file is shown in its folder. An address that begins with file:// works too.
-With chooser it is the file dialog of other programs, which the desktop's portal opens.
+  -h, --help              Show this help and exit
+  -v, --version           Show the version and exit
+  --renderer software|gpu Say who draws, in the preview too
+  --bench SECONDS         Scroll each view of PATH and tell what that takes
 "
 
 /// `bench` is how many seconds each view scrolls by itself, to see what that costs; 0 for not at all.
-struct Options { path: str = "", renderer: str = "", service: folio.app.Service = .None, bench: i64 = 0 }
+struct Options {
+    path: str = "", renderer: str = "", service: folio.app.Service = .None, bench: i64 = 0,
+    /// What to print instead of starting: to the output, or as an error.
+    says: str = "", wrong: bool = false,
+}
 
-/// `.None` when there is nothing more to do; `code` says how that went.
-priv fn parse(args: Vec<str>, mut code: u8) -> Option<Options> needs { folio.sys.Sys } {
+/// Understands the command line. The first path counts; `-` alone is one.
+fn parse(args: Vec<str>) -> Options {
     let o = Options {}
+    // Whoever asks for help gets it, whatever else is wrong.
+    for a in args { if a == "--" { break }; if a == "-h" || a == "--help" { return Options { says: USAGE } } }
     let i: u64 = 0
     let plain = false
-    let words: u64 = 0
+    let first = true
     while i < args.len() {
         let a = args[i].clone()
         i += 1
-        if plain || !a.starts_with("-") {
-            if !plain && words == 0 && a == "chooser" { o.service = .Chooser } else { o.path = a }
-            words += 1
+        if !plain && a == "--" { plain = true; first = false; continue }
+        if plain || !a.starts_with("-") || a == "-" {
+            if first && a == "chooser" { o.service = .Chooser } else if o.service != .Chooser && o.path.is_empty() { o.path = a }
+            first = false
             continue
         }
         // The desktop's bus starts it so.
-        if a == "--file-manager-service" && o.service == .None { o.service = .Manager; continue }
-        if a == "--" { plain = true; continue }
-        if a == "-h" || a == "--help" { let _ = folio.sys.write_all(1, HELP); return .None }
-        if a == "-v" || a == "--version" { let _ = folio.sys.write_all(1, "folio $VERSION\n"); return .None }
-        if a == "--bench" && i < args.len() { i += 1; o.bench = folio.text.number(args[i - 1]) ?? 0; if o.bench > 0 { continue } }
-        let renderer = if a.starts_with("--renderer=") { a[11..].clone() } else if a == "--renderer" && i < args.len() { i += 1; args[i - 1].clone() } else { "" }
-        if renderer != "software" && renderer != "gpu" {
-            let _ = folio.sys.write_all(2, "folio: can't make sense of '$a'; see --help\n")
-            code = 1
-            return .None
-        }
-        o.renderer = renderer
+        if a == "--file-manager-service" && o.service != .Chooser { o.service = .Manager; continue }
+        if a == "-v" || a == "--version" { return Options { says: "folio $VERSION\n" } }
+        let at = a.find("=") ?? 0
+        let (name, value) = if at > 0 { (a[..at].clone(), a[at + 1..].clone()) } else if i < args.len() { i += 1; (a.clone(), args[i - 1].clone()) } else { (a.clone(), "") }
+        if name == "--bench" { o.bench = folio.text.number(value) ?? 0; if o.bench > 0 { continue } }
+        if name == "--renderer" && (value == "software" || value == "gpu") { o.renderer = value; continue }
+        return Options { says: "folio: unknown option: $a\n$USAGE", wrong: true }
     }
-    .Some(o)
+    o
+}
+
+test "the command line is understood as the original does" {
+    assert parse(["a", "b"]).path == "a" && parse(["-"]).path == "-" && parse(["--", "-x"]).path == "-x" && parse(["", "b"]).path == "b"
+    assert parse(["chooser"]).service == .Chooser && parse(["--renderer", "gpu", "chooser"]).service == .Chooser
+    assert parse(["--", "chooser"]).path == "chooser" && parse(["a", "chooser"]).service == .None && parse(["chooser", "a"]).path == ""
+    assert parse(["--file-manager-service"]).service == .Manager && parse(["chooser", "--file-manager-service"]).wrong
+    assert parse(["--renderer=gpu", "a"]).renderer == "gpu" && parse(["--renderer", "x"]).wrong && parse(["--bench", "2", "a"]).bench == 2 && parse(["--bench", "a"]).wrong
+    let bad = parse(["--bogus", "a"])
+    assert bad.wrong && bad.says == "folio: unknown option: --bogus\n$USAGE"
+    assert parse(["--bogus", "--help"]).says == USAGE && !parse(["--help"]).wrong && parse(["--", "--help"]).path == "--help"
 }
 
 priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? fallback.clone() }
@@ -64,10 +74,12 @@ priv fn session(home: str, display: str) -> folio.wayland.Session needs { folio.
 pub fn main() -> u8 {
     provide { std.Unsafe } {
         provide { folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
-            let code: u8 = 0
             let args = std.os.args()
             if args.len() > 0 && args[0] == "preview" { return folio.viewer.main(args[1..], session(env("HOME", "/"), ""), PREFERS_GPU) }
-            if parse(args, mut code) is .Some(o) { run(o) } else { code }
+            let o = parse(args)
+            if o.says.is_empty() { return run(o) }
+            let _ = folio.sys.write_all(if o.wrong { 2 } else { 1 }, o.says)
+            if o.wrong { 1 } else { 0 }
         }
     }
 }
@@ -96,7 +108,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
     a.clock()
     a.looks.read(mut a.kit)
     a.desk.language = a.looks.language.clone()
-    let path = if o.path.starts_with("file://") { folio.text.path_of(o.path) } else if o.path.is_empty() || folio.folder.is_view(o.path) { o.path.clone() } else { folio.text.clean(if o.path.starts_with("/") { o.path.clone() } else { folio.text.join(folio.sys.here(), o.path) }) }
+    let path = if o.path.starts_with("file:/") { folio.text.path_of(o.path) } else if o.path.is_empty() || folio.folder.is_view(o.path) { o.path.clone() } else { folio.text.clean(if o.path.starts_with("/") { o.path.clone() } else { folio.text.join(folio.sys.here(), o.path) }) }
     let jobs = folio.jobs.Jobs.new(folio.mime.data_dirs())
     if o.service != .None {
         if !a.begin_service(o.service) {

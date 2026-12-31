@@ -24,7 +24,7 @@ pub struct Ink {
     known_bold: Map<str, u32> = Map.new(),
     engine: folio.shaping.Engine = folio.shaping.Engine.new(),
     steps: Vec<Step> = [],
-    /// The fallback font of each block of characters.
+    /// The fallback font of each block of characters, for normal and for bold.
     homes: Map<u64, u32> = Map.new(),
     /// How often fontconfig was asked for a font.
     asked: u32 = 0,
@@ -55,6 +55,8 @@ priv fn whole(s: str) -> u32 { (folio.text.number(s) ?? 0).to_u32() }
 struct Char { gid: u32, font: u32, advance: f64 }
 
 struct Font {
+    /// What fc-match said: the file, the index in it, and a variable font's settings.
+    name: str,
     path: str,
     index: u32,
     /// The whole file, while glyphs are drawn from it. `Ink.rest` lets it go.
@@ -100,7 +102,7 @@ pub fn Ink.set_fonts(mut c: Ink, normal: str, bold: str) needs { folio.sys.Sys }
 
 priv fn Ink.add_font(mut c: Ink, name: str, always: bool) -> bool needs { folio.sys.Sys } {
     let parts = name.trim().split("|")
-    let f = Font { path: parts[0].clone(), index: if parts.len() > 1 { whole(parts[1]) } else { 0 } }
+    let f = Font { name: name.trim().clone(), path: parts[0].clone(), index: if parts.len() > 1 { whole(parts[1]) } else { 0 } }
     // Other outlines are FreeType's; the files of Chinese ones, say, are too large to look into.
     let known = false
     if has_outlines(f.path, f.index & 0xffff) {
@@ -285,7 +287,7 @@ priv fn block(cp: u32, picture: bool) -> u64 {
 /// Finds a font for a character: the main one, or the one fontconfig names for its kind.
 priv fn Ink.find(mut c: Ink, cp: u32, bold: bool, picture: bool) -> Char needs { folio.sys.Sys } {
     if !picture { if c.lookup_in(if bold { 1 } else { 0 }, cp) is .Some(k) { return k } }
-    let kind = block(cp, picture)
+    let kind = block(cp, picture) * 2 + (if bold && !picture { 1u64 } else { 0u64 })
     if c.homes.lookup(kind) is .Some(f) { if c.lookup_in(f.to_u64(), cp) is .Some(k) { return k } }
     let hex = ""
     for i in 0u32..6u32 {
@@ -295,10 +297,9 @@ priv fn Ink.find(mut c: Ink, cp: u32, bold: bool, picture: bool) -> Char needs {
     // Each answer costs a program's start; a text of nonsense must not ask for ever.
     if cp >= 128 && c.asked < 64 {
         c.asked += 1
-        let answer = folio.child.run(["fc-match", "-f", "%{file}|%{index}|%{fontvariations}", if picture { "emoji:charset=$hex" } else { "monospace:charset=$hex" }]).out
-        let parts = answer.split("|")
+        let answer = folio.child.run(["fc-match", "-f", "%{file}|%{index}|%{fontvariations}", if picture { "emoji:charset=$hex" } else if bold { "monospace:weight=180:charset=$hex" } else { "monospace:charset=$hex" }]).out
         let at = c.fonts.len()
-        for i in 2..c.fonts.len() { if c.fonts[i].path == parts[0] && parts.len() > 1 && c.fonts[i].index == whole(parts[1]) { at = i } }
+        for i in 2..c.fonts.len() { if c.fonts[i].name == answer.trim() { at = i } }
         if at < c.fonts.len() || !answer.is_empty() && at < 32 && c.add_font(answer, false) {
             if c.lookup_in(at, cp) is .Some(k) {
                 let _ = c.homes.insert(kind, at.to_u32())
@@ -795,13 +796,14 @@ pub fn Ink.wrap(mut c: Ink, s: str, st: Style, w: f64, anywhere: bool = false) -
     out
 }
 
-/// A wrapped text. Answers its height. At most `max` lines; the last one then ends in "…".
-pub fn Ink.paragraph(mut c: Ink, mut l: folio.scene.Layer, x: f64, y: f64, w: f64, s: str, st: Style, anywhere: bool = false, max: u64 = 1000, spacing: f64 = 1.0) -> f64 needs { folio.sys.Sys } {
+/// A wrapped text. Answers its height. At most `max` lines; the last one then ends in "…". With
+/// `Start` each side is the one the text is read from.
+pub fn Ink.paragraph(mut c: Ink, mut l: folio.scene.Layer, x: f64, y: f64, w: f64, s: str, st: Style, anywhere: bool = false, max: u64 = 1000, spacing: f64 = 1.0, align: Align = .Start) -> f64 needs { folio.sys.Sys } {
     let step = c.line_height(st.size) * spacing
     let lines = c.wrap(s, st, w, anywhere)
     let n = std.num.min(lines.len(), max)
     let way = c.way(s, st.bold)
-    let back = way == "<"
+    let share: f64 = match align { .Left => 0.0, .Center => 0.5, .Right => 1.0, .Start => if way == "<" { 1.0 } else { 0.0 } }
     for i in 0..n {
         let top = y + step * i.to_f64()
         let line = s[lines[i].0..lines[i].1].clone()
@@ -810,7 +812,7 @@ pub fn Ink.paragraph(mut c: Ink, mut l: folio.scene.Layer, x: f64, y: f64, w: f6
             let end = std.bytes.find_byte(s, lines[i].1, lines[i + 1].0, '\n')
             line = if end < lines[i + 1].0 { c.fit("$line…", st, w) } else { c.fit(s[lines[i].0..std.bytes.find_byte(s, lines[i].1, s.len(), '\n')].clone(), st, w) }
         }
-        let left = if back { x + w - c.width(line, st) } else { x }
+        let left = if share > 0.0 { x + (w - c.width(line, st)) * share } else { x }
         let _ = c.text(mut l, left, top, line, st, way)
     }
     (step * n.to_f64()).ceil()

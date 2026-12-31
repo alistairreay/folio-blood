@@ -1,0 +1,369 @@
+/// What keys and hands do in the preview's window. There is no screen: what it wants to have read is
+/// read here and now, and what else it wants is written down.
+namespace folio.viewer
+
+struct Rig { view: View, kit: folio.kit.Kit = folio.kit.Kit.new(), did: Vec<str> = [] }
+
+/// A preview of a file in `at`, in a window of 1100 by 760.
+priv fn shows(at: str, name: str) -> Rig needs { folio.sys.Sys, std.sys.Host } {
+    let v = View.new(folio.mime.Types.load(folio.mime.data_dirs()))
+    v.now = 1000
+    v.item.show("$at/$name", v.types)
+    let r = Rig { view: v }
+    // Without a font all text has no width, and lines still have a height.
+    r.kit.ink.set_fonts("", "")
+    r.settle()
+    r
+}
+priv fn put(path: str, text: str) needs { folio.sys.Sys } { let _ = folio.sys.make_dirs(folio.text.parent_of(path)); let _ = folio.sys.replace_file(path, text) }
+
+/// Reads what is wanted and draws, until nothing more is wanted.
+priv fn Rig.settle(mut r: Rig) needs { folio.sys.Sys } {
+    let job = folio.work.Job.new()
+    for _ in 0..8 {
+        let _ = r.view.tend(mut r.kit)
+        r.view.draw(mut r.kit)
+        let wishes = std.mem.replace(mut r.view.wanted, [])
+        if wishes.is_empty() { break }
+        for w in move wishes {
+            match move w {
+                .Ask(what, ask) => match move ask {
+                    .Read(want) => {
+                        let l = folio.listing.read(want, job)
+                        l.tell(r.view.types, [])
+                        l.sort(want.sort, want.folders_first, folio.order.Order.of("en"))
+                        r.view.came(mut r.kit, what, .Listed(l), true)
+                    },
+                    .Look(look) => { let seen = folio.preview.look(look, r.view.types, job); r.view.came(mut r.kit, what, .Looked(seen), true) },
+                    .Title(mime, _) => r.view.came(mut r.kit, what, .Titled(mime), true),
+                    .Still { wide, high, scale, .. } => r.did.push("still ${wide.to_i32()} ${high.to_i32()} ${(scale * 100.0 + 0.5).to_i32()}"),
+                    .Picture(p) => r.did.push("picture ${p.size}"),
+                    _ => r.did.push("ask"),
+                },
+                .Play(_, how) => r.did.push(match how { .Film => "film", .Sound => "sound", .Moving => "moving" }),
+                .Toggle => r.did.push("toggle"),
+                .Seek(to) => r.did.push("seek $to"),
+                .Copy(text) => r.did.push("copy $text"),
+                .Open(path) => r.did.push("open ${folio.text.name_of(path)}"),
+                .Link(to) => r.did.push("link $to"),
+                .Close => r.did.push("close"),
+                .Stop(_) | .Forget => {},
+            }
+        }
+    }
+    job.release()
+}
+/// What was wanted since the last time.
+priv fn Rig.done(mut r: Rig) -> str needs { folio.sys.Sys } { r.settle(); let all = std.text.join(r.did, ", "); r.did = []; all }
+priv fn Rig.key(mut r: Rig, sym: u32, shift: bool = false, ctrl: bool = false) needs { folio.sys.Sys } {
+    r.view.now += 1000
+    r.view.key(folio.keyboard.Stroke { sym, text: 0, shift, ctrl, other: false, logo: false, repeats: true }, r.kit.words.mirrored, 0.0)
+    r.settle()
+}
+priv fn Rig.name(r: Rig) -> str { folio.text.name_of(r.view.path) }
+/// A picture of this size came, as large as it was asked for.
+priv fn Rig.picture(mut r: Rig, w: i32, h: i32) needs { folio.sys.Sys } {
+    r.view.came(mut r.kit, .Still, .Still(folio.thumbs.Image { w, h, pixels: Vec.filled((w * h).to_u64(), 0xff808080) }, w, h), true)
+    r.settle()
+}
+priv fn Rig.click(mut r: Rig, x: f64, y: f64) needs { folio.sys.Sys } { r.view.press(mut r.kit, x, y); r.view.release(mut r.kit); r.settle() }
+
+test "the options of a preview" {
+    let .Ok(o) = parse(["--hidden", "--folders-first", "--sort", "size", "--follow", "a", "--", "--b"]) else { assert false; return }
+    assert o.hidden && o.folders_first && o.follow && o.sort == .Size && o.path == "--b"
+    assert parse(["file:///a%20b.txt"]) is .Ok(p) && p.path == "/a b.txt" && p.sort == .Name && !p.hidden && !p.follow
+    assert parse([]) is .Ok(p) && p.path.is_empty()
+    for (args, why) in [("-h", ""), ("--sort", "option requires an argument: --sort"), ("--sort luck", "invalid sort mode: luck"), ("-x a", "unknown option: -x")] {
+        assert parse(args.split(" ")) is .Err(e) && e == why
+    }
+    // Never the whole screen, nor less than what everything needs.
+    assert measure((0, 0)) == (1100, 760) && measure((2560, 1440)) == (1100, 760) && measure((1024, 768)) == (870, 652) && measure((400, 300)) == (480, 360)
+}
+
+test "the time of a film" {
+    let w = folio.words.Words.english()
+    assert clock(w, 0) == "0:00" && clock(w, 65_999) == "1:05" && clock(w, 3_723_000) == "1:02:03" && clock(w, -5) == "0:00"
+}
+
+test "keys step, scroll, copy and close" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        put("$d/a.txt", "alpha")
+        put("$d/b.txt", std.text.repeat("bravo\n", 200))
+        put("$d/c.zip", "no archive")
+        let _ = folio.sys.symlink("nowhere", "$d/d")
+        let r = shows(d, "a.txt")
+        assert r.name() == "a.txt" && r.view.item.count() == 4 && r.view.summary(r.kit.words) == "text/plain · 5 B"
+        // What fits in the window needs no scrolling, so up and down go on to the next file.
+        r.key(folio.keys.DOWN)
+        assert r.name() == "b.txt" && r.view.down.at == 0.0 && r.view.down.most > 1000.0
+        r.key(folio.keys.DOWN)
+        r.key(folio.keys.PAGE_DOWN)
+        for i in 0..200 { let _ = r.view.tick(i.to_f64() * 16.0) }
+        assert r.name() == "b.txt" && r.view.down.at > 600.0
+        r.settle()
+        // Only as many pieces are drawn as are seen, and the ones around them.
+        let shown: u64 = 0
+        for n in 0..BLOCKS { if r.view.scene.layers[BLOCK + n].shown { shown += 1 } }
+        assert shown >= 3 && shown <= 5
+        r.view.press(mut r.kit, 60.0, 300.0)
+        r.view.release(mut r.kit)
+        r.key('c', false, true)
+        assert r.done() == ""
+        r.view.press(mut r.kit, 60.0, 300.0)
+        r.view.motion(mut r.kit, 60.0, 340.0)
+        r.view.release(mut r.kit)
+        r.key('c', false, true)
+        assert r.done().starts_with("copy ")
+        // The next one begins at its top.
+        r.key(folio.keys.RIGHT)
+        r.key(folio.keys.LEFT)
+        assert r.name() == "b.txt" && r.view.down.at == 0.0
+        // While the help is open its keys are its own.
+        r.key('?')
+        for sym in [folio.keys.RIGHT, folio.keys.LEFT, folio.keys.RETURN, folio.keys.DOWN] { r.key(sym) }
+        r.view.thumb(1)
+        assert r.view.pop.help && r.name() == "b.txt" && r.done() == ""
+        r.key(folio.keys.ESCAPE)
+        assert !r.view.pop.help && r.done() == ""
+        r.view.thumb(1)
+        r.settle()
+        assert r.name() == "c.zip" && r.view.paper.high > 0.0
+        r.key(folio.keys.RETURN)
+        assert r.done() == "open c.zip"
+        // A link that leads nowhere has nothing to open.
+        r.key(folio.keys.RIGHT)
+        r.key(folio.keys.RETURN)
+        assert r.name() == "d" && r.view.summary(r.kit.words) == "Broken link" && r.view.is_off(OPEN) && r.view.is_off(NEXT) && r.done() == ""
+        r.key(' ')
+        assert r.done() == "close"
+        // Read from right to left, the next file is on the left.
+        r.kit.words.mirrored = true
+        r.key(folio.keys.RIGHT)
+        assert r.name() == "c.zip"
+    } }
+}
+
+test "pictures fit the window, and are zoomed and dragged" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        put("$d/a.png", "x")
+        put("$d/b@2x.png", "x")
+        let r = shows(d, "a.png")
+        // The bar takes 60 of the 760, and 24 are left free around it.
+        assert r.done() == "still 1052 652 100"
+        r.picture(2104, 400)
+        assert r.view.zoom == 0.5 && r.view.down.most == 0.0 && r.view.across.most == 0.0
+        let b = r.view.picture_box()
+        assert b.x == 24.0 && b.w == 1052.0 && b.y == 250.0 && b.h == 200.0
+        // Its own size, with the place that was clicked where it was.
+        let at = (r.view.across.at + 300.0 - b.x) / 0.5
+        r.click(300.0, 400.0)
+        r.click(300.0, 400.0)
+        assert r.view.zoomed && r.view.zoom == 1.0 && (r.view.across.at + 300.0 - r.view.picture_box().x - at).abs() < 1.0
+        // It is dragged as far as it goes.
+        let was = r.view.across.at
+        r.view.now += 5000
+        r.view.press(mut r.kit, 600.0, 400.0)
+        r.view.motion(mut r.kit, 580.0, 400.0)
+        r.view.motion(mut r.kit, 480.0, 400.0)
+        assert r.view.across.at == was + 100.0
+        r.view.motion(mut r.kit, 5000.0, 400.0)
+        assert r.view.across.at == 0.0
+        r.view.release(mut r.kit)
+        for _ in 0..30 { r.key('=', false, true) }
+        assert r.view.zoom == 16.0
+        for _ in 0..60 { r.key('-', false, true) }
+        assert r.view.zoom == 0.05
+        r.key('0', false, true)
+        assert !r.view.zoomed && r.view.zoom == 0.5
+        // A wheel with Control zooms by tenths.
+        r.view.hold(false, true)
+        r.view.scroll(0.0, 0.0, 0, -120, false, 0, 0.0)
+        assert (r.view.zoom - 0.55).abs() < 1e-9
+        r.view.hold(false, false)
+        let _ = r.done()
+        // Twice as dense: half as large, and asked for with that in mind.
+        r.key(folio.keys.RIGHT)
+        assert r.done() == "still 1052 652 50"
+        r.picture(600, 400)
+        assert r.view.zoom == 1.0 && r.view.picture_box().w == 300.0
+        // One that can't be read says so.
+        r.key(folio.keys.LEFT)
+        r.view.came(mut r.kit, .Still, .Still(folio.thumbs.Image {}, 0, 0), true)
+        r.settle()
+        assert r.view.failed && r.view.scene.layers[OVER].shown
+    } }
+}
+
+test "two fingers zoom, and one scrolls" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        put("$d/a.png", "x")
+        let r = shows(d, "a.png")
+        r.picture(1000, 600)
+        r.view.touch_down(mut r.kit, 1, 400.0, 400.0, 0)
+        r.view.touch_down(mut r.kit, 2, 600.0, 400.0, 0)
+        r.view.touch_move(mut r.kit, 1, 300.0, 400.0, 10)
+        r.view.touch_move(mut r.kit, 2, 700.0, 400.0, 10)
+        assert (r.view.zoom - 2.0).abs() < 1e-9 && r.view.zoomed
+        r.view.touch_up(mut r.kit, 1, 20, 0.0)
+        // The one that stays goes on from where it is.
+        let at = r.view.down.at
+        r.view.touch_move(mut r.kit, 2, 700.0, 350.0, 30)
+        assert r.view.down.at == at + 50.0
+        r.view.touch_up(mut r.kit, 2, 40, 0.0)
+        assert r.view.hand.doing == .Nothing && r.view.hand.finger == -1 && r.done() != "close"
+    } }
+}
+
+test "films and sound are played by keys and the pointer" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        for n in ["a.mp4", "b.mp3", "c.gif", "d.txt"] { put("$d/$n", "x") }
+        let r = shows(d, "a.mp4")
+        assert r.done() == "film"
+        let none = folio.thumbs.Image {}
+        // Nothing to seek in before it is known how long it is.
+        r.key(folio.keys.RIGHT, true)
+        assert r.done() == "" && r.name() == "a.mp4"
+        r.view.played(mut r.kit, folio.media.Now { duration: 60_000, position: 58_000, w: 640, h: 360 }, mut none, false)
+        r.key(folio.keys.RIGHT, true)
+        r.key(folio.keys.LEFT, true)
+        r.key('k')
+        assert r.done() == "seek 60000, seek 53000, toggle"
+        r.click(500.0, 300.0)
+        let t = r.view.drawn.track
+        r.click(t.x + t.w / 2.0, t.y + 20.0)
+        assert r.done() == "toggle, seek 30000"
+        // Its pictures take the place of the one before, whose memory comes back.
+        let one = folio.thumbs.Image { w: 8, h: 4, pixels: Vec.filled(32, 1) }
+        r.view.played(mut r.kit, folio.media.Now { duration: 60_000, w: 8, h: 4 }, mut one, true)
+        let number = r.view.frame.picture
+        let two = folio.thumbs.Image { w: 8, h: 4, pixels: Vec.filled(32, 2) }
+        r.view.played(mut r.kit, folio.media.Now { duration: 60_000, w: 8, h: 4 }, mut two, true)
+        assert number != 0 && r.view.frame.picture == number && two.pixels[0] == 1
+        r.key(folio.keys.RIGHT)
+        assert r.done() == "sound, picture 512" && r.view.frame.picture == 0
+        // One that doesn't move after all is a picture like others.
+        r.key(folio.keys.RIGHT)
+        assert r.done() == "moving"
+        r.view.played(mut r.kit, folio.media.Now { problem: folio.words.said("Couldn't play this file: %1", [""]) }, mut none, false)
+        assert r.done().starts_with("still ")
+        r.key(folio.keys.RIGHT)
+        r.key('k')
+        assert r.name() == "d.txt" && r.done() == ""
+    } }
+}
+
+test "flying through a folder reads only where it stops" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        for n in ["a", "b", "c", "d", "e"] { put("$d/$n.png", "x") }
+        let r = shows(d, "a.png")
+        assert r.done().starts_with("still ")
+        r.view.now += 1000
+        for _ in 0..4 { r.view.now += 30; r.view.go(1); r.settle() }
+        assert r.name() == "e.png" && std.text.join(r.did, ", ").split("still").len() == 2
+        r.did = []
+        r.view.now += 200
+        assert r.done().split("still").len() == 2
+    } }
+}
+
+/// Whether a buffer that is brought up to date, and what the graphics processor draws, are what the
+/// software paints anew. Answers how many bytes the latter was sent.
+priv fn Rig.compare(mut r: Rig, mut g: folio.gpu.Gpu, t: folio.gpu.Target, map: u64, mut shown: folio.scene.Shown, what: str) -> u64 needs { folio.sys.Sys, folio.gpu.Gl } {
+    let s = r.view.scene
+    let whole: Vec<u32> = []
+    folio.soft.paint(s, r.kit.ink, s.whole(), mut whole)
+    let pixels: Vec<u32> = []
+    let _ = folio.soft.renew(map, s, r.kit.ink, s.changes(shown, true), mut pixels)
+    s.note(mut shown)
+    let have = std.bytes.Bytes.new()
+    have.resize(whole.len() * 4, 0)
+    folio.sys.Sys.copy_from(mut have.slice_mut(0, whole.len() * 4), map)
+    let sent = g.sent
+    // The driver takes the pictures' pixels over, and the software wants them again.
+    let pictures = r.kit.ink.pictures.clone()
+    for _ in 0..20 { g.paint(s, mut r.kit.ink, 1, t, 0); if !g.is_late(1) { break } }
+    r.kit.ink.pictures = move pictures
+    let hard = g.pixels(t, s.w, s.h)
+    let off: u64 = 0
+    for i in 0..whole.len() {
+        if std.bytes.load_u32_le(have.view_of(), i * 4) != whole[i] { let _ = folio.sys.write_all(2, "$what: the buffer is wrong at ${i.to_i32() % s.w}, ${i.to_i32() / s.w}\n"); assert false }
+        for c in 0u64..3u64 { if ((whole[i] >> (16 - c * 8).to_u32() & 255).to_i32() - hard.byte(i * 4 + c).to_i32()).abs() > 6 { off += 1; break } }
+    }
+    if off > 0 { let _ = folio.sys.write_all(2, "$what: $off pixels differ\n"); assert false }
+    g.sent - sent
+}
+priv fn speckled(w: i32, h: i32, by: u32) -> folio.thumbs.Image {
+    let i = folio.thumbs.Image { w, h }
+    for y in 0..h { for x in 0..w { i.pixels.push(0xff000000 | (x * 255 / w).to_u32() << 16 | (y * 255 / h).to_u32() << 8 | by) } }
+    i
+}
+
+test "both painters show the same, and scrolling sends little" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let opened = match folio.gpu.open(-1, []) { .Ok(g) => g, .Err(why) => { let _ = folio.sys.write_all(2, "left out, because $why\n"); return } }
+        let g = opened
+        put("$d/a.mp4", "x")
+        put("$d/b.png", "x")
+        put("$d/c.txt", std.text.repeat("a line of words\n", 3000))
+        let r = shows(d, "a.mp4")
+        let font = folio.child.run(["fc-match", "-f", "%{file}|%{index}|%{fontvariations}", "monospace"]).out
+        r.kit.ink.set_fonts(font, font)
+        r.view.renew()
+        r.settle()
+        let .Some(t) = g.target(1100, 760) else { assert false; return }
+        let map = folio.sys.pages(1100 * 760 * 4)
+        let shown = folio.scene.Shown.nothing()
+        for n in 0u32..3u32 {
+            let next = speckled(320, 180, n * 100)
+            r.view.played(mut r.kit, folio.media.Now { duration: 9000, position: n.to_i64() * 900, w: 320, h: 180 }, mut next, true)
+            r.settle()
+            let _ = r.compare(mut g, t, map, mut shown, "picture $n of a film")
+        }
+        r.key(folio.keys.RIGHT)
+        r.view.came(mut r.kit, .Still, .Still(speckled(900, 700, 50), 900, 700), true)
+        r.settle()
+        let _ = r.compare(mut g, t, map, mut shown, "a picture")
+        r.view.zoom_to(1.7, 300.0, 500.0)
+        r.settle()
+        let _ = r.compare(mut g, t, map, mut shown, "a picture that is zoomed")
+        r.view.zoom_to(16.0, 300.0, 500.0)
+        r.view.scale = 2.0
+        r.settle()
+        assert r.view.scene.layers[PAGE].shots[0].area.wide() <= 2 * 1200
+        r.view.scale = 1.0
+        r.key(folio.keys.RIGHT)
+        let _ = r.compare(mut g, t, map, mut shown, "a text")
+        let (quiet, most): (u32, u64) = (0, 0)
+        for step in 1..121 {
+            r.view.down.jump(step.to_f64() * 12.0)
+            r.settle()
+            let sent = if step % 20 == 0 { r.compare(mut g, t, map, mut shown, "a text that was scrolled $step times") } else { let was = g.sent; g.paint(r.view.scene, mut r.kit.ink, 1, t, 0); g.sent - was }
+            if sent == 0 { quiet += 1 }
+            most = std.num.max(most, sent)
+        }
+        // Each half of a view that comes into reach is sent, and nothing else.
+        if quiet < 110 || most > 60000 { let _ = folio.sys.write_all(2, "$quiet frames sent nothing, others up to $most bytes\n"); assert false }
+        assert !g.failed()
+        folio.sys.Sys.munmap(map, 1100 * 760 * 4)
+        g.drop(t)
+        g.close()
+    }
+}

@@ -130,6 +130,9 @@ priv fn Room.run(mut r: Room, mut jobs: folio.jobs.Jobs, mut players: Vec<folio.
     while !r.done && !r.window.broken {
         let now = folio.sys.now_ms()
         r.view.now = now
+        // Whatever waits for an answer of the compositor may have read these too, so they are looked
+        // for before there is something new to read.
+        for e in std.mem.replace(mut r.window.events, []) { r.event(e) }
         if r.looks.tend(now, mut r.kit) != .Nothing { r.speak() }
         let due = folio.front.soon(r.looks.due(), r.repeat(now))
         due = folio.front.soon(due, r.serve(mut jobs, mut players))
@@ -153,14 +156,14 @@ priv fn Room.run(mut r: Room, mut jobs: folio.jobs.Jobs, mut players: Vec<folio.
         }
 
         let until = folio.front.soon(due, rest_at)
-        let wait: i32 = if r.done || r.draws() { 0 } else if until == 0 { -1 } else { std.num.clamp(until - folio.sys.now_ms(), 0, 60000).to_i32() }
+        let wait: i32 = if r.done || r.draws() || !r.window.events.is_empty() { 0 } else if until == 0 { -1 } else { std.num.clamp(until - folio.sys.now_ms(), 0, 60000).to_i32() }
         let fds: Vec<folio.sys.PollFd> = [readable(jobs.bell), readable(r.window.fd), readable(if r.follows { 0 } else { -1 })]
         for fd in r.looks.fds() { fds.push(readable(fd)) }
         for (fd, events) in r.window.pipes() { fds.push(folio.sys.PollFd { fd, events, revents: 0 }) }
         let _ = folio.sys.Sys.poll(mut fds.view_of_mut(), wait)
         r.view.now = folio.sys.now_ms()
 
-        if fds[1].revents != 0 { r.receive() }
+        if fds[1].revents != 0 { r.window.receive() }
         for n in 8..fds.len() { if fds[n].revents != 0 { r.window.pump() } }
         if fds[2].revents != 0 { r.hear() }
         if fds[0].revents != 0 { r.deliver(mut jobs, players) }
@@ -226,8 +229,8 @@ priv fn Room.serve(mut r: Room, mut jobs: folio.jobs.Jobs, mut players: Vec<foli
                 jobs.play(p, path, how)
                 players.push_linear(p)
             },
-            .Toggle => for p in players.view_linear() { p.toggle() },
-            .Seek(to) => for p in players.view_linear() { p.seek(to) },
+            .Toggle => { for p in players.view_linear() { p.toggle() }; r.look(players) },
+            .Seek(to) => { for p in players.view_linear() { p.seek(to) }; r.look(players) },
             .Copy(text) => r.window.put_text(text),
             .Open(path) => r.open(path),
             .Link(to) => { let _ = folio.child.launch(["xdg-open", to]) },
@@ -274,6 +277,9 @@ priv fn Room.deliver(mut r: Room, mut jobs: folio.jobs.Jobs, players: Vec<folio.
         if last { let _ = r.asked.try_remove(i) }
         r.view.came(mut r.kit, what, move answer, last)
     }
+    r.look(players)
+}
+priv fn Room.look(mut r: Room, players: Vec<folio.media.Player>) {
     for p in players.view_linear() {
         let new = p.take(mut r.spare)
         r.view.played(mut r.kit, p.now(), mut r.spare, new)
@@ -290,10 +296,6 @@ priv fn Room.hear(mut r: Room) needs { folio.sys.Sys } {
 
 // ---- the window
 
-priv fn Room.receive(mut r: Room) needs { folio.sys.Sys, folio.gpu.Gl } {
-    r.window.receive()
-    for e in std.mem.replace(mut r.window.events, []) { r.event(e) }
-}
 priv fn Room.event(mut r: Room, e: folio.wayland.Event) needs { folio.sys.Sys } {
     let seen = r.window.seen_at()
     match e {

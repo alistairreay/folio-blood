@@ -417,9 +417,9 @@ pub fn Drives.format(mut s: Drives, identity: str, label: str, kind: str) needs 
     s.told.push(.Failed(folio.words.said("That drive is gone.")))
 }
 
-/// Whether a file can be burned: one of these kinds, going by its name alone. Older tables of types
-/// don't make the first a kind of the second.
-pub fn is_image(kinds: [str]) -> bool { for k in kinds { if k == "application/x-cd-image" || k == "application/x-raw-disk-image" { return true } }; false }
+/// Whether files of a type can be burned. Older tables of types don't make the first a kind of the
+/// second, and newer ones have other names for both.
+pub fn is_image(types: folio.mime.Types, mime: str) -> bool { types.inherits(mime, "application/x-cd-image") || types.inherits(mime, "application/x-raw-disk-image") }
 
 /// The drives an image could be burned to; those that are too small are listed, but not enabled.
 pub fn Drives.targets(s: Drives, image: str, w: folio.words.Words) -> Vec<Target> needs { folio.sys.Sys } {
@@ -678,7 +678,9 @@ test "drives are formatted and burned one at a time, and what became of it is sa
         serve(mut s, mut f)
         assert heard(mut s) == ["note Couldn't burn os.iso to SanDisk Ultra: Permission was refused.!", "failed Couldn't burn os.iso to SanDisk Ultra. Permission was refused."]
         s.burn("$dir/disk", "another")
-        assert heard(mut s) == ["failed disk can't be burned onto that drive."] && is_image(["text/plain", "application/x-cd-image"])
+        assert heard(mut s) == ["failed disk can't be burned onto that drive."]
+        let types = folio.mime.Types.load(["/usr/share"])
+        for (name, burns) in [("os.iso", true), ("os.img", true), ("os.zip", false), ("os.txt", false)] { assert is_image(types, types.by_name(name)) == burns }
         for n in ["os.iso", "disk"] { let _ = folio.sys.unlink("$dir/$n") }
         assert folio.sys.rmdir(dir) == 0
     }

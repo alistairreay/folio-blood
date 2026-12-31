@@ -24,7 +24,7 @@ pub fn button(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box
     let fill = if tone == .Erases { t.red } else { t.accent }
     let r = k.corner(4.0)
     if s.keyed { l.round(mut k.ink.masks, l.area(b.inset(-3.0, -3.0)), (if r > 0.0 { r + 3.0 } else { 0.0 }) * l.scale, t.ground, 2 * l.hair(), fill); l.lift() }
-    let ground = if tone != .Plain { if s.hover { folio.theme.mix(fill, 0xffffffff, 0.08) } else { fill } } else { folio.theme.over(t.ground, t.ink, if s.hover { 0.10 } else { 0.05 }) }
+    let ground = if tone != .Plain { if s.hover { folio.theme.mix(fill, 0xffffffff, 0.08) } else { fill } } else { folio.theme.fade(t.ink, if s.hover { 0.10 } else { 0.05 }) }
     l.round(mut k.ink.masks, l.area(b), r * l.scale, ground)
     let st = if tone == .Erases { k.bold(13.0, t.ground) } else if tone == .Primary { k.bold(13.0, t.accent_ink) } else { k.style(13.0, t.ink) }
     let _ = k.ink.label(mut l, b.inset(8.0, 0.0), text, st, .Center)

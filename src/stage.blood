@@ -50,7 +50,7 @@ pub fn View.draw(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
 
 // ---- the bar
 
-priv fn View.summary(v: View, w: folio.words.Words) -> str {
+fn View.summary(v: View, w: folio.words.Words) -> str {
     let kind = v.item.kind(v.types)
     match kind {
         .Broken => w.tr("Broken link"),
@@ -244,9 +244,6 @@ priv fn View.draw_large(v: View, mut l: folio.scene.Layer, s: Shown) {
     l.show(s.picture - 1, l.area(folio.scene.box(x + x0 * kx, y + y0 * ky, (x1 - x0) * kx, (y1 - y0) * ky)), folio.scene.Area { x0: x0.to_i32(), y0: y0.to_i32(), x1: x1.to_i32(), y1: y1.to_i32() })
 }
 
-/// An icon whose lines are as wide as they are asked for, however large it is.
-priv fn glyph(mut k: folio.kit.Kit, mut l: folio.scene.Layer, icon: folio.icon.Icon, b: folio.scene.Box, size: f64, color: u32, line: f64) { k.icon(mut l, icon, b, size, color, line * 24.0 / size) }
-
 priv fn View.draw_sound(mut v: View, mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box) needs { folio.sys.Sys } {
     let t = k.theme.clone()
     if !v.playing.problem.is_empty() { return }
@@ -259,7 +256,7 @@ priv fn View.draw_sound(mut v: View, mut l: folio.scene.Layer, mut k: folio.kit.
     let y = ((b.h - high) / 2.0).floor()
     let art = folio.scene.box(((b.w - size) / 2.0).floor(), y, size, size)
     if cover.picture != 0 { l.show(cover.picture - 1, l.area(within(art, cover.w.to_f64(), cover.h.to_f64(), 1e9)), all_of(cover)) }
-    else if !cover.waits { glyph(mut k, mut l, .Audio, art, size, t.accent, 1.2) }
+    else if !cover.waits { k.icon(mut l, .Audio, art, size, t.accent, 1.2) }
     y += size + 16.0
     let name = if v.playing.title.is_empty() { folio.text.name_of(v.path) } else { v.playing.title.clone() }
     let _ = k.ink.label(mut l, folio.scene.box(24.0, y, b.w - 48.0, first), name, title, .Center)
@@ -274,7 +271,7 @@ priv fn View.draw_folder(mut v: View, mut l: folio.scene.Layer, mut k: folio.kit
     let n = v.item.seen.peek.len()
     let size: f64 = if n > 0 { 165.0 } else { 120.0 }
     let y = ((b.h - size - 18.0 - line) / 2.0).floor()
-    if v.item.seen.count >= 0 && n == 0 { glyph(mut k, mut l, .Folder, folio.scene.box(0.0, y, b.w, size), size, t.accent, 1.1) }
+    if v.item.seen.count >= 0 && n == 0 { k.icon(mut l, .Folder, folio.scene.box(0.0, y, b.w, size), size, t.accent, 1.1) }
     let whole = n.to_f64() * 236.0 - 16.0
     let x = ((b.w - whole) / 2.0).floor()
     for i in 0..v.small.len() {
@@ -307,7 +304,7 @@ priv fn View.draw_other(mut v: View, mut l: folio.scene.Layer, mut k: folio.kit.
     let target = folio.text.shorten(v.item.target, k.home)
     let high = size + (if word.is_empty() { 0.0 } else { 14.0 + line }) + (if target.is_empty() { 0.0 } else { 14.0 + line }) + (if lines > 0.0 { 14.0 + lines } else { 0.0 })
     let y = ((b.h - high) / 2.0).floor()
-    glyph(mut k, mut l, folio.kit.icon_of(v.item.kind(v.types)), folio.scene.box(0.0, y, b.w, size), size, t.second, 1.1)
+    k.icon(mut l, folio.kit.icon_of(v.item.kind(v.types)), folio.scene.box(0.0, y, b.w, size), size, t.second, 1.1)
     y += size + 14.0
     if !word.is_empty() { let _ = k.ink.label(mut l, folio.scene.box(24.0, y, wide, line), word, k.bold(13.0, t.accent), .Center); y += line + 14.0 }
     if !target.is_empty() {

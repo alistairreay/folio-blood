@@ -293,14 +293,38 @@ priv fn restore_one(mut r: Run, item: str, job: folio.work.Job) -> str needs { f
 /// folder where another drive is mounted couldn't go, so what is on that drive isn't touched. `name`
 /// is one of `folio.sys.each_entry`, and `mount` where it lies.
 priv fn remove_at(dir: i32, name: [u8], mount: u64) -> bool needs { folio.sys.Sys } {
-    let r = folio.sys.unlink_entry(dir, name, false)
+    let up = Holder { fd: dir }
+    remove_in(mut up, name, mount, 0)
+}
+/// The open folder that something is removed from; `fd` is -1 when it couldn't be opened again.
+struct Holder { fd: i32, inode: u64 = 0, device: u64 = 0 }
+/// So many folders stay open on the way down. A program may often have only 1024 files open, and
+/// folders can be deeper than that; the others are closed, and reached again from below.
+priv const DEEP: u64 = 100
+
+priv fn remove_in(mut up: Holder, name: [u8], mount: u64, depth: u64) -> bool needs { folio.sys.Sys } {
+    let r = folio.sys.unlink_entry(up.fd, name, false)
     if r != -folio.sys.EISDIR { return r == 0 }
-    let fd = folio.sys.open_entry(dir, name, folio.sys.o_directory() | folio.sys.o_nofollow())
+    let fd = folio.sys.open_entry(up.fd, name, folio.sys.o_directory() | folio.sys.o_nofollow())
     if fd < 0 { return false }
-    let own = mount_at(fd) == .Some(mount)
-    if own { for n in entries(fd) { let _ = remove_at(fd, n.view_of(), mount) } }
-    let _ = folio.sys.Sys.close(fd)
-    own && folio.sys.unlink_entry(dir, name, true) == 0
+    let here = Holder { fd }
+    let own = false
+    if folio.sys.stat("/proc/self/fd/$fd") is .Some(s) { own = s.mount == mount; here.inode = s.inode; here.device = s.device }
+    if own {
+        let names = entries(fd)
+        let shut = depth >= DEEP && !names.is_empty()
+        if shut { let _ = folio.sys.Sys.close(up.fd); up.fd = -1 }
+        for n in names { if here.fd < 0 { break }; let _ = remove_in(mut here, n.view_of(), mount, depth + 1) }
+        if shut && here.fd >= 0 {
+            // Somebody may have put this folder elsewhere meanwhile, and what is above it there is not ours.
+            let above = folio.sys.Sys.openat(here.fd, "..", folio.sys.o_directory() | folio.sys.o_nofollow())
+            if above >= 0 {
+                if folio.sys.stat("/proc/self/fd/$above") is .Some(s) && s.inode == up.inode && s.device == up.device { up.fd = above } else { let _ = folio.sys.Sys.close(above) }
+            }
+        }
+    }
+    if here.fd >= 0 { let _ = folio.sys.Sys.close(here.fd) }
+    own && up.fd != -1 && folio.sys.unlink_entry(up.fd, name, true) == 0
 }
 priv fn mount_at(fd: i32) -> Option<u64> needs { folio.sys.Sys } { if folio.sys.stat("/proc/self/fd/$fd") is .Some(s) { .Some(s.mount) } else { .None } }
 /// The names in an open folder as they are, each with a zero after it.
