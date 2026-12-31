@@ -222,6 +222,57 @@ test "programs are found by typing, and Return takes the one that is marked" {
     }
 }
 
+test "the right button opens a field's menu, and what is picked there is done to that field" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["apple", "plan"]), .Columns)
+        // The path, and nothing where none is written.
+        w.keys("Ctrl+l")
+        let (x, y) = w.on(.Bar(0, folio.bar.PATH, 0))
+        for down in [true, false] { folio.hand.right(mut w.front, mut w.hand, mut w.desk, x, y, down); w.settle(); assert w.deeds.len() == (if down { 0 } else { 1 }) }
+        assert w.deeds[0] is .EditMenu { .. } && w.front.halves[0].bar.on == .Path && w.front.halves[0].bar.path.chosen() == "~/"
+        assert w.front.can(.Copy, false) && !w.front.can(.Undo, false) && !w.front.can(.Paste, false) && w.front.can(.Paste, true)
+        folio.hand.edit(mut w.front, mut w.desk, .Cut)
+        assert w.desk.wants.len() == 1 && w.desk.wants[0] is .CopyText(text) && text == "~/" && w.front.halves[0].bar.path.text == ""
+        folio.hand.edit(mut w.front, mut w.desk, .Undo)
+        assert w.front.halves[0].bar.path.text == "~/" && w.front.can(.Redo, false)
+        w.keys("Menu Escape")
+        assert w.deeds.len() == 2 && w.deeds[1] is .EditMenu { .. } && !w.front.can(.All, true)
+        // The search, which looks again. A finger that rests does the same as the button.
+        w.keys("a p")
+        assert w.seen() == "|apple*"
+        let (x, y) = w.on(.Bar(0, folio.bar.SEARCH, 0))
+        folio.hand.press(mut w.front, mut w.hand, mut w.kit, mut w.desk, x, y, 1)
+        assert folio.hand.due(w.hand) == w.desk.now + 500
+        w.desk.now += 500
+        let _ = folio.hand.tick(mut w.front, mut w.hand, mut w.desk, 0.0)
+        folio.hand.touch_up(mut w.front, mut w.hand, mut w.kit, mut w.desk, 1, 0, 0.0)
+        w.settle()
+        assert w.deeds.len() == 3 && w.deeds[2] is .EditMenu { .. }
+        folio.hand.edit(mut w.front, mut w.desk, .All)
+        folio.hand.edit(mut w.front, mut w.desk, .Delete)
+        w.settle()
+        assert w.front.halves[0].bar.search.text == "" && w.seen() == "|apple* plan"
+        // A dialog's.
+        w.front.pop.ask(folio.popup.Dialog {
+            subject: .Rename("/a"), title: "Rename", inputs: [folio.popup.Input { field: folio.field.Field.with("one two") }],
+            buttons: [folio.popup.Button { id: folio.popup.CANCEL, text: "Cancel" }, folio.popup.Button { id: folio.popup.OK, text: "Rename", tone: .Primary }],
+        })
+        w.settle()
+        w.types("Menu Tab")
+        assert w.answered() == [folio.popup.EDIT_MENU] && w.front.edit_spot() == (0.0, 0.0)
+        let l = w.front.scene.layers[folio.front.TOP + folio.popup.INNER]
+        for h in l.hits { if h.what == folio.popup.INPUT { x = ((h.area.x0 + h.area.x1) / 2 + l.at.x).to_f64(); y = ((h.area.y0 + h.area.y1) / 2 + l.at.y).to_f64() } }
+        w.front.top_right(x, y - 60.0)
+        assert w.answered().is_empty()
+        w.front.top_right(x, y)
+        assert w.answered() == [folio.popup.EDIT_MENU] && w.front.edit_spot() == (x, y) && !w.front.can(.Cut, true)
+        for e in [folio.field.Edit.All, folio.field.Edit.Copy, folio.field.Edit.Delete, folio.field.Edit.Paste] { folio.hand.edit(mut w.front, mut w.desk, e) }
+        assert w.desk.wants.len() == 2 && w.desk.wants[0] is .CopyText(text) && text == "one two" && w.desk.wants[1] is .PasteText
+        assert (if w.front.pop.dialog is .Some(d) { d.typed(0) } else { "?" }) == "" && w.front.can(.Undo, false)
+        w.gone()
+    }
+}
+
 test "the keys have a scroll bar that can be taken" {
     provide { std.Unsafe, folio.sys.Sys } {
         let w = shows(made(["a"]), .List)

@@ -317,7 +317,9 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
         },
         .Button { button, down, x, y } => {
-            // Other buttons only close a menu, by a press beside it.
+            // The right one opens the menu of an input; other than that, other buttons only close a menu,
+            // by a press beside it.
+            if button == folio.wayland.RIGHT && !down { a.wins[i].front.top_right(x, y) }
             if button != folio.wayland.LEFT && !(down && a.wins[i].front.top_aside(x, y)) { return true }
             if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
             a.wins[i].front.top_release(x, y)

@@ -24,6 +24,8 @@ pub enum Choice {
     Filter(u64),
     /// The filesystem a drive gets.
     System(u64),
+    /// Something for the field that is written into.
+    Edit(folio.field.Edit),
 }
 
 pub struct Entry {
@@ -147,6 +149,8 @@ pub struct Popup {
     pub from: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
     over: On = On {},
     pressed: On = On {},
+    /// Where the pointer asked for the menu of an input; without that it opens at the cursor.
+    spot: Option<(f64, f64)> = .None,
     /// Text is being selected in this input.
     selecting: i64 = -1,
     /// How far from the end of the scroll bar's handle that is held, and how it was drawn.
@@ -420,6 +424,7 @@ priv fn Popup.dialog_key(mut p: Popup, mut q: Dialog, mut d: folio.desk.Desk, s:
                 return
             }
             if s.ctrl && !s.other && !s.logo && sym == 'v' { d.wants.push(.PasteText); return }
+            if folio.keys.is_menu(s) { p.spot = .None; p.answers.push(EDIT_MENU); return }
             if q.inputs[i].field.key(s) == .Changed { q.changed(i) }
         },
         .Check => if enter || sym == ' ' { q.toggle() },
@@ -433,6 +438,8 @@ priv fn Popup.dialog_key(mut p: Popup, mut q: Dialog, mut d: folio.desk.Desk, s:
 }
 /// The filesystems a drive can get are to be listed.
 pub const SYSTEM_MENU: u32 = 9
+/// An input's menu is to open.
+pub const EDIT_MENU: u32 = 10
 priv fn Dialog.beside(mut d: Dialog, by: i64) { if d.focus is .Button(i) { let n = i.to_i64() + by; if n >= 0 && n < d.buttons.len().to_i64() { d.focus = .Button(n.to_u64()) } } }
 priv fn Dialog.toggle(mut d: Dialog) { if d.check is .Some((text, on)) { d.check = .Some((text.clone(), !on)) } }
 priv fn Dialog.changed(mut d: Dialog, i: u64) {
@@ -656,6 +663,38 @@ pub fn Popup.release(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: 
         _ => {},
     }
     p.dialog = .Some(d)
+}
+/// The right button was let go of, or a finger rests: an input has a menu.
+pub fn Popup.right(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: f64) {
+    if p.menu.is_some() || p.help { return }
+    let at = find(s, first, x, y)
+    if at.what != INPUT { return }
+    let .Some(found) = p.take() else { return }
+    let d = found
+    d.focus = .Input(at.which.to_u64())
+    p.dialog = .Some(d)
+    p.selecting = -1
+    p.spot = .Some((x, y))
+    p.answers.push(EDIT_MENU)
+    p.version += 1
+}
+/// Where an input's menu opens: at the pointer, or under the cursor when a key asked for it.
+pub fn Popup.edit_spot(p: Popup, s: folio.scene.Scene, first: u64) -> (f64, f64) {
+    if p.spot is .Some(at) { return at }
+    if p.caret(s, first) is .Some(b) { (b.x, b.bottom()) } else { (0.0, 0.0) }
+}
+/// The input that is written into can do this, or does it.
+pub fn Popup.can(p: Popup, e: folio.field.Edit, pastes: bool) -> bool { if p.dialog is .Some(d) { if d.focus is .Input(i) { return d.inputs[i].field.can(e, pastes) } }; false }
+pub fn Popup.edit(mut p: Popup, mut desk: folio.desk.Desk, e: folio.field.Edit) {
+    let .Some(found) = p.take() else { return }
+    let d = found
+    if d.focus is .Input(i) {
+        if e == .Cut || e == .Copy { let text = d.inputs[i].field.chosen(); if !text.is_empty() { desk.wants.push(.CopyText(text)) } }
+        if e == .Paste { desk.wants.push(.PasteText) }
+        if d.inputs[i].field.edit(e) == .Changed { d.changed(i) }
+    }
+    p.dialog = .Some(d)
+    p.version += 1
 }
 /// Where the filesystems are listed.
 pub fn Popup.system_spot(p: Popup, s: folio.scene.Scene, first: u64) -> (f64, f64) {

@@ -133,7 +133,9 @@ priv fn noted(home: Home, item: str, key: str) -> str needs { folio.sys.Sys } {
 pub fn original_path(home: Home, item: str) -> str needs { folio.sys.Sys } {
     let path = folio.text.decode(noted(home, item, "Path="))
     let trash = folio.text.parent_of(folio.text.parent_of(folio.text.clean(item)))
-    if path.is_empty() || path.starts_with("/") && trash == home.trash { return path }
+    // Nothing comes from "/" itself, and it would be put back there without a name.
+    if path.is_empty() || folio.text.clean(path) == "/" { return "" }
+    if path.starts_with("/") && trash == home.trash { return path }
     let up = folio.text.parent_of(trash)
     on_drive(if folio.text.name_of(up) == ".Trash" { folio.text.parent_of(up) } else { up }, path)
 }

@@ -232,6 +232,19 @@ fn App.ask_format(a: App, half: u64, d: folio.disks.Disk) -> folio.popup.Dialog 
         buttons: [button(folio.popup.CANCEL, a.kit.tr("Cancel")), button(folio.popup.OK, a.kit.tr("Format"), .Erases)],
     }
 }
+/// What can be done in a field, in Qt's order.
+fn App.edit_menu(a: App, i: u64) -> Vec<folio.popup.Entry> {
+    let out: Vec<folio.popup.Entry> = []
+    let pastes = !a.wins[i].window.clipboard_as(folio.wayland.TEXTS).is_empty()
+    let all: [(str, folio.field.Edit); 7] = [("Undo", .Undo), ("Redo", .Redo), ("Cut", .Cut), ("Copy", .Copy), ("Paste", .Paste), ("Delete", .Delete), ("Select All", .All)]
+    for (name, edit) in all {
+        if edit == .Cut || edit == .All { out.push(folio.popup.line()) }
+        let e = item(a.kit.tr(name), .Edit(edit))
+        e.off = !a.wins[i].front.can(edit, pastes)
+        out.push(e)
+    }
+    out
+}
 /// What a drive can be formatted as, in a menu under the button that says it.
 fn App.system_menu(a: App, now: u64) -> Vec<folio.popup.Entry> {
     let out: Vec<folio.popup.Entry> = []

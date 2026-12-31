@@ -486,6 +486,23 @@ priv fn menu(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f
             to_files(mut f, mut d)
             d.wants.push(.Do(number(f), .Menu { path: "", folder: f.column(i, w).folder.path.clone(), x, y, shift: false }))
         },
+        .Bar(i, folio.bar.PATH, _) => {
+            activate(mut f, i)
+            f.touch()
+            d.wants.push(.Do(number(f), .EditMenu { x, y }))
+        },
+        .Bar(i, folio.bar.SEARCH, _) => {
+            activate(mut f, i)
+            f.halves[i].bar.on = .Search
+            f.touch()
+            d.wants.push(.Do(number(f), .EditMenu { x, y }))
+        },
+        .Ask(folio.foot.NAME) => {
+            leave_bar(mut f)
+            f.focus = .Chooser
+            f.touch()
+            d.wants.push(.Do(number(f), .EditMenu { x, y }))
+        },
         .Side(what, n) if what != 0 && what != folio.side.HOME => d.wants.push(.Do(number(f), .SideMenu { row: n.to_u64(), x, y, shift: false })),
         _ => {},
     }
@@ -620,11 +637,13 @@ pub fn tick(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, seen:
         on = f.halves[i].pane.inside.scroll.tick(seen) || on
         for t in 0..f.halves[i].pane.trail.len() { on = f.halves[i].pane.trail[t].scroll.tick(seen) || on }
     }
-    if h.doing == .Waiting && h.finger >= 0 && d.now - h.since >= REST { h.doing = .Resting; menu(mut f, mut h, mut d, h.x, h.y) }
+    if h.finger >= 0 && rests(h) && d.now - h.since >= REST { h.doing = .Resting; menu(mut f, mut h, mut d, h.x, h.y) }
     on
 }
+/// Whether nothing was done yet but to press. In a field that is so until text is being selected.
+priv fn rests(h: Hand) -> bool { h.doing == .Waiting || h.doing == .Marking && (h.x - h.x0).abs() + (h.y - h.y0).abs() < 8.0 }
 /// When `tick` is due though nothing moves, or 0.
-pub fn due(h: Hand) -> i64 { if h.doing == .Waiting && h.finger >= 0 { h.since + REST } else { 0 } }
+pub fn due(h: Hand) -> i64 { if h.finger >= 0 && rests(h) { h.since + REST } else { 0 } }
 
 // ---- the bar
 
@@ -708,6 +727,7 @@ priv fn bar_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keybo
         return true
     }
     if s.ctrl && !s.other && !s.shift && sym == 'v' { d.wants.push(.PasteText); return true }
+    if folio.keys.is_menu(s) { let b = if path { f.halves[i].bar.path.caret } else { f.halves[i].bar.search.caret }; d.wants.push(.Do(number(f), .EditMenu { x: b.x, y: b.bottom() })); return true }
     if path {
         if sym == folio.keys.RETURN { let text = f.halves[i].bar.path.text.clone(); if go_typed(mut f, mut d, text) { to_files(mut f, mut d) }; return true }
         if sym == folio.keys.ESCAPE { to_files(mut f, mut d); return true }
@@ -741,6 +761,23 @@ priv fn bar_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keybo
 priv fn search_typed(mut f: folio.front.Front, d: folio.desk.Desk) {
     let i = f.active
     if f.halves[i].bar.narrowing { let text = f.halves[i].bar.search.text.clone(); f.halves[i].pane.narrow(text) } else { f.halves[i].bar.due = d.now + 150 }
+}
+/// Does what was picked in the menu of the field that is written into.
+pub fn edit(mut f: folio.front.Front, mut d: folio.desk.Desk, e: folio.field.Edit) {
+    if f.pop.dialog.is_some() { f.pop.edit(mut d, e); return }
+    let i = f.active
+    let naming = is_naming(f)
+    let on = f.halves[i].bar.on
+    if !naming && on == .Nothing { return }
+    if e == .Cut || e == .Copy {
+        let part = if naming { f.ask.name.chosen() } else if on == .Path { f.halves[i].bar.path.chosen() } else { f.halves[i].bar.search.chosen() }
+        if !part.is_empty() { d.wants.push(.CopyText(part)) }
+    }
+    if e == .Paste { d.wants.push(.PasteText) }
+    if naming { let _ = f.ask.name.edit(e) }
+    else if on == .Path { let _ = f.halves[i].bar.path.edit(e) }
+    else if f.halves[i].bar.search.edit(e) == .Changed { search_typed(mut f, d) }
+    f.touch()
 }
 /// Text from the clipboard or an input method goes into the field that is written into.
 pub fn type_text(mut f: folio.front.Front, mut d: folio.desk.Desk, text: str) {

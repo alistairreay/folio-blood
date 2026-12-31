@@ -110,7 +110,7 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Share, with what plugins add | `FileMenu.qml` | `menus`, `plugins` | works | test "menus have the actions for what is selected" |
 | Menus and dialogs from the keyboard; Tab stays inside | `FolioMenu.qml`, `FolioDialog.qml` | `popup` | works | tests "arrows go round in a menu, past lines and what is off", "a question starts on its answer, but on Cancel before it erases"; beside |
 | Text fields: marking, words, clipboard, undo | Qt's `TextField` | `field` | works | test "a field is edited with the usual keys"; beside |
-| **Menu of a text field on the right button** (Undo, Redo, Cut, Copy, Paste, Delete, Select All) | Qt's `TextField`, in `PlainField.qml` | | **missing** | beside: the original opens one in the rename dialog and the path bar, nothing happens here. The keys do all of it |
+| Menu of a text field on the right button (Undo, Redo, Cut, Copy, Paste, Delete, Select All) | Qt's `TextField`, in `PlainField.qml` | `field`, `menus` | works | tests "the right button opens a field's menu, …", "the menu of a field offers only what would do something"; played with the real clipboard; beside. In the original it ends writing a path; here the path stays open. A finger that rests opens it too |
 
 ## Details and previews
 

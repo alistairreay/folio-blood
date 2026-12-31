@@ -279,6 +279,16 @@ pub fn Front.caret(f: Front) -> Option<folio.scene.Box> {
     if f.pop.is_open() { return f.pop.caret(f.scene, TOP) }
     match f.halves[f.active].bar.on { .Path => .Some(f.halves[f.active].bar.path.caret), .Search => .Some(f.halves[f.active].bar.search.caret), .Nothing => .None }
 }
+/// Whether the field that is written into can do this: a dialog's, the name of a file dialog, the
+/// path or the search.
+pub fn Front.can(f: Front, e: folio.field.Edit, pastes: bool) -> bool {
+    if f.pop.dialog.is_some() { return f.pop.can(e, pastes) }
+    if folio.hand.is_naming(f) { return f.ask.name.can(e, pastes) }
+    match f.halves[f.active].bar.on { .Path => f.halves[f.active].bar.path.can(e, pastes), .Search => f.halves[f.active].bar.search.can(e, pastes), .Nothing => false }
+}
+pub fn Front.edit_spot(f: Front) -> (f64, f64) { f.pop.edit_spot(f.scene, TOP) }
+/// The right button was let go of on what lies on top.
+pub fn Front.top_right(mut f: Front, x: f64, y: f64) { f.pop.right(f.scene, TOP, x, y) }
 /// Where a dialog lists the filesystems.
 pub fn Front.system_spot(f: Front) -> (f64, f64) { f.pop.system_spot(f.scene, TOP) }
 /// Puts a second pane beside the first, that shows files the same way.
