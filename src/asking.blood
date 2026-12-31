@@ -99,6 +99,7 @@ priv fn asked_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.key
         return true
     }
     if ctrl && sym == 'v' { d.wants.push(.PasteText); return true }
+    if folio.keys.is_menu(s) { let b = f.ask.name.caret; d.wants.push(.Do(number(f), .EditMenu { x: b.x, y: b.bottom() })); return true }
     f.ask.name.key(s) != .Nothing
 }
 

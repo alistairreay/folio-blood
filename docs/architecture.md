@@ -32,6 +32,7 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `chooser` | File dialogs of other programs: what a portal's request asks for, and the answers |
 | `drag`, `drops` | Files that are dragged: what is under them, folders that spring open, the picture at the pointer; and what windows do about it |
 | `tips` | The words about a button, after a moment |
+| `told`, `access` | What is in a window by name, for screen readers; telling them over AT-SPI, and doing what they ask |
 | `foot`, `asking` | The bar at the foot of a file dialog, and what keys and clicks do there |
 | `dialogs` | Opens a window for each request, and answers it |
 | `scene` | A window as retained layers, and what changed in them |

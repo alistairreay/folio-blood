@@ -218,6 +218,7 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         },
         .Menu { path, folder, x, y, shift } => { let all = a.file_menu(i, h, path, folder); a.show_menu(i, pane, move all, x, y, false, shift) },
         .SideMenu { row, x, y, shift } => if row < a.wins[i].front.side.rows.len() { let r = a.wins[i].front.side.rows[row].clone(); a.show_menu(i, pane, a.side_menu(r), x, y, true, shift) },
+        .EditMenu { x, y } => a.show_menu(i, pane, a.edit_menu(i), x, y, false, false),
         .SortMenu { x, y } => a.show_above(i, pane, folio.front.SORT, a.sort_menu(i, h), x, y),
         .FilterMenu { x, y } => {
             let out: Vec<folio.popup.Entry> = []
@@ -363,6 +364,7 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
             a.same_order()
         },
         .Filter(n) => a.pick_filter(i, n),
+        .Edit(e) => folio.hand.edit(mut a.wins[i].front, mut a.desk, e),
         .System(n) => if n < a.drives.kinds.len() { let most = a.drives.kinds[n].most; a.wins[i].front.pop.set_system(n, most) },
     }
     a.wins[i].front.touch()
@@ -394,6 +396,12 @@ fn App.answer(mut a: App, i: u64, pane: u64, id: u32) needs { folio.sys.Sys, std
         a.wins[i].front.pop.dialog = .Some(d)
         let (x, y) = a.wins[i].front.system_spot()
         a.show_menu(i, pane, a.system_menu(now), x, y, false, false)
+        return
+    }
+    if id == folio.popup.EDIT_MENU {
+        a.wins[i].front.pop.dialog = .Some(d)
+        let (x, y) = a.wins[i].front.edit_spot()
+        a.show_menu(i, pane, a.edit_menu(i), x, y, false, false)
         return
     }
     let yes = id == folio.popup.OK

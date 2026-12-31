@@ -925,6 +925,12 @@ test "trashed items know where and when they were" {
         let _ = t.write("data/Trash/info/b.txt.trashinfo", "[Trash Info]\nPath=/b.txt\n")
         assert trash_one(home, t.write("b.txt", "b"), mut why) == t.path("data/Trash/files/b.txt.2")
         assert trash_one(home, t.path("gone"), mut why) == "" && why == "No such file or directory"
+        // Nor does a note that names no place say where something goes.
+        let nameless = t.write("data/Trash/files/c.txt", "c")
+        for path in ["", "/", "//", "/a/.."] {
+            let _ = t.write("data/Trash/info/c.txt.trashinfo", "[Trash Info]\nPath=$path\n")
+            assert original_path(home, nameless) == "" && put_back(home, nameless) == ("", "c.txt has no record of where it came from.")
+        }
         // Another drive has its own, but not one the system keeps in memory.
         if elsewhere() is .Some(other) {
             let file = other.write("a.txt", "a")

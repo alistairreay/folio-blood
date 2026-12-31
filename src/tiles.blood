@@ -76,7 +76,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
         let used: f64 = 1.0
         if k.ink.width(name, st) <= w { let _ = k.ink.label(mut l, folio.scene.box(x, y, w, line), name, st, .Center) }
         else {
-            let parts = k.ink.wrap(name, st, w, true)
+            let parts = k.ink.wrap(name, st, w)
             let (a, first) = parts[0]
             let _ = k.ink.label(mut l, folio.scene.box(x, y, w, line), std.text.trim(name[a..first].clone()).clone(), st, .Center)
             if parts.len() > 1 {
@@ -171,9 +171,10 @@ priv fn file(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fol
                 let p: u64 = 0
                 while p < name.len() { h = (h * 31 + folio.ink.next_char(name, mut p) + bar.to_u32() * 7) % 997 }
                 let high = (10 + h % 40).to_f64()
-                l.fill(l.area(on(z, b, 11.5 + bar.to_f64() * 6.0, (92.0 - high) / 2.0, 3.0, high)), tint)
+                let nth = if k.words.mirrored { 17 - bar } else { bar }
+                l.fill(l.area(on(z, b, 11.5 + nth.to_f64() * 6.0, (92.0 - high) / 2.0, 3.0, high)), tint)
             }
-            tag(mut l, mut k, on(z, b, 0.0, 76.0, 123.0, 12.0), f.extension(i), z, t.second)
+            tag(mut l, mut k, on(z, b, 5.0, 76.0, 118.0, 12.0), f.extension(i), z, t.second)
         }
     } else if kind == .Disc {
         own = folio.scene.box(20.0, 2.0, 88.0, 88.0)
@@ -221,11 +222,12 @@ pub fn mat(mut l: folio.scene.Layer, mut k: folio.kit.Kit, a: folio.scene.Area, 
     l.stamp(m, n, a.x1 - m.w, a.y1 - m.h, ground, 3)
 }
 
-/// Small letters at the lower right.
+/// Small letters at the lower corner where reading ends.
 priv fn tag(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, text: str, z: f64, color: u32) needs { folio.sys.Sys } {
-    let _ = k.ink.label(mut l, b, text, folio.ink.Style { size: 9.0 * z, color }, .Right)
+    let _ = k.ink.label(mut l, b, text, folio.ink.Style { size: 9.0 * z, color }, k.far())
 }
-/// The extension on a patch of its kind's colour, at the foot of a box.
+/// The extension on a patch of its kind's colour, at the foot of a box: in the middle, or where
+/// reading begins.
 priv fn badge(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, middle: bool, ext: str, z: f64, color: u32) needs { folio.sys.Sys } {
     if ext.is_empty() { return }
     let short = ""
@@ -234,7 +236,7 @@ priv fn badge(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box
     let st = folio.ink.Style { size: 9.0 * z, color: k.theme.ground, bold: true }
     let w = k.ink.width(short, st) + 8.0 * z
     let h = k.ink.line_height(st.size) + 2.0 * z
-    let own = folio.scene.box(if middle { b.x + (b.w - w) / 2.0 } else { b.x }, b.y + b.h - h, w, h)
+    let own = folio.scene.box(if middle { b.x + (b.w - w) / 2.0 } else if k.words.mirrored { b.right() - w } else { b.x }, b.y + b.h - h, w, h)
     l.fill(l.area(own), color)
     l.lift()
     let _ = k.ink.label(mut l, own.inset(4.0 * z - 0.5, 0.0), short, st, .Center)

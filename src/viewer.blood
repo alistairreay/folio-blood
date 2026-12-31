@@ -554,18 +554,45 @@ priv fn View.under(v: View, x: f64, y: f64) -> u32 {
 }
 priv fn View.point_at(mut v: View, over: u32) { if over != v.over { v.over = over; v.rests = v.now; v.dirty = true } }
 
+/// What a button does.
+priv fn View.words(v: View, w: folio.words.Words, what: u32) -> str {
+    let (left, right) = if w.mirrored { ("→", "←") } else { ("←", "→") }
+    match what {
+        PREVIOUS => w.fill(w.tr("Previous (%1)"), [left]),
+        NEXT => w.fill(w.tr("Next (%1)"), [right]),
+        OPEN => w.tr("Open (⏎)"),
+        CLOSE => w.tr("Close"),
+        PLAY => w.tr(if v.playing.playing { "Pause (K)" } else { "Play (K)" }),
+        _ => "",
+    }
+}
+/// What is in the window, for those who can't see it: the buttons, the text, and where what plays is.
+pub fn View.told(v: View, w: folio.words.Words) -> Vec<folio.access.Thing> {
+    let out: Vec<folio.access.Thing> = []
+    for n in [HEAD, PLAYS] {
+        let l = v.scene.layers[n]
+        if !l.shown { continue }
+        for h in l.hits {
+            let b = folio.told.place(l, h)
+            if h.what == SLIDER { out.push(folio.access.Thing { key: "time", role: .Slider, at: (v.playing.position / 1000).to_i32(), mark: (v.playing.duration / 1000).to_i32(), box: b, off: v.pop.help }) }
+            else { out.push(folio.told.button("button_${h.what}", v.words(w, h.what), b, v.is_off(h.what) || v.pop.help)) }
+        }
+    }
+    if v.is_text() { out.push(folio.access.Thing { key: "text", role: .Page, text: v.paper.whole(), box: v.space() }) }
+    folio.told.pop(v.pop, w, v.scene, TOP, mut out)
+    out
+}
+/// Does what a click on one of these does, or a step along what plays.
+pub fn View.do_told(mut v: View, key: str, by: i32) needs { folio.sys.Sys } {
+    if key == "time" { v.seek(by.to_i64() * 5000) }
+    for what in [PREVIOUS, NEXT, OPEN, CLOSE, PLAY] { if key == "button_$what" && !v.is_off(what) && !v.pop.help { v.act(what) } }
+    v.dirty = true
+}
+
 /// The words for the button under the pointer, once that has rested there. Answers when to look
 /// again, or 0.
 priv fn View.tell_tip(mut v: View, k: folio.kit.Kit) -> i64 {
-    let (left, right) = if k.words.mirrored { ("→", "←") } else { ("←", "→") }
-    let text = if v.rests == 0 || v.pop.help || v.is_off(v.over) { "" } else { match v.over {
-        PREVIOUS => k.words.fill(k.tr("Previous (%1)"), [left]),
-        NEXT => k.words.fill(k.tr("Next (%1)"), [right]),
-        OPEN => k.tr("Open (⏎)"),
-        CLOSE => k.tr("Close"),
-        PLAY => k.tr(if v.playing.playing { "Pause (K)" } else { "Play (K)" }),
-        _ => "",
-    } }
+    let text = if v.rests == 0 || v.pop.help || v.is_off(v.over) { "" } else { v.words(k.words, v.over) }
     let due = if text.is_empty() { 0 } else { v.rests + RESTS }
     if v.now < due { text = "" } else { due = 0 }
     if text != v.pop.tip {

@@ -36,21 +36,21 @@ pub enum Over {
 pub enum Focus { Side, Files, Details, Chooser }
 
 // The layers, from the bottom to the top.
-priv const SIDE: u64 = 0
+const SIDE: u64 = 0
 priv const SIDE_SLIDER: u64 = 1
-priv const FOOT: u64 = 2
+const FOOT: u64 = 2
 priv const HALF: u64 = 3
 // In each half, after the layers of its lists:
 priv const LISTS: u64 = 12
-priv const FRAME: u64 = LISTS * SLOT
-priv const DETAILS: u64 = FRAME + 1
+const FRAME: u64 = LISTS * SLOT
+const DETAILS: u64 = FRAME + 1
 priv const BELOW: u64 = FRAME + 2
 priv const NOTE: u64 = FRAME + 3
 priv const BAND: u64 = FRAME + 4
 priv const PILL: u64 = FRAME + 5
 priv const EACH: u64 = FRAME + 6
 /// The bar at the foot of a file dialog.
-priv const ASK: u64 = HALF + 2 * EACH
+const ASK: u64 = HALF + 2 * EACH
 /// Menus, dialogs, help and tooltips lie on top of all.
 pub const TOP: u64 = ASK + 1
 pub const TOPS: u64 = 8
@@ -176,7 +176,7 @@ pub fn Front.new(mut d: folio.desk.Desk) -> Front {
 pub fn Front.renew(mut f: Front) { f.epoch += 1; f.version += 1 }
 pub fn Front.touch(mut f: Front) { f.version += 1 }
 
-priv fn layer(half: u64, n: u64) -> u64 { HALF + half * EACH + n }
+fn layer(half: u64, n: u64) -> u64 { HALF + half * EACH + n }
 priv fn nowhere() -> folio.scene.Box { folio.scene.box(0.0, 0.0, 0.0, 0.0) }
 
 pub fn Front.column(f: Front, half: u64, w: Which) -> view folio.pane.Column {
@@ -279,6 +279,16 @@ pub fn Front.caret(f: Front) -> Option<folio.scene.Box> {
     if f.pop.is_open() { return f.pop.caret(f.scene, TOP) }
     match f.halves[f.active].bar.on { .Path => .Some(f.halves[f.active].bar.path.caret), .Search => .Some(f.halves[f.active].bar.search.caret), .Nothing => .None }
 }
+/// Whether the field that is written into can do this: a dialog's, the name of a file dialog, the
+/// path or the search.
+pub fn Front.can(f: Front, e: folio.field.Edit, pastes: bool) -> bool {
+    if f.pop.dialog.is_some() { return f.pop.can(e, pastes) }
+    if folio.hand.is_naming(f) { return f.ask.name.can(e, pastes) }
+    match f.halves[f.active].bar.on { .Path => f.halves[f.active].bar.path.can(e, pastes), .Search => f.halves[f.active].bar.search.can(e, pastes), .Nothing => false }
+}
+pub fn Front.edit_spot(f: Front) -> (f64, f64) { f.pop.edit_spot(f.scene, TOP) }
+/// The right button was let go of on what lies on top.
+pub fn Front.top_right(mut f: Front, x: f64, y: f64) { f.pop.right(f.scene, TOP, x, y) }
 /// Where a dialog lists the filesystems.
 pub fn Front.system_spot(f: Front) -> (f64, f64) { f.pop.system_spot(f.scene, TOP) }
 /// Puts a second pane beside the first, that shows files the same way.
@@ -764,7 +774,7 @@ pub fn Front.beneath(f: Front, i: u64, x: f64, y: f64) -> Over {
     }
     if f.halves[i].pane.here.box.has(x, y) { f.in_list(i, .Here, x, y) } else { .Blank(i) }
 }
-priv fn Front.bar_height(f: Front) -> f64 { if f.halves.is_empty() { 0.0 } else { f.halves[0].bar_high } }
+fn Front.bar_height(f: Front) -> f64 { if f.halves.is_empty() { 0.0 } else { f.halves[0].bar_high } }
 
 priv fn Front.in_list(f: Front, i: u64, w: Which, x: f64, y: f64) -> Over {
     let c = f.column(i, w).box

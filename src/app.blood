@@ -40,6 +40,7 @@ pub struct Win {
 struct Sent { ticket: u64, column: u64, tag: u64 }
 
 pub struct App {
+    pub access: folio.access.Access = folio.access.Access.new(),
     pub kit: folio.kit.Kit = folio.kit.Kit.new(),
     pub desk: folio.desk.Desk,
     pub looks: folio.looks.Looks,
@@ -233,6 +234,39 @@ priv fn Win.show(mut w: Win, round: bool, mut ink: folio.ink.Ink, mut gpu: Optio
     if w.window.is_late(gpu) { w.dirty = true }
 }
 
+/// Tells screen readers what is in a window now. Without one it costs nothing.
+fn App.describe(mut a: App, i: u64) needs { folio.sys.Sys } {
+    if !a.access.is_on() { return }
+    a.access.language = a.kit.words.language.clone()
+    a.access.tell(a.wins[i].id.to_u64(), a.wins[i].title, a.wins[i].active, folio.told.front(a.wins[i].front, a.kit))
+}
+/// A screen reader asks something, or wants something done.
+pub fn App.read_out(mut a: App) needs { folio.sys.Sys } {
+    let known = !a.access.bus.name.is_empty()
+    a.access.advance()
+    if !known && !a.access.bus.name.is_empty() { for i in 0..a.wins.len() { a.wins[i].dirty = true } }
+    for w in std.mem.replace(mut a.access.wishes, []) {
+        match w {
+            .Press(id, key) => { let _ = a.press(id, key) },
+            .Write(id, key, text) => if a.press(id, key) is .Some(i) {
+                folio.hand.edit(mut a.wins[i].front, mut a.desk, .All)
+                if !a.wins[i].front.pop.is_open() || !a.wins[i].front.pop.type_text(text) { folio.hand.type_text(mut a.wins[i].front, mut a.desk, text) }
+            },
+            .Move { .. } => {},
+        }
+    }
+}
+/// Clicks on what a screen reader knows by that key, as a hand would. Answers in which window.
+fn App.press(mut a: App, id: u64, key: str) -> Option<u64> needs { folio.sys.Sys } {
+    let i = a.wins.find_index({ w => w.id.to_u64() == id }) ?? return .None
+    let things = folio.told.front(a.wins[i].front, a.kit)
+    let n = things.find_index({ t => t.key == key && !t.off }) ?? return .None
+    let b = things[n].box
+    let (x, y) = (b.x + b.w / 2.0, b.y + b.h / 2.0)
+    for down in [true, false] { a.event(i, .Button { button: folio.wayland.LEFT, down, x, y }) }
+    .Some(i)
+}
+
 pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     let seen = a.wins[i].window.seen_at()
     let moves = folio.hand.tick(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, seen)
@@ -249,6 +283,7 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
         a.wins[i].window.take_input(typing.is_some(), typing ?? (0, 0, 0, 0))
         a.wins[i].typing = typing
     }
+    a.describe(i)
     if !a.kit.missing.is_empty() { let more = std.mem.replace(mut a.kit.missing, []); for m in move more { a.pictures.push(move m) } }
     if a.kit.is_full() {
         let held: Map<u32, bool> = Map.new()
@@ -279,7 +314,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .Redraw => {},
         .Scale { scale } => if scale > 0.0 { a.wins[i].scale = scale },
         .Close => a.wins[i].closing = true,
-        .Active { on } => { a.wins[i].active = on; if on { a.last = a.wins[i].id; a.wins[i].front.touch(); a.desk.settings.refresh(); a.same_order() } else { a.wins[i].held = .None } },
+        .Active { on } => { a.wins[i].active = on; if a.access.is_on() { a.wins[i].dirty = true }; if on { a.last = a.wins[i].id; a.wins[i].front.touch(); a.desk.settings.refresh(); a.same_order() } else { a.wins[i].held = .None } },
         .Motion { x, y } => { folio.hand.motion(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y); a.wins[i].window.point(folio.hand.shape(a.wins[i].front, a.wins[i].hand)) },
         .Leave => folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand),
         .Button { button, down, x, y } => a.button(i, button, down, x, y),
@@ -317,7 +352,9 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
         },
         .Button { button, down, x, y } => {
-            // Other buttons only close a menu, by a press beside it.
+            // The right one opens the menu of an input; other than that, other buttons only close a menu,
+            // by a press beside it.
+            if button == folio.wayland.RIGHT && !down { a.wins[i].front.top_right(x, y) }
             if button != folio.wayland.LEFT && !(down && a.wins[i].front.top_aside(x, y)) { return true }
             if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
             a.wins[i].front.top_release(x, y)
@@ -670,6 +707,7 @@ pub fn App.sweep(mut a: App) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
         a.wins[i].window.close(mut a.gpu)
         // One that was closed without an answer takes its request back.
         a.portal.cancel(mut a.bus, a.wins[i].front.ask.number, a.desk.now)
+        a.access.closed(a.wins[i].id.to_u64())
         for h in 0..a.wins[i].front.halves.len() { a.leave(a.wins[i].front.halves[h].pane.id); a.wins[i].front.halves[h].pane.close(mut a.desk) }
         let _ = a.wins.try_remove(i)
     }
