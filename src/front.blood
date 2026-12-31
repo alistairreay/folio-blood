@@ -271,7 +271,8 @@ pub fn Front.unsplit(mut f: Front, mut d: folio.desk.Desk) -> u64 {
 priv fn Front.draw_ask(mut f: Front, mut k: folio.kit.Kit, whole: folio.scene.Box, scale: f64) needs { folio.sys.Sys } {
     let hover = match f.over { .Ask(what) if !f.keyboard => what, _ => 0 }
     f.scene.layers[ASK].begin(scale)
-    f.ask.draw(mut f.scene.layers[ASK], mut k, whole, hover, f.focus == .Chooser && f.halves[f.active].bar.on == .Nothing)
+    // A question has the keyboard while it is there.
+    f.ask.draw(mut f.scene.layers[ASK], mut k, whole, hover, f.focus == .Chooser && f.halves[f.active].bar.on == .Nothing && f.pop.dialog.is_none())
     f.scene.layers[ASK].end()
 }
 /// The half that shows a pane, or -1.

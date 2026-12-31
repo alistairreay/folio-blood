@@ -296,6 +296,7 @@ pub fn App.ask(mut a: App, i: u64, pane: u64, move d: folio.popup.Dialog) {
     if a.wins[i].front.pop.dialog.is_some() { return }
     a.wins[i].front.about = pane
     a.wins[i].front.pop.ask(move d)
+    a.wins[i].front.touch()
     a.wins[i].dirty = true
 }
 
