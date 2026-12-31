@@ -100,7 +100,7 @@ fn App.speak(mut a: App) needs { std.sys.Env } {
 /// Opens what a row, a tile or a menu stands for.
 fn App.open_path(mut a: App, pane: u64, path: str) needs { folio.sys.Sys, std.sys.Env } {
     let .Some((i, h)) = a.half_of(pane) else { return }
-    if folio.folder.is_plugin_view(path) && path.contains("/") { a.open_item(pane, path); return }
+    if path.starts_with("plugin:") && path.contains("/") { a.open_item(pane, path); return }
     if folio.folder.is_view(path) || folio.sys.is_dir(path) { a.wins[i].front.halves[h].pane.navigate(mut a.desk, path); a.wins[i].front.touch(); a.wins[i].dirty = true; return }
     let problem = folio.ops.link_problem(path)
     if !problem.is_empty() { a.say(pane, problem); return }
