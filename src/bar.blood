@@ -1,0 +1,125 @@
+/// The bar over a pane: the way to the folder, or what is typed instead of it, and going back.
+namespace folio.bar
+
+/// What the keyboard writes into.
+@derive(Copy, Eq)
+pub enum On { Nothing, Path, Search }
+
+pub struct Bar {
+    pub on: On = .Nothing,
+    pub path: folio.field.Field = folio.field.Field.with(""),
+    pub search: folio.field.Field = folio.field.Field.with(""),
+    /// What is typed narrows this folder's names, rather than searching below it too.
+    pub narrowing: bool = false,
+    /// When what is typed is looked for.
+    pub due: i64 = 0,
+    /// How far the crumbs are moved to the left. They keep their end in sight.
+    pub shift: f64 = 0.0,
+    /// How many crumbs there are.
+    pub crumbs: u32 = 0,
+    pub fields: (folio.scene.Box, folio.scene.Box) = nowhere(),
+}
+priv fn nowhere() -> (folio.scene.Box, folio.scene.Box) { let b = folio.scene.box(0.0, 0.0, 0.0, 0.0); (b, b) }
+pub fn Bar.new() -> Bar { Bar {} }
+
+// What can be pointed at.
+pub const CRUMB: u32 = 1
+pub const BACK: u32 = 2
+pub const FORWARD: u32 = 3
+pub const CLOSE: u32 = 4
+pub const PATH: u32 = 5
+pub const SEARCH: u32 = 6
+
+pub fn Bar.searching(b: Bar, f: folio.folder.Folder) -> bool { !f.query.is_empty() || !f.narrow.is_empty() || b.on == .Search }
+
+/// Draws the bar into a box. `crumbs` lead to the folder, `hover` is what the pointer is on, `drop`
+/// the crumb that would take what is dragged.
+pub struct Look { pub hover: (u32, u32), pub drop: i64 = -1, pub can_back: bool = false, pub can_forward: bool = false, pub closable: bool = false, pub active: bool = true, pub now: i64 = 0 }
+
+pub fn Bar.draw(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, crumbs: Vec<folio.desk.Crumb>, box: folio.scene.Box, s: Look) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    b.crumbs = crumbs.len().to_u32()
+    let small = k.at(28.0)
+    let high = k.at(36.0)
+    let y = box.y + ((box.h - high) / 2.0).floor()
+    let right = box.right() - 14.0
+    if s.closable {
+        let c = folio.scene.box(right - high, y, high, high)
+        let c = k.side(c, box)
+        folio.controls.icon_button(mut l, mut k, c, .Close, 18.0, folio.controls.State { hover: s.hover.0 == CLOSE })
+        l.hit(l.area(c), CLOSE)
+        right -= high + 4.0 + 14.0 + 4.0
+    }
+    if box.w >= k.at(if s.closable { 180.0 } else { 120.0 }) {
+        for (icon, what, can) in [(k.onward(), FORWARD, s.can_forward), (k.backward(), BACK, s.can_back)] {
+            let c = k.side(folio.scene.box(right - small, y, small, high), box)
+            folio.controls.icon_button(mut l, mut k, c, icon, 18.0, folio.controls.State { hover: s.hover.0 == what, off: !can })
+            l.hit(l.area(c), what)
+            right -= small
+        }
+        right -= 4.0 + 6.0 + 4.0
+    }
+    let left = box.x + 26.0
+    let tall = k.at(38.0)
+    let field = k.side(folio.scene.box(left, box.y + ((box.h - tall) / 2.0).floor(), std.num.max(right - left, 0.0), tall), box)
+    if b.on == .Path {
+        folio.controls.field_box(mut l, mut k, field, true)
+        l.hit(l.area(field), PATH)
+        let inner = field.inset(12.0, 1.0)
+        b.fields = (inner, b.fields.1)
+        let hint = k.tr("A folder, or a server's address like sftp://host/")
+        b.path.draw(mut k, mut l, inner, 14.0, hint, true, t.bright)
+        return
+    }
+    if b.searching(f) {
+        folio.controls.field_box(mut l, mut k, field, b.on == .Search)
+        l.hit(l.area(field), SEARCH)
+        let spins = f.loading && !f.query.is_empty()
+        let turn = if spins { k.at(14.0) + 10.0 } else { 0.0 }
+        let here = if crumbs.is_empty() { "" } else { crumbs[crumbs.len() - 1].name.clone() }
+        let scope = folio.words.said(if b.narrowing || folio.folder.is_plugin_view(f.path) { "Search %1" } else { "Search %1 and below" }, [here])
+        let st = k.style(12.0, t.second)
+        let said = k.words.say(scope)
+        let w = std.num.min(k.ink.width(said, st).ceil(), std.num.max((field.w * 0.5).floor() - 24.0 - turn, 0.0))
+        let end = 12.0
+        if w >= 40.0 {
+            let _ = k.ink.label(mut l, k.side(folio.scene.box(field.x + field.w - 12.0 - w, field.y, w, field.h), field), said, st, k.far())
+            end = w + 24.0
+        }
+        if spins { folio.controls.spinner(mut l, mut k, k.side(folio.scene.box(field.x + field.w - (if w >= 40.0 { w + 22.0 } else { 12.0 }) - k.at(14.0), field.y, k.at(14.0), field.h), field), t.second, s.now) }
+        let inner = k.side(folio.scene.box(field.x + 12.0, field.y + 1.0, std.num.max(field.w - 12.0 - end - turn, 10.0), field.h - 2.0), field)
+        b.fields = (b.fields.0, inner)
+        b.search.draw(mut k, mut l, inner, 14.0, "", b.on == .Search, t.bright)
+        return
+    }
+    // The crumbs, from their end if they don't fit.
+    let all = 0.0
+    let widths: Vec<(f64, bool)> = []
+    let line = k.style(14.0, 0)
+    let slash = k.ink.width("/", line)
+    for i in 0..crumbs.len() {
+        let after = i > 0 && !(i == 1 && crumbs[0].name == "/")
+        let w = k.ink.width(crumbs[i].name, if i + 1 == crumbs.len() { k.bold(14.0, 0) } else { line })
+        all += w + (if i > 0 { 10.0 } else { 0.0 }) + (if after { slash + 10.0 } else { 0.0 })
+        widths.push((w, after))
+    }
+    let room = std.num.max(right - left, 0.0)
+    b.shift = std.num.max(all - room, 0.0)
+    let clip = folio.scene.box(left - 4.0, box.y, room + 8.0, box.h)
+    let x = left - b.shift
+    let mid = box.y + ((box.h - k.ink.line_height(line.size)) / 2.0).floor()
+    for i in 0..crumbs.len() {
+        let (w, after) = widths[i]
+        if i > 0 { x += 10.0 }
+        if after { let at = k.side(folio.scene.box(x, mid, slash, 1.0), box).x; let _ = k.ink.clipped(mut l, k.side(clip, box), at, mid, "/", k.style(14.0, folio.theme.over(t.ground, t.ink, 0.35))); x += slash + 10.0 }
+        let last = i + 1 == crumbs.len()
+        let own = k.side(folio.scene.box(x, mid, w, k.ink.line_height(line.size)), box)
+        let lit = s.drop == i.to_i64()
+        if lit && own.x >= clip.x { l.round(mut k.ink.masks, l.area(own.inset(-4.0, -4.0)), k.corner(4.0) * l.scale, folio.theme.over(t.ground, t.accent, 0.16), l.hair(), t.accent); l.lift() }
+        let color = if last || lit { t.bright } else if s.hover.0 == CRUMB && s.hover.1.to_u64() == i { t.ink } else { t.second }
+        let _ = k.ink.clipped(mut l, k.side(clip, box), own.x, mid, crumbs[i].name, if last { k.bold(14.0, color) } else { k.style(14.0, color) })
+        let hit = own.inset(-4.0, -4.0)
+        if x + w > clip.x { l.hit(l.area(hit).and(l.area(k.side(clip, box))), CRUMB, i.to_u32()) }
+        x += w
+    }
+}

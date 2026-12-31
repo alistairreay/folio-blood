@@ -9,18 +9,24 @@ pub const SIGNAL: u8 = 4
 /// Flags of a call.
 pub const NO_ANSWER: u8 = 1
 pub const NO_START: u8 = 2
+/// The user may be asked for their password before the answer comes.
+pub const MAY_ASK: u8 = 4
 
 pub struct Message {
     pub kind: u8,
     pub flags: u8,
     pub serial: u32,
     pub reply_to: u32 = 0,
+    /// The name of an `ERROR`.
+    pub error: str = "",
     pub path: str = "",
     pub interface: str = "",
     pub member: str = "",
     pub sender: str = "",
     pub signature: str = "",
     pub body: Vec<u8> = [],
+    /// Descriptors that came with it. Whoever takes the message closes them.
+    pub files: Vec<i32> = [],
 }
 
 pub struct Bus {
@@ -32,7 +38,17 @@ pub struct Bus {
     /// The other side has not yet said that it knows this user.
     priv greeting: bool = true,
     priv serial: u32 = 1,
+    /// Messages that came while `ask` waited for another one.
+    priv late: Vec<Message> = [],
+    /// Descriptors that came before the message they belong to was whole.
+    priv files: Vec<i32> = [],
+    /// Where the system writes them; 0 when none are wanted.
+    priv page: u64 = 0,
 }
+/// How much of that there is, and where in it the descriptors and the bytes go.
+priv const PAGE: u64 = 8192
+priv const HELD: u64 = 256
+priv const BYTES: u64 = 4096
 
 // ---- values
 
@@ -40,6 +56,7 @@ pub struct Bus {
 pub struct Body { priv b: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 pub fn Body.new() -> Body { Body {} }
+pub fn Body.bytes(o: Body) -> Vec<u8> { o.b.view_of().to_vec() }
 pub fn Body.align(mut o: Body, to: u64) { while o.b.len() % to != 0 { o.b.push_byte(0) } }
 pub fn Body.number(mut o: Body, v: u32) { o.align(4); o.b.push_u32_le(v) }
 pub fn Body.int(mut o: Body, v: i32) { o.number((v.to_i64() & 0xffff_ffff).to_u32()) }
@@ -50,6 +67,20 @@ pub fn Body.text(mut o: Body, s: str) {
     o.number(s.len().to_u32())
     o.b.push_bytes(s)
     o.b.push_byte(0)
+}
+pub fn Body.byte(mut o: Body, v: u8) { o.b.push_byte(v) }
+pub fn Body.long(mut o: Body, v: u64) { o.align(8); o.b.push_u64_le(v) }
+pub fn Body.texts(mut o: Body, list: [str]) {
+    let at = o.open(4)
+    for s in list { o.text(s) }
+    o.close(at)
+}
+/// A path as services take them: bytes, and a NUL.
+pub fn Body.path(mut o: Body, s: str) {
+    let at = o.open(1)
+    o.b.push_bytes(s)
+    o.b.push_byte(0)
+    o.close(at)
 }
 /// The type of a variant, whose value comes next.
 pub fn Body.variant(mut o: Body, signature: str) {
@@ -82,38 +113,116 @@ pub fn text(d: [u8], mut at: u64) -> str {
     std.text.from_utf8_lossy(d[at - n - 1..at - 1])
 }
 
-pub enum Value { Number(f64), Text(str), Other }
+/// The start of an array whose items stand at multiples of `to`. Answers where it ends.
+pub fn items(d: [u8], mut at: u64, to: u64) -> u64 {
+    let n = number(d, mut at).to_u64()
+    at = (at + to - 1) / to * to
+    std.num.min(at + n, d.len())
+}
+
+/// Something a message carries. Bytes are read as a text up to their NUL, which is how services
+/// send paths; structs and the entries of dictionaries are lists.
+pub enum Value { Number(f64), Text(str), List(Vec<Value>), Other }
+
+pub fn Value.number(v: Value) -> f64 { if v is .Number(n) { n } else { 0.0 } }
+pub fn Value.is_set(v: Value) -> bool { v.number() != 0.0 }
+pub fn Value.text(v: Value) -> str { if v is .Text(s) { s.clone() } else { "" } }
+pub fn Value.list(v: Value) -> Vec<Value> { if v is .List(l) { l.clone() } else { [] } }
 
 /// A variant, or what is in it if that is another one.
-pub fn value(d: [u8], mut at: u64) -> Value {
-    while at + 2 < d.len() {
-        let n = d[at].to_u64()
-        let kind = d[at + 1]
-        at += n + 2
-        if n != 1 { return .Other }
-        if kind == 'v' { continue }
-        return match kind {
-            'u' => .Number(number(d, mut at).to_f64()),
-            'i' => .Number(int(d, mut at).to_f64()),
-            'b' => .Number(number(d, mut at).to_f64()),
-            'd' => {
-                at = (at + 7) / 8 * 8 + 8
-                if at > d.len() { .Other } else { .Number(std.f64.from_bits(std.bytes.load_u32_le(d, at - 8).to_u64() | std.bytes.load_u32_le(d, at - 4).to_u64() << 32)) }
-            },
-            's' => .Text(text(d, mut at)),
-            _ => .Other,
-        }
+pub fn value(d: [u8], mut at: u64) -> Value { let s: u64 = 0; typed(d, "v", mut s, mut at) }
+
+/// The entries of a dictionary from names to variants.
+pub fn each(d: [u8], mut at: u64, visit: |str, Value| -> ()) {
+    let end = items(d, mut at, 8)
+    while at < end {
+        at = (at + 7) / 8 * 8
+        let name = text(d, mut at)
+        visit(name, value(d, mut at))
     }
-    .Other
+}
+
+/// Where the type that begins at `s` ends.
+priv fn past(kinds: str, s: u64) -> u64 {
+    let at = s
+    let open: u64 = 0
+    while at < kinds.len() {
+        let c = kinds.byte(at)
+        at += 1
+        if c == '(' || c == '{' { open += 1 } else if c == ')' || c == '}' { open -= 1 }
+        if open == 0 && c != 'a' { break }
+    }
+    at
+}
+
+/// A value of the type that begins at `s`. Moves `s` and `at` past both.
+pub fn typed(d: [u8], kinds: str, mut s: u64, mut at: u64) -> Value {
+    if s >= kinds.len() || at >= d.len() { at = d.len(); return .Other }
+    let from = s
+    let kind = kinds.byte(s)
+    s = past(kinds, from)
+    match kind {
+        'y' => { at += 1; .Number(d[at - 1].to_f64()) },
+        'n' | 'q' => {
+            at = (at + 1) / 2 * 2 + 2
+            if at > d.len() { return .Other }
+            let v = d[at - 2].to_i32() + d[at - 1].to_i32() * 256
+            .Number((if kind == 'n' && v > 32767 { v - 65536 } else { v }).to_f64())
+        },
+        'b' | 'u' | 'h' => .Number(number(d, mut at).to_f64()),
+        'i' => .Number(int(d, mut at).to_f64()),
+        'x' | 't' | 'd' => {
+            at = (at + 7) / 8 * 8 + 8
+            let v = folio.sys.u64_at(d, at - 8)
+            .Number(if kind == 'd' { std.f64.from_bits(v) } else if kind == 'x' { v.cast_signed().to_f64() } else { v.to_f64() })
+        },
+        's' | 'o' => .Text(text(d, mut at)),
+        'g' | 'v' => {
+            let end = std.num.min(at + 1 + d[at].to_u64(), d.len())
+            let v = std.text.from_utf8_lossy(d[at + 1..end])
+            at = end + 1
+            let first: u64 = 0
+            if kind == 'g' { .Text(v) } else { typed(d, v, mut first, mut at) }
+        },
+        '(' | '{' => {
+            at = (at + 7) / 8 * 8
+            let list: Vec<Value> = []
+            let one = from + 1
+            while one + 1 < s { list.push(typed(d, kinds, mut one, mut at)) }
+            .List(move list)
+        },
+        'a' => {
+            let of = kinds.byte(std.num.min(from + 1, kinds.len() - 1))
+            let to: u64 = match of { 'y' | 'g' | 'v' => 1, 'n' | 'q' => 2, 'x' | 't' | 'd' | '(' | '{' => 8, _ => 4 }
+            let end = items(d, mut at, to)
+            if of == 'y' {
+                let start = std.num.min(at, end)
+                at = end
+                return .Text(std.text.from_utf8_lossy(d[start..std.bytes.find_byte(d, start, end, 0)]))
+            }
+            let list: Vec<Value> = []
+            while at < end { let one = from + 1; list.push(typed(d, kinds, mut one, mut at)) }
+            .List(move list)
+        },
+        _ => { at = d.len(); .Other },
+    }
 }
 
 // ---- the connection
 
+/// The bus itself, as a service.
+pub const BUS: str = "org.freedesktop.DBus"
+
 /// No connection.
 pub fn Bus.none() -> Bus { Bus {} }
 
+/// Where the bus of this session and that of the machine listen.
+pub fn session() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS") ?? "unix:path=${std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/nowhere"}/bus" }
+pub fn system() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("DBUS_SYSTEM_BUS_ADDRESS") ?? "unix:path=/run/dbus/system_bus_socket" }
+
 /// Connects to an address such as "unix:path=/run/user/1000/bus". Nothing is sent before `flush`.
-pub fn Bus.connect(address: str) -> Bus needs { folio.sys.Sys } {
+/// Descriptors only come through when `files` are asked for.
+pub fn Bus.connect(address: str, files: bool = false) -> Bus needs { folio.sys.Sys } {
     let bus = Bus {}
     for one in address.split(";") {
         if !one.starts_with("unix:") { continue }
@@ -124,19 +233,30 @@ pub fn Bus.connect(address: str) -> Bus needs { folio.sys.Sys } {
         if bus.fd >= 0 { break }
     }
     if bus.fd < 0 { return bus }
+    if files { bus.page = folio.sys.pages(PAGE) }
+    bus.greet()
+    bus
+}
+
+priv fn Bus.greet(mut bus: Bus) needs { folio.sys.Sys } {
     // Who we are, as the hex of the decimal user id. The rest does not wait for the answer: that
     // is allowed, and saves two rounds.
     let uid = "${folio.sys.Sys.geteuid()}"
     let hex = ""
     for i in 0..uid.len() { hex.push("3"); hex.push(uid[i..i + 1]) }
-    bus.outbox.push_bytes("\0AUTH EXTERNAL $hex\r\nBEGIN\r\n")
-    let _ = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", Body.new())
-    bus
+    bus.outbox.push_bytes("\0AUTH EXTERNAL $hex\r\n${if bus.page != 0 { "NEGOTIATE_UNIX_FD\r\n" } else { "" }}BEGIN\r\n")
+    let _ = bus.call(BUS, "/org/freedesktop/DBus", BUS, "Hello", "", Body.new())
 }
 
 pub fn Bus.close(mut b: Bus) needs { folio.sys.Sys } {
     if b.fd >= 0 { let _ = folio.sys.Sys.close(b.fd) }
+    for f in b.files { let _ = folio.sys.Sys.close(f) }
+    for m in b.late { for f in m.files { let _ = folio.sys.Sys.close(f) } }
+    if b.page != 0 { folio.sys.Sys.munmap(b.page, PAGE) }
     b.fd = -1
+    b.page = 0
+    b.files = []
+    b.late = []
     b.inbox = std.bytes.Bytes.new()
     b.outbox = std.bytes.Bytes.new()
 }
@@ -186,7 +306,14 @@ pub fn Bus.answer(mut b: Bus, m: Message, signature: str, body: Body) {
 }
 
 pub fn Bus.refuse(mut b: Bus, m: Message) {
-    if m.flags & NO_ANSWER == 0 { let _ = b.message(ERROR, NO_ANSWER, m.serial, [(4, "org.freedesktop.DBus.Error.UnknownMethod"), (6, m.sender.clone())], "", Body.new()) }
+    b.fail(m, "org.freedesktop.DBus.Error.UnknownMethod", "No such method")
+}
+
+/// Answers with an error of our own.
+pub fn Bus.fail(mut b: Bus, m: Message, name: str, why: str) {
+    let o = Body.new()
+    o.text(why)
+    if m.flags & NO_ANSWER == 0 { let _ = b.message(ERROR, NO_ANSWER, m.serial, [(4, name.clone()), (6, m.sender.clone())], "s", o) }
 }
 
 pub fn Bus.signal(mut b: Bus, path: str, interface: str, member: str, signature: str, body: Body) {
@@ -197,26 +324,78 @@ pub fn Bus.signal(mut b: Bus, path: str, interface: str, member: str, signature:
 pub fn Bus.listen(mut b: Bus, rule: str) {
     let o = Body.new()
     o.text("type='signal',$rule")
-    let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", o, NO_ANSWER)
+    let _ = b.call(BUS, "/org/freedesktop/DBus", BUS, "AddMatch", "s", o, NO_ANSWER)
+}
+
+/// Asks to be known by a name. The answer is 1 when it is ours, 3 when another program has it.
+pub fn Bus.own(mut b: Bus, name: str) -> u32 {
+    let o = Body.new()
+    o.text(name)
+    o.number(4) // don't queue
+    b.call(BUS, "/org/freedesktop/DBus", BUS, "RequestName", "su", o)
+}
+
+/// Sends what there is and waits for the answer with this number, no longer than `ms`. When none
+/// comes it is an `ERROR` too. Not for the main loop.
+pub fn Bus.wait(mut b: Bus, serial: u32, ms: i64) -> Message needs { folio.sys.Sys } {
+    let until = folio.sys.now_ms() + ms
+    let answer: Option<Message> = .None
+    let late: Vec<Message> = []
+    b.flush()
+    while b.fd >= 0 {
+        for m in move b.receive() { if m.reply_to == serial { answer = .Some(move m) } else { late.push(move m) } }
+        let left = until - folio.sys.now_ms()
+        if answer.is_some() || left <= 0 { break }
+        let _ = folio.sys.wait(b.fd, left)
+    }
+    b.late = move late
+    answer ?? Message { kind: ERROR, flags: 0, serial: 0, error: "org.freedesktop.DBus.Error.NoReply" }
+}
+
+/// Calls and waits for the answer.
+pub fn Bus.ask(mut b: Bus, dest: str, path: str, interface: str, member: str, signature: str, body: Body, ms: i64, flags: u8 = 0) -> Message needs { folio.sys.Sys } {
+    let serial = b.call(dest, path, interface, member, signature, body, flags)
+    b.wait(serial, ms)
+}
+
+/// `read`, with the descriptors that come along.
+priv fn Bus.get(mut b: Bus, mut into: [u8]) -> i64 needs { folio.sys.Sys } {
+    if b.page == 0 { return folio.sys.Sys.read(b.fd, mut into) }
+    // `struct msghdr` with one `struct iovec`: on every machine, all of it stands in whole words.
+    let head = folio.sys.native([0, 0, b.page + 128, 1, b.page + HELD, 256, 0, 0])
+    folio.sys.Sys.copy_to(b.page, head.view_of())
+    folio.sys.Sys.copy_to(b.page + 128, folio.sys.native([b.page + BYTES, into.len()]).view_of())
+    let n = folio.sys.Sys.recvmsg(b.fd, b.page)
+    if n <= 0 { return n }
+    folio.sys.Sys.copy_from(mut into[0..n.to_u64()], b.page + BYTES)
+    if folio.sys.pointer_at(b.page + folio.sys.WORD * 5) == 0 { return n }
+    // `struct cmsghdr`: its length, two numbers that say "descriptors", and those.
+    let end = folio.sys.pointer_at(b.page + HELD)
+    let at = folio.sys.WORD + 8
+    while at + 4 <= std.num.min(end, 256) { b.files.push(folio.sys.int_at(b.page + HELD + at)); at += 4 }
+    n
 }
 
 /// Reads what has come. Closes the connection when the other side did.
 pub fn Bus.receive(mut b: Bus) -> Vec<Message> needs { folio.sys.Sys } {
-    let out: Vec<Message> = []
+    let out = std.mem.replace(mut b.late, [])
     let part: [u8; 4096] = [0; 4096]
     while b.fd >= 0 {
-        let n = folio.sys.Sys.read(b.fd, mut part)
+        let n = b.get(mut part)
         if n == -(folio.sys.EAGAIN) { break }
         if n == -(folio.sys.EINTR) { continue }
         if n <= 0 { b.close(); return out }
         b.inbox.push_bytes(part[0..n.to_u64()])
-        if n < 4096 { break }
+        // Descriptors end a reading before the buffer is full.
+        if n < 4096 && b.page == 0 { break }
     }
     let all = std.mem.replace(mut b.inbox, std.bytes.Bytes.new())
     let d = all.view_of()
     let at: u64 = 0
     if b.greeting {
+        // One line for who we are, and one for the descriptors.
         let end = std.bytes.find_byte(d, 0, d.len(), '\n')
+        if b.page != 0 && end < d.len() { end = std.bytes.find_byte(d, end + 1, d.len(), '\n') }
         if end == d.len() { b.inbox.push_bytes(d); return out }
         if !std.bytes.eq(d[0..std.num.min(3, d.len())], "OK ") { b.close(); return out }
         b.greeting = false
@@ -229,8 +408,10 @@ pub fn Bus.receive(mut b: Bus) -> Vec<Message> needs { folio.sys.Sys } {
         if d[at] != 'l' || body > 1 << 24 || fields > 1 << 24 { b.close(); return out }
         let start = at + (16 + fields + 7) / 8 * 8
         if start + body > d.len() { break }
-        let m = read(d[at..at + 16 + fields])
+        let files: u64 = 0
+        let m = read(d[at..at + 16 + fields], mut files)
         m.body = d[start..start + body].to_vec()
+        for _ in 0..std.num.min(files, b.files.len()) { m.files.push(b.files.try_remove(0) ?? -1) }
         if m.reply_to == 1 && m.kind == ANSWER { let i: u64 = 0; b.name = text(m.body.view_of(), mut i) } else { out.push(m) }
         at = start + body
     }
@@ -238,17 +419,18 @@ pub fn Bus.receive(mut b: Bus) -> Vec<Message> needs { folio.sys.Sys } {
     out
 }
 
-priv fn read(d: [u8]) -> Message {
+/// The head of a message, and how many descriptors belong to it.
+priv fn read(d: [u8], mut files: u64) -> Message {
     let m = Message { kind: d[1], flags: d[2], serial: std.bytes.load_u32_le(d, 8) }
     let at: u64 = 16
-    while at + 8 <= d.len() {
+    loop {
         at = (at + 7) / 8 * 8
         if at + 5 > d.len() { break }
         let field = d[at]
         let kind = d[at + 2]
         at += 4
         match kind {
-            'u' => { let v = number(d, mut at); if field == 5 { m.reply_to = v } },
+            'u' => { let v = number(d, mut at); if field == 5 { m.reply_to = v } else if field == 9 { files = v.to_u64() } },
             'g' => {
                 let n = d[at].to_u64()
                 if at + 1 + n > d.len() { break }
@@ -257,10 +439,69 @@ priv fn read(d: [u8]) -> Message {
             },
             'o' | 's' => {
                 let v = text(d, mut at)
-                match field { 1 => m.path = v, 2 => m.interface = v, 3 => m.member = v, 7 => m.sender = v, _ => {} }
+                match field { 1 => m.path = v, 2 => m.interface = v, 3 => m.member = v, 4 => m.error = v, 7 => m.sender = v, _ => {} }
             },
             _ => break,
         }
     }
     m
+}
+
+/// What an answer says first, such as why something failed.
+pub fn Message.first(m: Message) -> str { let at: u64 = 0; if m.signature.starts_with("s") { text(m.body.view_of(), mut at) } else { "" } }
+
+test "bodies are read by their type" {
+    let o = Body.new()
+    let all = o.open(8)
+    o.align(8); o.text("Size"); o.variant("t"); o.long(31914983424)
+    o.align(8); o.text("Device"); o.variant("ay"); o.path("/dev/sdb")
+    o.align(8); o.text("Mounts"); o.variant("aay")
+    let list = o.open(4); o.path("/a"); o.path("/b"); o.close(list)
+    o.align(8); o.text("None"); o.variant("a(sa{sv})")
+    let none = o.open(8); o.close(none)
+    o.align(8); o.text("Table"); o.variant("a(sv)")
+    let rows = o.open(8); o.text("fstab"); o.variant("b"); o.flag(true); o.close(rows)
+    o.align(8); o.text("Last"); o.variant("v"); o.variant("i"); o.int(-7)
+    o.close(all)
+    let at: u64 = 0
+    let names: Vec<str> = []
+    let seen: Vec<Value> = []
+    each(o.b.view_of(), mut at, { name, v => { names.push(name.clone()); seen.push(v.clone()) } })
+    assert at == o.b.len() && names == ["Size", "Device", "Mounts", "None", "Table", "Last"]
+    assert seen[0].number() == 31914983424.0 && seen[1].text() == "/dev/sdb" && seen[5].number() == -7.0
+    let mounts = seen[2].list()
+    assert mounts.len() == 2 && mounts[1].text() == "/b" && seen[3] is .List(_) && seen[3].list().is_empty()
+    let table = seen[4].list()
+    assert table.len() == 1 && table[0].list()[0].text() == "fstab" && table[0].list()[1].is_set()
+}
+
+/// Both ends of a connection that needs no greeting.
+priv fn ends() -> (Bus, Bus) needs { folio.sys.Sys } {
+    let p = folio.sys.pair()
+    folio.sys.set_blocking(p.first, false)
+    folio.sys.set_blocking(p.second, false)
+    (Bus { fd: p.first, greeting: false }, Bus { fd: p.second, greeting: false })
+}
+
+test "answers are matched to calls, and errors say why" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let (us, them) = ends()
+        let first = us.call("a.b", "/", "a.b", "One", "", Body.new())
+        let second = us.call("a.b", "/", "a.b", "Two", "", Body.new(), MAY_ASK)
+        us.flush()
+        let calls = them.receive()
+        assert calls.len() == 2 && calls[0].member == "One" && calls[1].flags == MAY_ASK && calls[1].serial == second
+        // The answer to the first call comes before the one that is waited for.
+        them.signal("/", "a.b", "Changed", "", Body.new())
+        them.refuse(calls[0])
+        them.fail(calls[1], "a.b.Busy", "It is busy")
+        them.flush()
+        let m = us.wait(second, 1000)
+        assert m.kind == ERROR && m.error == "a.b.Busy" && m.first() == "It is busy"
+        let rest = us.receive()
+        assert rest.len() == 2 && rest[0].member == "Changed" && rest[1].reply_to == first
+        assert us.ask("a.b", "/", "a.b", "Never", "", Body.new(), 1).error == "org.freedesktop.DBus.Error.NoReply"
+        us.close()
+        assert them.receive().len() == 1 && them.receive().is_empty() && them.fd == -1
+    }
 }

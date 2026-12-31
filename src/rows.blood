@@ -1,0 +1,140 @@
+/// How a folder's files look: as rows, in the list and in each of the columns, and as tiles.
+namespace folio.rows
+
+/// How to show a folder. Nothing in it changes while a folder is scrolled.
+pub struct Look {
+    pub zoom: f64 = 1.0,
+    /// With size and date, and with arrows that open folders in place.
+    pub detailed: bool = false,
+    pub tree: bool = false,
+    /// With an arrow at the end of each folder, to the column it opens.
+    pub chevron: bool = false,
+    /// The name whose contents the next column shows.
+    pub trail: str = "",
+    /// Whether the keyboard moves the cursor here, and so shows it; and what the pointer is on.
+    pub cursor: bool = false,
+    pub hover: i64 = -1,
+    pub hover_arrow: bool = false,
+    /// A folder that would take what is dragged.
+    pub drop: i64 = -1,
+    /// Now, in milliseconds since 1970.
+    pub now: i64 = 0,
+    /// Files that were cut, and are not pasted yet.
+    pub cut: Vec<str> = [],
+}
+
+pub fn row_height(k: folio.kit.Kit, zoom: f64) -> f64 { (32.0 * zoom * k.theme.text + 0.5).floor() }
+priv fn round(v: f64) -> f64 { (v + 0.5).floor() }
+
+/// Where the arrow of a row in a tree is, from the row's beginning.
+pub fn arrow_at(text: f64, zoom: f64, depth: u32) -> (f64, f64) {
+    let picture = round(20.0 * zoom * text)
+    let x = 4.0 + depth.to_f64() * (round(picture / 2.0) + 10.0)
+    (x, x + round(18.0 * text))
+}
+
+/// Where a row goes in a layer that begins with the row `base`. Each keeps its place on the screen's
+/// pixels, whichever is the first.
+pub fn top(l: folio.scene.Layer, high: f64, i: u64, base: u64) -> f64 { (l.px(i.to_f64() * high) - l.px(base.to_f64() * high)).to_f64() / l.scale }
+
+/// Draws the rows `from` to `end` of a folder, `wide` across. The first one is at the top.
+pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, look: Look, wide: f64, base: u64, from: u64, end: u64) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let high = row_height(k, look.zoom)
+    let picture = round(20.0 * look.zoom * t.text)
+    let corner = k.corner(4.0)
+    let whole = folio.scene.box(0.0, 0.0, wide, high)
+    let meta = k.at(96.0)
+    let small = k.at(12.0)
+    let on = folio.theme.over(t.ground, t.accent, 0.18)
+    let arrow = round(18.0 * t.text)
+    for i in from..std.num.min(end, f.count()) {
+        let r = f.row(i)
+        let y = top(l, high, i, base)
+        let own = folio.scene.box(0.0, y, wide, high)
+        let dir = r.kind == folio.listing.FOLDER
+        let name = f.name(i)
+        let at = i.to_i64()
+        let lit = look.drop == at
+        let trail = !look.trail.is_empty() && dir && name == look.trail
+        let ring = look.cursor && f.cursor == at && !r.selected
+        l.part()
+        let ground = if r.selected || lit { on } else if trail { folio.theme.over(t.ground, t.ink, 0.08) } else if look.hover == at { folio.theme.over(t.ground, t.ink, 0.05) } else { 0 }
+        let bar = l.area(folio.scene.box(4.0, y, wide - 8.0, high))
+        if lit { l.round(mut k.ink.masks, bar, corner * l.scale, ground, 2 * l.hair(), t.accent) }
+        else if ring { l.round(mut k.ink.masks, bar, corner * l.scale, if ground == 0 { t.ground } else { ground }, l.hair(), t.accent) }
+        else if ground != 0 { l.round(mut k.ink.masks, bar, corner * l.scale, ground) }
+
+        let cut = !look.cut.is_empty() && look.cut.contains(f.path_of(i))
+        let depth = f.shown[i].depth
+        let x = if look.tree { 4.0 + depth.to_f64() * (round(picture / 2.0) + 10.0) } else { 14.0 }
+        if look.tree {
+            if dir {
+                let open = f.is_open(i)
+                let color = if look.hover == at && look.hover_arrow { t.ink } else { t.second }
+                k.icon(mut l, k.onward(), k.side(folio.scene.box(x, y, arrow, high), own), small, color, 1.6, if !open { 0 } else if k.words.mirrored { 3 } else { 1 })
+            }
+            x += arrow + 4.0
+        }
+        thing(mut l, mut k, f, i, k.side(folio.scene.box(x, y + ((high - picture) / 2.0).floor(), picture, picture), own), round(16.0 * look.zoom) * t.text, cut)
+        x += picture + 12.0
+
+        let right = wide - 14.0
+        if look.chevron && dir {
+            k.icon(mut l, k.onward(), k.side(folio.scene.box(right - small, y, small, high), own), small, t.second)
+            right -= small + 12.0
+        }
+        if look.detailed {
+            let least = x + 120.0 + 12.0 + meta + 14.0
+            let quiet = k.style(12.0, t.second)
+            if wide >= std.num.max(k.at(480.0), least + 24.0 + meta) {
+                let _ = k.ink.label(mut l, k.side(folio.scene.box(right - meta, y, meta, high), own), k.when(r.modified, look.now), quiet, k.near())
+                right -= meta + 24.0
+            }
+            if wide >= std.num.max(k.at(380.0), least) {
+                let s = if r.kind == folio.listing.ITEM { f.extension(i) } else if dir { k.words.contents(r.count.to_i64()) } else { k.words.size(r.size) }
+                let _ = k.ink.label(mut l, k.side(folio.scene.box(right - meta, y, meta, high), own), s, quiet, k.far())
+                right -= meta + 12.0
+            }
+        }
+        let color = if cut { t.second } else if r.selected { t.accent } else { t.ink }
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(x, y, right - x, high), own), name, k.style(13.0, color), k.near(), true)
+    }
+    l.end()
+}
+
+/// A file's picture, if there is one, or the icon for its kind.
+priv fn thing(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, i: u64, b: folio.scene.Box, size: f64, cut: bool) {
+    let t = k.theme.clone()
+    let kind = f.kind(i)
+    let color = if kind == .Folder && !cut { t.accent } else { t.second }
+    let color = if cut { folio.theme.over(t.ground, color, 0.4) } else { color }
+    let r = f.row(i)
+    if kind != .Folder && kind != .Text && kind != .Code && r.kind > folio.listing.ITEM {
+        if k.thumb(f.path_of(i), f.mime(i), r.modified, 128, std.num.min(l.px(b.w) * (if kind == .Video { 2 } else { 1 }), 128)) is .Some(p) {
+            // A film fills the square; other pictures keep their shape.
+            let (w, h) = (p.w.to_f64(), p.h.to_f64())
+            if kind == .Video {
+                let s = std.num.min(p.w, p.h)
+                let from = folio.scene.Area { x0: (p.w - s) / 2, y0: (p.h - s) / 2, x1: (p.w + s) / 2, y1: (p.h + s) / 2 }
+                l.show(p.picture - 1, l.area(b), from, if cut { 102 } else { 255 })
+            } else {
+                let fit = std.num.min(b.w / w, b.h / h)
+                let own = l.area(b.middle(w * fit, h * fit))
+                l.show(p.picture - 1, own, folio.scene.Area { x0: 0, y0: 0, x1: p.w, y1: p.h }, if cut { 102 } else { 255 })
+            }
+            return
+        }
+    }
+    let icon = if f.item(i) is .Some(item) { folio.icon.named(item.icon) } else { folio.kit.icon_of(kind) }
+    k.icon(mut l, icon, b, size, color)
+}
+
+/// The slim bar that shows where a long list is, for a layer of its own that is only moved. Answers
+/// its height, or 0 without need for one.
+pub fn bar_height(view: f64, most: f64) -> f64 { if most <= 0.5 || view <= 0.0 { 0.0 } else { std.num.max((view - 4.0) * view / (view + most), 24.0) } }
+pub fn draw_bar(mut l: folio.scene.Layer, mut k: folio.kit.Kit, high: f64, held: bool) {
+    let color = folio.theme.over(k.theme.ground, k.theme.ink, if held { 0.5 } else { 0.28 })
+    l.round(mut k.ink.masks, l.area(folio.scene.box(2.0, 0.0, 4.0, high)), k.corner(2.0) * l.scale, color)
+    l.end()
+}

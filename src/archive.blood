@@ -1,0 +1,222 @@
+/// Compressing and extracting, with bsdtar. It is a program of its own, so an archive made to crash
+/// it can't take Folio along, and a stop can end it. Whatever is half made lies in a hidden folder
+/// beside its place, which goes away with what is left in it.
+namespace folio.ops
+
+/// The endings of archives that hold several files, all of which bsdtar can unpack. A lone
+/// compressed file (notes.txt.gz) isn't one, nor is a disk image, which is for burning.
+const ARCHIVES: [str; 27] = [
+    ".zip", ".zipx", ".7z", ".7z.001", ".rar", ".cab", ".cpio", ".tar", ".gtar", ".gem", ".tgz", ".tbz", ".tbz2", ".tb2", ".tbz3", ".txz", ".tlz", ".tzst", ".tlrz",
+    ".tar.gz", ".tar.bz", ".tar.bz2", ".tar.bz3", ".tar.xz", ".tar.lz", ".tar.lzma", ".tar.zst",
+]
+/// Whether a name is an archive's. Only the name is looked at, so menus can ask.
+pub fn is_archive(name: str) -> bool {
+    let name = std.text.ascii_lower_str(folio.text.name_of(name))
+    for e in ARCHIVES { if name.ends_with(e) { return true } }
+    name.ends_with(".tar.lz4") || name.ends_with(".tar.lrz")
+}
+/// Whether these are all archives to unpack. A folder never is, whatever its name.
+pub fn can_extract(paths: Vec<str>) -> bool needs { folio.sys.Sys } {
+    for p in paths { if !is_archive(p) || !(if folio.sys.stat(p) is .Some(s) { s.is_file() } else { false }) { return false } }
+    !paths.is_empty()
+}
+
+/// Makes a folder of its own in `folder` that no other work can take. Answers its path, or `why`.
+priv fn hidden_folder(folder: str, start: str, mut why: str) -> str needs { folio.sys.Sys } {
+    let n = folio.sys.clock().cast_unsigned() ^ folio.sys.Sys.getpid().to_u64() << 40
+    while true {
+        let path = folio.text.join(folder, "$start${n % 0x1000_0000}")
+        let r = folio.sys.mkdir(path, 0o700)
+        if r == 0 { return path }
+        if r != -folio.sys.EEXIST { why = folio.sys.reason(r); return "" }
+        n = (n ^ n >> 7) + 1
+    }
+    ""
+}
+
+/// How a run of bsdtar ended.
+@derive(Copy, Eq)
+enum Ended { Missing, Failed, Well }
+/// Runs bsdtar and hands on each line it says; it says all of it on its error output. A stop kills
+/// it.
+priv fn bsdtar(move args: Vec<str>, job: folio.work.Job, line: |str| -> ()) -> Ended needs { folio.sys.Sys } {
+    let plan = folio.child.plan(move args)
+    plan.err = .Pipe
+    let c = match folio.child.start(plan) { .Ok(c) => c, .Err(_) => return .Missing }
+    let said = std.bytes.Bytes.new()
+    let code: Option<i32> = .None
+    while c.err >= 0 && code.is_none() {
+        if job.stopped() { let _ = folio.sys.Sys.kill(c.pid, 9); break }
+        // A program it started can hold its output open after it ended.
+        if !folio.sys.wait(c.err, PAUSE) { code = c.ended(); continue }
+        let _ = folio.child.drain(mut c.err, mut said)
+        let at: u64 = 0
+        while true {
+            let end = std.bytes.find_byte(said.view_of(), at, said.len(), 10)
+            if end >= said.len() { break }
+            line(std.text.from_utf8_lossy(said.view_of()[at..end]))
+            at = end + 1
+        }
+        said.consume(at)
+    }
+    if !said.is_empty() { line(std.text.from_utf8_lossy(said.view_of())) }
+    if c.err >= 0 { let _ = folio.sys.Sys.close(c.err) }
+    if code.is_none() { code = c.ended(true) }
+    if code == .Some(0) && !job.stopped() { .Well } else { .Failed }
+}
+
+// ---- compressing
+
+/// Packs the items into a .zip beside them. Search results can span folders: the archive goes into
+/// the deepest folder that holds them all, and has their paths from there. `r.into` gets it.
+priv fn compress(mut r: Run, paths: Vec<str>, job: folio.work.Job) needs { folio.sys.Sys } {
+    let paths = outermost(paths)
+    if paths.is_empty() { return }
+    r.into = folio.text.parent_of(paths[0])
+    for p in paths { while !folio.text.inside(folio.text.parent_of(p), r.into) { r.into = folio.text.parent_of(r.into) } }
+    let wanted = "${if paths.len() == 1 { folio.text.name_of(paths[0]) } else { r.home.names.archive.clone() }}.zip"
+    let name = free_name(r.home.names, r.into, wanted)
+    job.note(name)
+    r.expect(paths.len(), job)
+    let why = ""
+    let hidden = hidden_folder(r.into, ".compressing-", mut why)
+    if hidden.is_empty() { let _ = r.fail("Couldn't compress: %1", [why]); return }
+    let part = "$hidden/$name"
+    if pack(mut r, paths, part, job) {
+        // Only a finished archive gets a name, one that is free now. A rename never overwrites: if
+        // another took the name first, it takes the next.
+        while !job.stopped() {
+            let to = folio.text.join(r.into, name)
+            let e = rename_free(r.home, part, to)
+            if e == -folio.sys.EXDEV && !folio.sys.exists(to) { e = folio.sys.rename(part, to) }
+            if e == 0 {
+                r.steps.push(identified(Step { trash: true, path: to }))
+                r.made.push(name)
+                break
+            }
+            if e != -folio.sys.EEXIST && !folio.sys.exists(to) { let _ = r.fail("Couldn't compress: %1", [folio.sys.reason(e)]); break }
+            name = free_name(r.home.names, r.into, wanted)
+        }
+    }
+    let _ = remove(hidden)
+}
+priv fn pack(mut r: Run, paths: Vec<str>, archive: str, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    let args: Vec<str> = ["bsdtar", "-a", "-v", "-cf", archive.clone(), "-C", r.into.clone(), "--"]
+    // It names each item as it starts on it, which counts them.
+    let order: Map<str, i64> = Map.new()
+    let skip = if r.into == "/" { 1 } else { r.into.len() + 1 }
+    for p in paths {
+        args.push(p[skip..].clone())
+        let _ = order.insert(p[skip..].clone(), order.len().to_i64() + 1)
+    }
+    let errors = ""
+    let all = r.all
+    let ended = bsdtar(move args, job) { s =>
+        if !s.starts_with("a ") { errors.push(s); errors.push("\n") }
+        else if order.lookup(s[2..]) is .Some(n) { job.count(n, all) }
+    }
+    if ended == .Missing { return r.fail("Compressing needs bsdtar, from the libarchive package.", []) }
+    if ended == .Failed && !job.stopped() { return r.fail("Couldn't compress: %1", [std.text.trim(errors)]) }
+    ended == .Well
+}
+
+// ---- extracting
+
+/// What an archive gave, on its way out of its hidden folder: the folder it goes into, and the
+/// archive's name.
+struct Unpacked { item: str, into: str, archive: str }
+
+/// Why bsdtar couldn't unpack an archive, from what it said.
+priv fn why_not(name: str, said: str) -> folio.words.Said {
+    let low = std.text.ascii_lower_str(said)
+    folio.words.said(
+        if low.contains("passphrase") || low.contains("encrypt") { "Couldn't extract %1: it's protected by a password." }
+        else if said.contains("Path contains '..'") || said.contains("through symlink") { "Couldn't extract %1: it would put files outside its folder." }
+        else { "Couldn't extract %1: it's damaged, or isn't an archive Folio can read." }, [name.clone()])
+}
+
+/// Unpacks an archive into a folder named after it in `hidden`. Answers what goes beside the
+/// archive: the one item it held, or the folder that holds its several; nothing when it was
+/// stopped or failed.
+priv fn unpack(mut r: Run, archive: str, hidden: str, counts: bool, job: folio.work.Job) -> str needs { folio.sys.Sys } {
+    let name = folio.text.name_of(archive)
+    let base = name[..extension_start(name, false) ?? name.len()].clone()
+    // "...tar" would leave "..", the folder beside the archive.
+    if base == "." || base == ".." { base = fill(r.home.names.contents, [name.clone()]) }
+    let folder = "$hidden/$base"
+    let _ = folio.sys.mkdir(folder)
+    // bsdtar refuses absolute paths, "..", and writing through a link unless told otherwise, which
+    // it never is. Owners and the bits that let a program act as another aren't restored, not even
+    // for root. It is given a password, so that it fails on an encrypted archive rather than wait
+    // for one at a terminal that isn't there. A Mac's __MACOSX folder has nothing but notes in it,
+    // and would make one item look like two.
+    let args: Vec<str> = ["bsdtar", "-x", "-v", "--no-same-owner", "--no-same-permissions", "--passphrase", "folio", "--exclude", "__MACOSX", "-f", archive.clone(), "-C", folder.clone()]
+    let said = ""
+    let n: i64 = 0
+    let ended = bsdtar(move args, job) { s =>
+        // It names each item as it makes it, and what went wrong with one after its name. Only the
+        // reason is kept, so that a name can't be taken for one.
+        if !s.starts_with("x ") { said.push(s); said.push("\n") }
+        else {
+            if folio.text.first(s, ": ") is .Some(at) { said.push(s[at..]); said.push("\n") }
+            if counts { n += 1; job.count(n, 0) }
+        }
+    }
+    if job.stopped() { return "" }
+    if ended == .Missing { r.failures.push(folio.words.said("Extracting needs bsdtar, from the libarchive package.")); return "" }
+    if ended == .Failed { r.failures.push(why_not(name, said)); return "" }
+    let items = folio.sys.names(folder)
+    if items.is_empty() { r.failures.push(folio.words.said("There's nothing in %1 to extract.", [name])); return "" }
+    if items.len() == 1 { folio.text.join(folder, items[0]) } else { folder }
+}
+
+/// Unpacks archives, each into a hidden folder beside it, and puts what they gave in its place. If
+/// something is there already, `r.clashes` asks about it first; `place` then goes on.
+priv fn extract(mut r: Run, archives: Vec<str>, job: folio.work.Job) needs { folio.sys.Sys } {
+    for a in archives {
+        let why = ""
+        let hidden = hidden_folder(folio.text.parent_of(a), ".extracting-", mut why)
+        if hidden.is_empty() { let _ = r.fail("Couldn't extract %1: %2", [folio.text.name_of(a), why]); clear_hidden(mut r); return }
+        r.hidden.push(hidden)
+    }
+    let one = archives.len() == 1
+    r.expect(if one { 0 } else { archives.len() }, job)
+    // Names taken already, or by what an archive before gives.
+    let placed: Set<str> = Set.new()
+    for i in 0..archives.len() {
+        if job.stopped() { break }
+        let item = unpack(mut r, archives[i], r.hidden[i].clone(), one, job)
+        if !one { r.count(job) }
+        if item.is_empty() { continue }
+        let into = folio.text.parent_of(archives[i])
+        let there = folio.text.join(into, folio.text.name_of(item))
+        if folio.sys.exists(there) || placed.contains(there) { r.clashes.push(Clash.between(item, into)) }
+        let _ = placed.insert(move there)
+        r.unpacked.push(Unpacked { item, into, archive: folio.text.name_of(archives[i]) })
+    }
+    if job.stopped() || r.unpacked.is_empty() { clear_hidden(mut r); return }
+    if r.clashes.is_empty() { place(mut r, Map.new(), job) }
+}
+
+/// Moves what was unpacked out of the hidden folders, which on the same drive is a rename. They go
+/// once that is done, with whatever was left out or stopped.
+priv fn place(mut r: Run, choices: Map<str, Choice>, job: folio.work.Job) needs { folio.sys.Sys } {
+    let into = ""
+    let made: Vec<str> = []
+    for u in r.unpacked.clone() {
+        transfer(mut r, [u.item.clone()], u.into, .Move, choices, job)
+        if made.is_empty() && !r.made.is_empty() { into = u.into.clone(); made = std.mem.take(mut r.made) }
+        if !r.error.is_empty() || job.stopped() { break }
+    }
+    r.into = move into
+    r.made = move made
+    // The folders a merge emptied were the hidden ones' own, and went with them. What was extracted
+    // is new where it is now: undo sends it to the trash, as it does a copy.
+    r.steps.retain { s => !s.folder }
+    for i in 0..r.steps.len() { if !r.steps[i].trash { r.steps[i].trash = true; r.steps[i].other = "" } }
+    clear_hidden(mut r)
+}
+priv fn clear_hidden(mut r: Run) needs { folio.sys.Sys } {
+    for h in r.hidden { let _ = remove(h) }
+    r.hidden = []
+}

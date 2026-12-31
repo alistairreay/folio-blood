@@ -1,0 +1,408 @@
+/// One folder and all there is around it: where it was before, the columns that lead to it and the
+/// one that shows what is in the selected folder, what is searched for, and what is said about it.
+/// It works out where everything goes, and never waits.
+namespace folio.pane
+
+@derive(Copy, Eq)
+pub enum Mode { Columns, List, Grid }
+pub fn Mode.name(m: Mode) -> str { match m { .Columns => "columns", .List => "list", .Grid => "grid" } }
+pub fn mode_named(s: str) -> Mode { match s { "list" => .List, "grid" => .Grid, _ => .Columns } }
+
+/// How the cursor is placed when a folder is there.
+@derive(Copy, Eq)
+enum Arrival { First, Unselected, LeftBehind, Picked }
+
+/// A list on the screen: a folder, how far it is scrolled, and what of it was drawn.
+pub struct Column {
+    pub number: u64 = 0,
+    pub folder: folio.folder.Folder = folio.folder.Folder.new(),
+    pub scroll: folio.scroll.Scroll = folio.scroll.Scroll.new(),
+    /// In a column that leads here: the name of the folder the next one shows.
+    pub next: str = "",
+    pub hover: i64 = -1,
+    pub hover_arrow: bool = false,
+    pub drop: i64 = -1,
+    /// Where it is in the window, and how high a row is. Zero while it isn't seen.
+    pub box: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+    pub drawn: Drawn = Drawn {},
+    /// Until when the scroll bar shows, whether it is held, and how it was drawn.
+    pub bar_until: i64 = 0,
+    pub held: bool = false,
+    pub bar_drawn: i32 = 0,
+    revealed: bool = false,
+    /// Whether its folder was asked for. One that leads here is read when it is about to be seen.
+    asked: bool = false,
+}
+@derive(Copy, Eq)
+pub struct Drawn { pub version: u64 = 0, pub from: u64 = 0, pub end: u64 = 0, pub hover: i64 = -1, pub arrow: bool = false, pub drop: i64 = -1, pub look: u64 = 0, pub wide: i32 = 0 }
+
+priv fn Column.new(mut d: folio.desk.Desk) -> Column { let c = Column { number: d.number() }; c.folder.language = d.language.clone(); c.folder.trash = d.trash.clone(); c }
+
+pub struct Pane {
+    /// Tells it from all other panes, wherever its columns go.
+    pub id: u64 = 0,
+    /// The folder itself, those above it, and the one that is selected in it.
+    pub here: Column = Column {},
+    pub trail: Vec<Column> = [],
+    pub inside: Column = Column {},
+    pub mode: Mode = .Columns,
+    pub zoom: f64 = 1.0,
+    priv history: Vec<str> = [],
+    priv at: i64 = -1,
+    priv pending: str = "",
+    priv arrival: Arrival = .First,
+    priv last: str = "",
+    priv loaded: str = "",
+    priv loaded_query: str = "",
+    priv let_go: bool = false,
+    priv picked: Vec<str> = [],
+    /// What went wrong, stays until it is dismissed; what went well, a few seconds.
+    pub message: folio.words.Said = folio.words.nothing(),
+    pub notice: folio.words.Said = folio.words.nothing(),
+    pub notice_until: i64 = 0,
+    /// Where the files are shown.
+    pub view: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+    /// In columns: how far they are moved to the left, and by how much they can't be moved back.
+    pub across: folio.scroll.Scroll = folio.scroll.Scroll.new(),
+    priv floor: f64 = 0.0,
+    priv first: u64 = 0,
+    priv start_at: str = "",
+    priv follow: str = "",
+    /// How wide a column is, with its line, and the details beside them.
+    pub step: f64 = 261.0,
+    pub details: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+    pub grid: Grid = Grid {},
+    /// Goes up when something other than a folder changed.
+    pub version: u64 = 1,
+    /// Whether the folder shown answers a file chooser, and so nothing in it is chosen by itself.
+    pub answers: bool = false,
+}
+pub fn Pane.new(mut d: folio.desk.Desk) -> Pane { Pane { id: d.number(), here: Column.new(mut d), inside: Column.new(mut d) } }
+
+pub fn Pane.path(p: Pane) -> str { p.here.folder.path.clone() }
+pub fn Pane.can_back(p: Pane) -> bool { p.at > 0 }
+pub fn Pane.can_forward(p: Pane) -> bool { p.at + 1 < p.history.len().to_i64() }
+
+pub fn Pane.say(mut p: Pane, s: folio.words.Said) { p.message = s.clone(); p.version += 1 }
+pub fn Pane.tell(mut p: Pane, s: folio.words.Said, now: i64) { p.notice = s.clone(); p.notice_until = now + 4000; p.version += 1 }
+
+// ---- going places
+
+/// Shows a folder. Answers false, and says why, when that can't be.
+priv fn Pane.go(mut p: Pane, mut d: folio.desk.Desk, path: str, record: bool, arrival: Arrival, selection: str = "") -> bool needs { folio.sys.Sys } {
+    let clean = if folio.folder.is_view(path) { path.clone() } else { folio.text.clean(path) }
+    if clean == d.trash { let _ = folio.sys.make_dirs(clean) }
+    if folio.folder.is_plugin_view(clean) {
+        let known = false
+        for v in d.views { if v.path == clean { known = true } }
+        if !known { p.say(folio.words.said("%1 doesn't exist.", [clean])); return false }
+    } else if clean != folio.folder.RECENT && (!clean.starts_with("/") || !folio.sys.is_dir(clean)) { p.say(folio.words.said("%1 isn't a folder.", [clean])); return false }
+    p.say(folio.words.nothing())
+    if record {
+        if p.at >= 0 && p.history[p.at.to_u64()] == clean { return true }
+        p.history.truncate((p.at + 1).to_u64())
+        p.history.push(clean.clone())
+        p.at = p.history.len().to_i64() - 1
+    }
+    p.pending = selection.clone()
+    p.arrival = arrival
+    d.settings.refresh()
+    p.here.folder.items = items_of(d, clean)
+    p.here.folder.go(clean, d.settings.sort_of(clean), d.settings.folders_first(), d.now, mut d.cache)
+    p.here.scroll.stop()
+    p.lead(mut d)
+    true
+}
+priv fn items_of(d: folio.desk.Desk, path: str) -> Vec<folio.listing.Item> { for v in d.views { if v.path == path { return v.items.clone() } }; [] }
+
+pub fn Pane.navigate(mut p: Pane, mut d: folio.desk.Desk, path: str, first: bool = true) needs { folio.sys.Sys } { let _ = p.go(mut d, path, true, if first { .First } else { .Unselected }) }
+pub fn Pane.up(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    let path = p.path()
+    if folio.folder.is_view(path) || path == d.trash || path == "/" { return }
+    // The folder that is left stays selected, so that up and down again is a key each.
+    let _ = p.go(mut d, folio.text.parent_of(path), true, .LeftBehind, folio.text.name_of(path))
+}
+pub fn Pane.back(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    if !p.can_back() { return }
+    p.at -= 1
+    let to = p.history[p.at.to_u64()].clone()
+    if !p.go(mut d, to, false, .LeftBehind, folio.text.name_of(p.path())) { p.at += 1 }
+}
+pub fn Pane.forward(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    if !p.can_forward() { return }
+    p.at += 1
+    let to = p.history[p.at.to_u64()].clone()
+    if !p.go(mut d, to, false, .First) { p.at -= 1 }
+}
+/// Shows a file in its folder, selected.
+pub fn Pane.show(mut p: Pane, mut d: folio.desk.Desk, path: str) needs { folio.sys.Sys } {
+    let name = folio.text.name_of(path)
+    let parent = folio.text.parent_of(path)
+    if parent != p.path() { let _ = p.go(mut d, parent, true, .Picked, name); return }
+    p.say(folio.words.nothing())
+    let row = p.here.folder.row_named(name)
+    if !p.here.folder.loading && row >= 0 { p.pending = ""; p.arrival = .First; p.select(row, false) }
+    else {
+        p.pending = name
+        p.arrival = .Picked
+        if !p.here.folder.loading { p.here.folder.reload(d.now) }
+    }
+}
+/// Shows a folder without choosing anything in it, as a click beside its files does.
+pub fn Pane.show_folder(mut p: Pane, mut d: folio.desk.Desk, path: str) needs { folio.sys.Sys } {
+    if path != p.path() { p.navigate(mut d, path, false); return }
+    p.here.folder.select_none()
+    p.release()
+}
+/// Shows several files of a folder, selected.
+pub fn Pane.show_all(mut p: Pane, mut d: folio.desk.Desk, folder: str, paths: Vec<str>) needs { folio.sys.Sys } {
+    let some: Vec<str> = []
+    for q in paths { if folio.text.parent_of(q) == folder { some.push(q.clone()) } }
+    if some.is_empty() { return }
+    p.picked = some.clone()
+    p.show(mut d, some[0])
+    if !p.here.folder.loading && p.pending.is_empty() { p.pick() }
+}
+/// A frame was drawn around files: the last thing chosen that way is not where the cursor goes.
+pub fn Pane.settle_band(mut p: Pane) { p.version += 1 }
+priv fn Pane.pick(mut p: Pane) {
+    let all = std.mem.replace(mut p.picked, [])
+    if all.len() < 2 { return }
+    let rows: Vec<i64> = []
+    for q in all { let r = p.here.folder.row_of(q); if r >= 0 { rows.push(r) } }
+    if !rows.is_empty() { p.here.folder.select_rows(rows); p.version += 1 }
+}
+/// Selects a file once the folder's list has it.
+pub fn Pane.expect(mut p: Pane, name: str) { p.pending = name.clone(); p.arrival = .Picked }
+
+/// Opens what is at a path: a folder here, a file in its program.
+pub fn Pane.open(mut p: Pane, mut d: folio.desk.Desk, path: str) needs { folio.sys.Sys } {
+    if folio.folder.is_view(path) || path.starts_with("/") && folio.sys.is_dir(path) { p.navigate(mut d, path); return }
+    d.wants.push(.Open(p.here.number, path.clone()))
+}
+
+pub fn Pane.set_sort(mut p: Pane, mut d: folio.desk.Desk, sort: folio.listing.Sort) needs { folio.sys.Sys } {
+    if !p.path().is_empty() { d.settings.set_sort(p.path(), sort) }
+    p.resort(mut d)
+}
+/// Takes the orders from the settings again.
+pub fn Pane.resort(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    let ff = d.settings.folders_first()
+    p.here.folder.set_sort(d.settings.sort_of(p.here.folder.path), ff, d.now)
+    if !p.inside.folder.path.is_empty() { p.inside.folder.set_sort(d.settings.sort_of(p.inside.folder.path), ff, d.now) }
+    for i in 0..p.trail.len() { if p.trail[i].folder.loading || p.trail[i].folder.count() > 0 { p.trail[i].folder.set_sort(d.settings.sort_of(p.trail[i].folder.path), ff, d.now) } }
+    p.version += 1
+}
+pub fn Pane.set_hidden(mut p: Pane, mut d: folio.desk.Desk, on: bool) {
+    p.here.folder.set_hidden(on, d.now)
+    p.inside.folder.set_hidden(on, d.now)
+    for i in 0..p.trail.len() { p.trail[i].folder.set_hidden(on, d.now) }
+}
+
+// ---- what a list says
+
+pub fn Pane.select(mut p: Pane, row: i64, keep: bool) { p.here.folder.select(row, keep); p.let_go = false; p.moved() }
+/// The cursor went somewhere: that comes into sight, and is remembered for when the list is new.
+pub fn Pane.moved(mut p: Pane) {
+    let path = p.here.folder.current()
+    if !path.is_empty() { p.last = path; p.let_go = false }
+    p.version += 1
+    p.reveal_cursor()
+}
+pub fn Pane.release(mut p: Pane) { p.here.folder.let_go(); p.let_go = true; p.version += 1 }
+
+/// Puts the cursor where it belongs when a list is there, or there again.
+pub fn Pane.arrived(mut p: Pane) {
+    let same = p.here.folder.path == p.loaded
+    let search = !p.here.folder.query.is_empty() && p.here.folder.query != p.loaded_query
+    p.loaded = p.here.folder.path.clone()
+    p.loaded_query = p.here.folder.query.clone()
+    let pending = std.mem.replace(mut p.pending, "")
+    let how = std.mem.replace(mut p.arrival, .First)
+    let row = p.here.folder.row_of(p.last)
+    let arrived = if pending.is_empty() { !same } else { how == .LeftBehind }
+    if !pending.is_empty() || !same { p.let_go = false }
+    let f = p.here.folder.count().to_i64()
+    if (p.answers || how == .Unselected) && arrived { p.here.folder.select_none(); p.release() }
+    else if !pending.is_empty() { p.here.folder.select(p.here.folder.row_named(pending), false) }
+    else if !same || search { p.here.folder.select(-1, false) }
+    else if p.answers && !p.last.is_empty() && row < 0 && p.here.folder.selected == 0 { p.release() }
+    else if !p.let_go { p.here.folder.select(if row >= 0 { row } else { std.num.min(p.here.folder.cursor, f - 1) }, true) }
+    p.pick()
+    p.last = p.here.folder.current()
+    p.version += 1
+    p.reveal_cursor()
+}
+
+/// The cursor's row comes into sight.
+pub fn Pane.reveal_cursor(mut p: Pane) {
+    if p.here.folder.cursor < 0 || p.view.h <= 0.0 { return }
+    let (y, h) = p.place_of(p.here.folder.cursor)
+    p.here.scroll.reveal(y, y + h, p.here.box.h)
+}
+/// Where a row of the folder is within the contents, and how high it is.
+pub fn Pane.place_of(p: Pane, row: i64) -> (f64, f64) {
+    let g = p.grid
+    if p.mode == .Grid { ((row / g.columns).to_f64() * g.high, g.high) } else { (row.to_f64() * g.high, g.high) }
+}
+
+/// Narrows the list or ends that. The cursor goes to the first that is left, or back to its file.
+pub fn Pane.narrow(mut p: Pane, text: str) {
+    p.here.folder.set_narrow(text)
+    p.let_go = false
+    p.select(if text.is_empty() { p.here.folder.row_of(p.last) } else { -1 }, false)
+}
+
+/// The list's arrow keys: into a folder, and out of it.
+pub fn Pane.deeper(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    let at = p.here.folder.cursor
+    if at < 0 || !p.here.folder.is_dir(at.to_u64()) { return }
+    let i = at.to_u64()
+    if p.mode == .Columns {
+        // Only once its column shows something, so that the keyboard isn't ahead of the eyes.
+        if !p.inside.folder.loading || p.inside.folder.count() > 0 { p.navigate(mut d, p.here.folder.path_of(i)) }
+        return
+    }
+    if !p.here.folder.expandable() { p.navigate(mut d, p.here.folder.path_of(i)) }
+    else if !p.here.folder.is_open(i) { p.here.folder.open(i) }
+    else if i + 1 < p.here.folder.count() && p.here.folder.shown[i + 1].depth > p.here.folder.shown[i].depth { p.here.folder.go_to(at + 1); p.moved() }
+}
+pub fn Pane.shallower(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    let at = p.here.folder.cursor
+    if p.mode == .Columns || at < 0 { p.up(mut d); return }
+    if p.here.folder.is_open(at.to_u64()) { p.here.folder.close(at.to_u64()); p.moved() }
+    else if p.here.folder.shown[at.to_u64()].depth > 0 { p.here.folder.go_to(p.here.folder.parent_row(at)); p.moved() }
+    else { p.up(mut d) }
+}
+pub fn Pane.set_mode(mut p: Pane, mut d: folio.desk.Desk, mode: Mode) {
+    if mode == p.mode { return }
+    if p.mode == .List { p.here.folder.close_all() }
+    p.mode = mode
+    p.here.scroll.stop()
+    p.lead(mut d)
+    p.version += 1
+}
+
+// ---- columns
+
+/// Opened at a folder, the columns begin with it. Those above it are a scroll away.
+pub fn Pane.begin_at(mut p: Pane, path: str) { p.start_at = path.clone() }
+
+/// Brings the columns that lead here in line with the path.
+priv fn Pane.lead(mut p: Pane, mut d: folio.desk.Desk) {
+    if p.mode != .Columns { for i in 0..p.trail.len() { p.leave(mut d, i) }; p.trail = []; p.show_inside(mut d, ""); return }
+    let crumbs = d.crumbs(folio.words.Words.english(), p.here.folder.path)
+    let same: u64 = 0
+    while same < p.trail.len() && same + 1 < crumbs.len() && p.trail[same].folder.path == crumbs[same].path { same += 1 }
+    while p.trail.len() > same { p.leave(mut d, p.trail.len() - 1); let _ = p.trail.try_pop() }
+    if same == 0 { p.first = 0; p.floor = 0.0 }
+    for i in same..std.num.max(crumbs.len(), 1) - 1 {
+        let c = Column.new(mut d)
+        c.folder.hidden = p.here.folder.hidden
+        c.folder.filter = p.here.folder.filter.clone()
+        // Its folder is read when it is about to be seen.
+        c.folder.path = crumbs[i].path.clone()
+        p.trail.push(move c)
+    }
+    for i in 0..p.trail.len() { if p.trail[i].next != crumbs[i + 1].name { p.trail[i].next = crumbs[i + 1].name.clone(); p.trail[i].revealed = false; p.trail[i].folder.version += 1 } }
+    p.first = std.num.min(p.first, p.trail.len())
+    let begins = !p.start_at.is_empty() && p.start_at == p.here.folder.path
+    if begins { p.start_at = ""; p.first = p.trail.len() }
+    p.follow = if begins || same == 0 { "snap" } else { "go" }
+    p.version += 1
+}
+priv fn Pane.leave(p: Pane, mut d: folio.desk.Desk, i: u64) { let c = p.trail[i]; c.folder.wanted = []; drop(mut d, c) }
+/// What a column still waits for is not needed any more.
+priv fn drop(mut d: folio.desk.Desk, c: Column) { let f = c.folder; for t in f.waiting() { d.wants.push(.Work(c.number, .Stop(t))) } }
+
+/// Shows what is in the selected folder in the column after this one.
+priv fn Pane.show_inside(mut p: Pane, mut d: folio.desk.Desk, path: str) {
+    if p.inside.folder.path == path { return }
+    p.inside.folder.hidden = p.here.folder.hidden
+    p.inside.folder.filter = p.here.folder.filter.clone()
+    p.inside.scroll.jump(0.0)
+    p.inside.folder.go(path, d.settings.sort_of(path), d.settings.folders_first(), d.now, mut d.cache)
+}
+
+/// How a grid is divided.
+@derive(Copy)
+pub struct Grid { pub columns: i64 = 1, pub wide: f64 = 0.0, pub high: f64 = 32.0, pub zoom: f64 = 1.0 }
+
+/// Works out where everything is, in a box of the window. Call it before drawing whenever something
+/// may have changed.
+pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view: folio.scene.Box) {
+    let resized = view != p.view
+    p.view = view
+    let folder = p.here.folder.current()
+    let into = if p.mode == .Columns && !folder.is_empty() && p.here.folder.is_dir(p.here.folder.cursor.to_u64()) { folder.clone() } else { "" }
+    if p.here.folder.path == p.loaded || p.here.folder.path.is_empty() { p.show_inside(mut d, into) }
+    let old = p.grid
+    if p.mode == .Grid {
+        let zoom = std.num.clamp(p.zoom * k.theme.text, 0.5, std.num.max((view.w - 40.0) / 128.0, 0.5))
+        let n = std.num.max((view.w / (40.0 + 128.0 * zoom)).floor(), 1.0)
+        p.grid = Grid { columns: n.to_i64(), wide: (view.w / n).floor(), high: (48.0 + 52.0 * k.theme.text + 0.5).floor() + (92.0 * zoom + 0.5).floor(), zoom }
+    } else { p.grid = Grid { high: folio.rows.row_height(k, p.zoom), wide: view.w, zoom: p.zoom } }
+    if p.mode != .Columns {
+        p.here.box = view
+        fit(mut p.here, p.grid)
+        if old.high != p.grid.high || old.columns != p.grid.columns || resized { p.reveal_cursor() }
+        return
+    }
+
+    let across = k.at(260.0)
+    p.step = across + 1.0
+    let least = k.at(300.0)
+    let n = p.trail.len().to_f64()
+    let room = view.w >= p.step + least
+    let fits = std.num.max(((view.w - least) / p.step).floor(), 1.0)
+    let start = n * p.step
+    let floor = p.first.to_f64() * p.step
+    let slot = if !into.is_empty() { across } else if room && !folder.is_empty() { p.details.w } else { 0.0 }
+    if resized { p.follow = "snap" }
+    if !p.follow.is_empty() && (p.here.folder.path == p.loaded || p.here.folder.path.is_empty()) {
+        // With room for details the folder's column keeps its place beside them; else as much is
+        // moved as brings it and the next one into sight.
+        let target = if room { std.num.max(floor, (n + 1.0 - fits) * p.step) } else { std.num.min(start, std.num.max(floor, start + p.step + slot - view.w)) }
+        let seen = start >= p.across.at - 1.0 && start + p.step + slot <= p.across.at + view.w + 1.0
+        if p.follow == "snap" || !seen { p.floor = std.num.clamp(target, floor, start); p.across.most = start; p.across.jump(p.floor) }
+        else { p.floor = std.num.clamp(p.across.at, floor, start) }
+        p.follow = ""
+    }
+    let from = p.across.at
+    if from > p.floor { p.floor = std.num.min(start, from.floor()) }
+    let off = std.num.max(floor, p.floor / p.step).floor()
+    let shown = std.num.clamp(n - (if off > n { n } else { (p.floor / p.step).floor() }) + 1.0, 1.0, fits)
+    let wide = std.num.max(least, view.w - shown * p.step)
+    let end = start + p.step + (if !into.is_empty() { p.step } else if room { wide } else { 0.0 })
+    p.across.most = std.num.max(std.num.max(end - view.w, std.num.max(floor, p.floor)), 0.0)
+    if p.across.at > p.across.most { p.across.at = p.across.most }
+
+    for i in 0..p.trail.len() {
+        let x = i.to_f64() * p.step - from
+        p.trail[i].box = folio.scene.box(view.x + x, view.y, across, view.h)
+        let near = x + across > 0.0 - across && x < view.w + across
+        if near && !p.trail[i].asked {
+            // It is read now for the first time.
+            let path = std.mem.replace(mut p.trail[i].folder.path, "")
+            p.trail[i].folder.go(path, d.settings.sort_of(path), d.settings.folders_first(), d.now, mut d.cache)
+            p.trail[i].asked = true
+        }
+        fit(mut p.trail[i], p.grid)
+        if !p.trail[i].revealed && p.trail[i].folder.count() > 0 && view.h > 0.0 {
+            let row = std.num.max(p.trail[i].folder.row_named(p.trail[i].next), 0).to_f64()
+            p.trail[i].scroll.reveal(row * p.grid.high, (row + 1.0) * p.grid.high, view.h)
+            p.trail[i].revealed = true
+        }
+    }
+    p.here.box = folio.scene.box(view.x + start - from, view.y, across, view.h)
+    fit(mut p.here, p.grid)
+    if old.high != p.grid.high || resized { p.reveal_cursor() }
+    let x = view.x + start + p.step - from
+    p.inside.box = if into.is_empty() { folio.scene.box(0.0, 0.0, 0.0, 0.0) } else { folio.scene.box(x, view.y, across, view.h) }
+    fit(mut p.inside, p.grid)
+    p.details = if into.is_empty() && room { folio.scene.box(x, view.y, wide, view.h) } else { folio.scene.box(x, view.y, 0.0, 0.0) }
+}
+priv fn fit(mut c: Column, g: Grid) {
+    let n = c.folder.count().to_i64()
+    c.scroll.fit(((n + g.columns - 1) / g.columns).to_f64() * g.high, c.box.h)
+}

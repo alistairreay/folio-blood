@@ -28,19 +28,21 @@ pub struct Thumbs {
     temporary: str,
 }
 
-pub fn Thumbs.new() -> Thumbs needs { folio.sys.Sys, std.sys.Env } {
-    let dirs = folio.mime.data_dirs()
-    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+/// `dirs` are where the system has its data files, the user's first.
+pub fn Thumbs.new(dirs: Vec<str>) -> Thumbs needs { folio.sys.Sys } {
+    let home = folio.sys.env("HOME") ?? ""
     let places: Vec<str> = []
     for d in dirs { places.push("$d/thumbnailers") }
     Thumbs {
         types: folio.mime.Types.load(dirs),
-        cache: "${std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"}/thumbnails",
+        cache: "${folio.sys.env("XDG_CACHE_HOME") ?? "$home/.cache"}/thumbnails",
         remote: "/run/user/${folio.sys.Sys.getuid()}/gvfs",
         places,
-        temporary: std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp",
+        temporary: folio.sys.env("TMPDIR") ?? "/tmp",
     }
 }
+
+priv fn program(name: str) -> str needs { folio.sys.Sys } { folio.child.find_in(name, folio.sys.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin") }
 
 // ---- names and times
 
@@ -202,6 +204,9 @@ priv fn reduced(i: image.Image, size: u64, full: Option<(u64, u64)> = .None) -> 
     shown(small)
 }
 
+/// The same picture with no side longer than `size`.
+pub fn smaller(i: Image, size: u64) -> Image { if std.num.max(i.w, i.h).to_u64() <= size { i.clone() } else { reduced(plain(i), size) } }
+
 /// The largest picture of a Windows icon: a PNG, or a bitmap with a mask of what shows through.
 priv fn icon(d: [u8]) -> Option<image.Image> {
     if d.len() < 22 || d[0..4] != b"\0\0\x01\0" { return .None }
@@ -291,7 +296,7 @@ pub fn size_of(path: str) -> (i32, i32) needs { folio.sys.Sys } {
 
 /// Reads what is installed. The user's own win over the system's; within a directory, the file that
 /// names a type itself wins over one that names an alias of it.
-priv fn Thumbs.look(mut t: Thumbs) needs { folio.sys.Sys, std.sys.Env } {
+priv fn Thumbs.look(mut t: Thumbs) needs { folio.sys.Sys } {
     t.looked = true
     for n in 0..t.places.len() {
         let place = t.places[t.places.len() - 1 - n].clone()
@@ -311,7 +316,7 @@ priv fn Thumbs.look(mut t: Thumbs) needs { folio.sys.Sys, std.sys.Env } {
             }
             // One left behind by a program that is gone would mark every file as failed.
             let argv = folio.apps.words(exec) ?? []
-            if argv.is_empty() || folio.child.find(argv[0]).is_empty() || !try_exec.is_empty() && folio.child.find(try_exec).is_empty() { continue }
+            if argv.is_empty() || program(argv[0]).is_empty() || !try_exec.is_empty() && program(try_exec).is_empty() { continue }
             for m in mimes {
                 let _ = t.commands.insert(t.types.unaliased(m), exec.clone())
                 named.push((m.clone(), exec.clone()))
@@ -322,7 +327,7 @@ priv fn Thumbs.look(mut t: Thumbs) needs { folio.sys.Sys, std.sys.Env } {
 }
 
 /// The command that makes thumbnails of a type, or nothing.
-pub fn Thumbs.command_for(mut t: Thumbs, mime: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+pub fn Thumbs.command_for(mut t: Thumbs, mime: str) -> str needs { folio.sys.Sys } {
     if !t.looked { t.look() }
     if t.commands.get_view(mime) is .Some(c) { c.to_owned() } else { "" }
 }
@@ -454,7 +459,7 @@ enum Keep { Nothing, Thumbnail, Failure, Sharp }
 
 /// Makes a thumbnail, or takes it from the cache. `mime` is the file's type by its name; `image/*`
 /// asks for any picture. Stopped early, it says nothing about the file.
-pub fn Thumbs.make(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job) -> Made needs { folio.sys.Sys, std.sys.Env } {
+pub fn Thumbs.make(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job) -> Made needs { folio.sys.Sys } {
     let made = Made { image: Image {}, path: path.clone(), size }
     if job.stopped() { return made }
     match t.find(path, size) { .Hit(i) => { made.image = move i; return made }, .Failed => return made, .Miss => {} }
@@ -468,7 +473,7 @@ pub fn Thumbs.make(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.wo
 }
 
 /// `tried` says whether anything here could take the file.
-priv fn Thumbs.generate(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job, mut tried: bool) -> Image needs { folio.sys.Sys, std.sys.Env } {
+priv fn Thumbs.generate(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job, mut tried: bool) -> Image needs { folio.sys.Sys } {
     let none = Image {}
     if reads(mime) {
         tried = true
@@ -477,7 +482,7 @@ priv fn Thumbs.generate(mut t: Thumbs, path: str, mime: str, size: u64, job: fol
         if picture(data.view_of(), mime, size, true) is .Some(i) && !i.is_empty() { return i }
     }
     let command = t.command_for(mime)
-    if command.is_empty() && (mime != "application/pdf" || folio.child.find("pdftoppm").is_empty()) || job.stopped() { return none }
+    if command.is_empty() && (mime != "application/pdf" || program("pdftoppm").is_empty()) || job.stopped() { return none }
     tried = true
     let i = t.ask(command, path, size, job)
     if std.num.max(i.w, i.h).to_u64() <= size { return i }
@@ -487,7 +492,7 @@ priv fn Thumbs.generate(mut t: Thumbs, path: str, mime: str, size: u64, job: fol
 /// A picture `size` pixels long on its longest side, as the details show it: read from the file when
 /// it is that small, from Folio's own cache when it has one, and made otherwise. A picture that
 /// can't be read here gets the largest thumbnail instead.
-pub fn Thumbs.sharp(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job) -> Made needs { folio.sys.Sys, std.sys.Env } {
+pub fn Thumbs.sharp(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job) -> Made needs { folio.sys.Sys } {
     let made = Made { image: Image {}, path: path.clone(), size }
     let .Some(s) = folio.sys.stat(path) else { return made }
     if !s.is_file() || job.stopped() { return made }
@@ -582,7 +587,7 @@ priv fn empty(d: str) -> Thumbs needs { folio.sys.Sys } {
     Thumbs { types: folio.mime.Types.load(["/usr/share"]), cache: "$d/cache/thumbnails", remote: "$d/gvfs", patience: 5000, places: ["$d/tools"], temporary: "$d/tmp" }
 }
 /// Makes a thumbnail and keeps it, as a tile does.
-priv fn load(mut t: Thumbs, path: str, mime: str, size: u64) -> Image needs { folio.sys.Sys, std.sys.Env } {
+priv fn load(mut t: Thumbs, path: str, mime: str, size: u64) -> Image needs { folio.sys.Sys } {
     let job = folio.work.Job.new()
     let made = t.make(path, mime, size, job)
     job.release()

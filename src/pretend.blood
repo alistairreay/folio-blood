@@ -1,0 +1,204 @@
+/// Stand-ins for what tests must not touch: a UDisks that speaks as the real one does, about disks
+/// that are only a table.
+namespace folio.pretend
+
+priv const HOME: str = "/org/freedesktop/UDisks2/"
+
+/// One property in each line of `table`: the object, "Interface.Property", its type and its value.
+/// The types are those of D-Bus, but "y" is a path in bytes, "ay" several of them with commas between,
+/// and "f" a place in the system's table of mounts. "-" is an interface without properties.
+pub struct Disks {
+    pub table: Vec<str>,
+    /// What was asked for, as "unmount sdb1".
+    pub calls: Vec<str> = [],
+    /// The call that fails, and how.
+    pub refuse: str = "",
+    pub error: str = "org.freedesktop.UDisks2.Error.DeviceBusy",
+    /// The table there is once something was called.
+    pub after: str = "",
+    pub then: Vec<str> = [],
+    /// Kinds this computer can't make.
+    pub missing: Vec<str> = [],
+    /// The file that stands for the disk when it is opened.
+    pub file: str = "",
+}
+
+pub fn Disks.new(move table: Vec<str>) -> Disks { Disks { table } }
+
+/// A stick of 32 GB with one partition, mounted.
+pub fn stick(at: str = "/run/media/me/STICK") -> Vec<str> {
+    [
+        "drives/SanDisk Drive.Id s SanDisk-Ultra-4C530001", "drives/SanDisk Drive.Vendor s SanDisk", "drives/SanDisk Drive.Model s Ultra",
+        "drives/SanDisk Drive.ConnectionBus s usb", "drives/SanDisk Drive.Removable b 1", "drives/SanDisk Drive.CanPowerOff b 1",
+        "drives/SanDisk Drive.Ejectable b 1", "drives/SanDisk Drive.TimeMediaDetected t 1700000000000000",
+        "block_devices/sdb Block.Device y /dev/sdb", "block_devices/sdb Block.Drive o drives/SanDisk", "block_devices/sdb Block.Size t 31914983424",
+        "block_devices/sdb Block.CryptoBackingDevice o /", "block_devices/sdb PartitionTable.Type s gpt",
+        "block_devices/sdb1 Block.Device y /dev/sdb1", "block_devices/sdb1 Block.Drive o drives/SanDisk", "block_devices/sdb1 Block.Size t 31913934848",
+        "block_devices/sdb1 Block.CryptoBackingDevice o /", "block_devices/sdb1 Block.IdUsage s filesystem", "block_devices/sdb1 Block.IdType s exfat",
+        "block_devices/sdb1 Block.IdLabel s STICK", "block_devices/sdb1 Block.IdUUID s 4C53-0001",
+        "block_devices/sdb1 Partition.Table o block_devices/sdb", "block_devices/sdb1 Filesystem.MountPoints ay $at",
+    ]
+}
+
+/// The same table with some words replaced.
+pub fn with(table: [str], from: str, to: str) -> Vec<str> { table.to_vec().map { l => std.text.replace(l, from, to) } }
+
+priv fn Disks.set(mut d: Disks, object: str, name: str, kind: str, v: str) {
+    d.table = d.table.filter { l => !l.starts_with("$object $name ") }
+    d.table.push("$object $name $kind $v")
+}
+pub fn Disks.is(d: Disks, object: str, name: str) -> str {
+    for l in d.table { if l.starts_with("$object $name ") { return folio.text.after(folio.text.after(folio.text.after(l, " "), " "), " ") } }
+    ""
+}
+
+priv fn put(mut o: folio.bus.Body, kind: str, v: str) {
+    match kind {
+        "o" => { o.variant("o"); o.text(if v == "/" { "/" } else { "$HOME$v" }) },
+        "b" => { o.variant("b"); o.flag(v == "1") },
+        "t" => { o.variant("t"); o.long((folio.text.number(v) ?? 0).to_u64()) },
+        "y" => { o.variant("ay"); o.path(v) },
+        "ay" => {
+            o.variant("aay")
+            let at = o.open(4)
+            for one in v.split(",") { if !one.is_empty() { o.path(one) } }
+            o.close(at)
+        },
+        "f" => {
+            o.variant("a(sa{sv})")
+            let at = o.open(8)
+            o.text("fstab")
+            let entries = o.open(8)
+            o.text("dir")
+            o.variant("ay")
+            o.path(v)
+            o.close(entries)
+            o.close(at)
+        },
+        _ => { o.variant("s"); o.text(v) },
+    }
+}
+
+/// Everything in the table, as GetManagedObjects answers it.
+pub fn Disks.objects(d: Disks) -> Vec<u8> {
+    let o = folio.bus.Body.new()
+    let all = o.open(8)
+    let seen: Vec<str> = []
+    for l in d.table {
+        let object = folio.text.before(l, " ")
+        if seen.contains(object) { continue }
+        o.align(8)
+        o.text("$HOME$object")
+        let faces = o.open(8)
+        let done: Vec<str> = []
+        for m in d.table {
+            let face = folio.text.before(folio.text.after(m, " "), ".")
+            if folio.text.before(m, " ") != object || done.contains(face) { continue }
+            o.align(8)
+            o.text("org.freedesktop.UDisks2.$face")
+            let props = o.open(8)
+            for p in d.table {
+                if !p.starts_with("$object $face.") { continue }
+                let rest = folio.text.after(folio.text.after(p, " "), ".")
+                o.align(8)
+                o.text(folio.text.before(rest, " "))
+                let v = folio.text.after(rest, " ")
+                put(mut o, folio.text.before(v, " "), folio.text.after(v, " "))
+            }
+            o.close(props)
+            done.push(face)
+        }
+        o.close(faces)
+        seen.push(object)
+    }
+    o.close(all)
+    o.bytes()
+}
+
+priv fn answer(signature: str, move body: Vec<u8>) -> folio.bus.Message { folio.bus.Message { kind: folio.bus.ANSWER, flags: 0, serial: 0, signature: signature.clone(), body } }
+
+/// Answers a call as UDisks would, and changes the table by it.
+pub fn Disks.ask(mut d: Disks, c: folio.disks.Call) -> folio.bus.Message needs { folio.sys.Sys } {
+    let object = folio.text.after(c.path, HOME)
+    let name = folio.text.name_of(object)
+    let at: u64 = 0
+    let body = c.body.bytes()
+    let what = if c.signature.starts_with("s") { folio.bus.text(body, mut at) } else { "" }
+    let label = ""
+    let said = match c.member {
+        "GetManagedObjects" => return answer("a{oa{sa{sv}}}", d.objects()),
+        "CanFormat" => {
+            let o = folio.bus.Body.new()
+            o.flag(!d.missing.contains(what))
+            return answer("(bs)", o.bytes())
+        },
+        "Unmount" => "unmount $name",
+        "Mount" => "mount $name",
+        "Lock" => "lock $name",
+        "Format" => if what == "empty" { "wipe $name" } else { "table $name $what" },
+        "OpenDevice" => "open $name",
+        "CreatePartitionAndFormat" => {
+            let s: u64 = 0
+            let args: Vec<folio.bus.Value> = []
+            while s < c.signature.len() { args.push(folio.bus.typed(body, c.signature, mut s, mut at)) }
+            for o in args[6].list() { if o.list()[0].text() == "label" { label = o.list()[1].text() } }
+            "make $name ${args[5].text()} $label ${args[2].text()} ${args[0].number().to_i64()} ${args[6].list().len()}"
+        },
+        m => "${std.text.lower(m)} $name",
+    }
+    d.calls.push(said.clone())
+    if said == d.after { d.table = d.then.clone() }
+    if !d.refuse.is_empty() && said.starts_with(d.refuse) { return folio.bus.Message { kind: folio.bus.ERROR, flags: 0, serial: 0, error: d.error.clone() } }
+    let o = folio.bus.Body.new()
+    match c.member {
+        "Unmount" => d.set(object, "Filesystem.MountPoints", "ay", ""),
+        "Mount" => {
+            let root = "/run/media/me/${d.is(object, "Block.IdLabel")}"
+            d.set(object, "Filesystem.MountPoints", "ay", root)
+            o.text(root)
+            return answer("s", o.bytes())
+        },
+        "Lock" => {
+            let inner: Vec<str> = []
+            for l in d.table { if l.ends_with("Block.CryptoBackingDevice o $object") { inner.push(folio.text.before(l, " ")) } }
+            d.table = d.table.filter { l => !inner.contains(folio.text.before(l, " ")) }
+        },
+        "OpenDevice" => {
+            o.number(0)
+            let m = answer("h", o.bytes())
+            m.files.push(folio.sys.open(d.file, folio.sys.O_WRONLY))
+            return m
+        },
+        "CreatePartitionAndFormat" => {
+            d.set("${object}1", "Block.IdLabel", "s", label)
+            d.set("${object}1", "Filesystem.MountPoints", "ay", "")
+            o.text("${c.path}1")
+            return answer("o", o.bytes())
+        },
+        _ => {},
+    }
+    answer("", o.bytes())
+}
+
+// ---- plugins
+
+/// An empty folder below /tmp, for one test.
+pub fn folder(name: str) -> str needs { folio.sys.Sys } {
+    let dir = "/tmp/folio-$name-${folio.sys.Sys.getpid()}"
+    clear(dir)
+    let _ = folio.sys.make_dirs(dir)
+    let _ = folio.sys.chmod(dir, 0o755)
+    dir
+}
+pub fn clear(dir: str) needs { folio.sys.Sys } { let _ = folio.child.run(["rm", "-rf", dir.clone()]) }
+
+/// Writes a plugin into a folder of them. What begins as a script can be run.
+pub fn plugin(folder: str, id: str, manifest: str, files: [(str, str)]) needs { folio.sys.Sys } {
+    let dir = "$folder/$id"
+    let _ = folio.sys.make_dirs(dir)
+    let _ = folio.sys.replace_file("$dir/manifest.json", manifest, 0o644)
+    for (name, text) in files {
+        let _ = folio.sys.make_dirs(folio.text.parent_of("$dir/$name"))
+        let _ = folio.sys.replace_file("$dir/$name", text, if text.starts_with("#!") { 0o755 } else { 0o644 })
+    }
+}

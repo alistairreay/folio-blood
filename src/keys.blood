@@ -1,0 +1,35 @@
+/// Names for the keys Folio listens to, by their X11 numbers.
+namespace folio.keys
+
+pub const BACKSPACE: u32 = 0xff08
+pub const TAB: u32 = 0xff09
+pub const BACKTAB: u32 = 0xfe20
+pub const RETURN: u32 = 0xff0d
+pub const ESCAPE: u32 = 0xff1b
+pub const HOME: u32 = 0xff50
+pub const LEFT: u32 = 0xff51
+pub const UP: u32 = 0xff52
+pub const RIGHT: u32 = 0xff53
+pub const DOWN: u32 = 0xff54
+pub const PAGE_UP: u32 = 0xff55
+pub const PAGE_DOWN: u32 = 0xff56
+pub const END: u32 = 0xff57
+pub const MENU: u32 = 0xff67
+pub const F2: u32 = 0xffbf
+pub const F5: u32 = 0xffc2
+pub const F10: u32 = 0xffc7
+pub const F11: u32 = 0xffc8
+pub const DELETE: u32 = 0xffff
+pub const XF_BACK: u32 = 0x1008ff26
+pub const XF_FORWARD: u32 = 0x1008ff27
+pub const XF_REFRESH: u32 = 0x1008ff29
+
+/// The same key on the number pad, and letters without Shift or Caps Lock.
+pub fn plain(sym: u32) -> u32 {
+    if sym == 0xff8d { return RETURN }
+    if sym >= 0xff95 && sym <= 0xff9f {
+        let on: [u32; 11] = [HOME, LEFT, UP, RIGHT, DOWN, PAGE_UP, PAGE_DOWN, END, 0xff58, 0xff63, DELETE]
+        return on[(sym - 0xff95).to_u64()]
+    }
+    if sym >= 'A' && sym <= 'Z' { sym + 32 } else { sym }
+}

@@ -27,6 +27,7 @@ pub const EPERM: i64 = 1
 pub const ENOENT: i64 = 2
 pub const EINTR: i64 = 4
 pub const EIO: i64 = 5
+pub const ENXIO: i64 = 6
 pub const EAGAIN: i64 = 11
 pub const EACCES: i64 = 13
 pub const EBUSY: i64 = 16
@@ -130,6 +131,9 @@ pub shareable extern service Sys {
     priv fn listxattr_c(@ptr path: [u8], @ptr mut list: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "llistxattr"
     priv fn getxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr mut value: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "lgetxattr"
     priv fn setxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], n: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
+    priv fn getenv_c(@ptr name: [u8]) -> std.ffi.CSize = "getenv"
+    priv fn linkat_c(from: i32, @ptr a: [u8], to: i32, @ptr b: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    priv fn lseek_c(fd: i32, at: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek64"
     priv fn strerror_c(code: i32) -> std.ffi.CSize = "strerror"
     priv fn realpath_c(@ptr path: [u8], out: std.ffi.CSize) -> std.ffi.CSize = "realpath"
     priv fn free_c(at: std.ffi.CSize) = "free"
@@ -162,6 +166,10 @@ pub shareable extern service Sys {
     @indirect priv fn new_library_c(fp: u64, @ptr mut out: [u64]) -> i32
     @indirect priv fn new_face_c(fp: u64, lib: std.ffi.CSize, @ptr path: [u8], index: std.ffi.CLong, @ptr mut out: [u64]) -> i32
     @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize, f: std.ffi.CSize, g: std.ffi.CSize, h: std.ffi.CSize) -> std.ffi.CSize
+    priv fn read_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "read"
+    priv fn write_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "write"
+    priv fn fadvise_c(fd: i32, from: i64, n: i64, advice: i32) -> i32 = "posix_fadvise64"
+    priv fn chdir_c(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
 }
 
 /// C's `size_t`, and any pointer.
@@ -513,6 +521,36 @@ pub fn attribute(path: str, name: str) -> Option<std.bytes.Bytes> needs { Sys } 
 }
 pub fn set_attribute(path: str, name: str, v: [u8]) -> i64 needs { Sys } { Sys.setxattr_c("$path\0", "$name\0", v, size(v.len()), 0).to_i64() catch { std.os.Errno { code } => bad(code) } }
 
+/// Reads into pages, and writes from them: past the system's own copy, memory has to be aligned.
+pub fn Sys.read_page(fd: i32, at: u64, n: u64) -> i64 needs { Sys } { Sys.read_page_c(fd, size(at), size(n)).to_i64() catch { std.os.Errno { code } => bad(code) } }
+pub fn Sys.write_page(fd: i32, at: u64, n: u64) -> i64 needs { Sys } { Sys.write_page_c(fd, size(at), size(n)).to_i64() catch { std.os.Errno { code } => bad(code) } }
+/// Writes go to the device itself, not to the system's memory first. False when it can't.
+pub fn set_direct(fd: i32, on: bool) -> bool needs { Sys } {
+    // Where O_DIRECTORY has this bit, O_DIRECT has the other.
+    let bit: i32 = if o_directory() == 0o200000 { 0o40000 } else { 0o200000 }
+    let flags = Sys.fcntl_c(fd, 3, 0) catch { std.os.Errno { .. } => return false }
+    (Sys.fcntl_c(fd, 4, if on { flags | bit } else { flags & ~bit }) catch { std.os.Errno { .. } => -1i32 }) == 0
+}
+/// How a file is going to be read: 2 is from front to back, 4 lets go of what was read.
+pub fn advise(fd: i32, from: i64, n: i64, advice: i32) needs { Sys } { let _ = Sys.fadvise_c(fd, from, n, advice) }
+/// The directory this program is in, which keeps its drive busy.
+pub fn here() -> str needs { Sys } { read_link("/proc/self/cwd") }
+pub fn go(path: str) needs { Sys } { let _ = Sys.chdir_c("$path\0") catch { std.os.Errno { .. } => 0i32 } }
+
+/// A variable of the environment that isn't empty. For threads too: nothing here changes any.
+pub fn env(name: str) -> Option<str> needs { Sys } {
+    let at = Sys.getenv_c("$name\0").to_u64()
+    if at == 0 { return .None }
+    let v = text_at(at)
+    if v.is_empty() { .None } else { .Some(v) }
+}
+/// Gives a file a second name; like `rename_new` it never replaces anything. A link gets one itself.
+pub fn link(from: str, to: str) -> i64 needs { Sys } { Sys.linkat_c(AT_FDCWD, "$from\0", AT_FDCWD, "$to\0", 0).to_i64() catch { std.os.Errno { code } => bad(code) } }
+/// Moves to a place in an open file: 0 counts from its start and 2 from its end, 3 finds the next
+/// data and 4 the next hole. Answers where that is.
+pub fn seek(fd: i32, at: i64, how: i32) -> i64 needs { Sys } { Sys.lseek_c(fd, at, how) catch { std.os.Errno { code } => bad(code) } }
+/// Cuts an open file to a size, or lets it end in a hole.
+pub fn resize(fd: i32, bytes: i64) -> i64 needs { Sys } { Sys.ftruncate_c(fd, std.ffi.COff.from_i64(bytes)).to_i64() catch { std.os.Errno { code } => bad(code) } }
 /// What the C library calls an errno, which may be negative.
 pub fn reason(code: i64) -> str needs { Sys } { text_at(Sys.strerror_c((if code < 0 { 0 - code } else { code }).to_i32()).to_u64()) }
 
@@ -713,11 +751,11 @@ pub fn spawn(mut pid: i32, program: str, input: i32, out: i32, err: i32, cwd: st
     r
 }
 
-/// How a program ended; `.None` while it runs.
+/// How a program ended: its exit code, or 256 and more when a signal ended it. `.None` while it runs.
 pub fn reap(pid: i32, wait: bool) -> Option<i32> needs { Sys } {
     let status: i32 = 0
     let r = Sys.waitpid_c(pid, mut status, if wait { 0 } else { 1 })
     if r == 0 { return .None }
     if r != pid { return .Some(255) }
-    .Some(if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) })
+    .Some(if status & 0x7f == 0 { (status >> 8) & 0xff } else { 256 + (status & 0x7f) })
 }

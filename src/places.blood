@@ -1,0 +1,473 @@
+/// The sidebar's folders: those in the user's home, those they pinned, and the views. Plugins and
+/// drives add the rest.
+namespace folio.places
+
+@derive(Eq)
+pub struct Place { pub name: str, pub path: str, pub icon: str }
+
+/// A pinned address as it is kept: `path` is empty when it isn't on this machine.
+struct Pin { uri: str, path: str, label: str }
+
+pub struct Places {
+    pub home: str,
+    /// Where settings and data are kept: ~/.config and ~/.local/share, if nothing else is asked for.
+    priv config: str,
+    priv data: str,
+    pub folders: Vec<Place> = [],
+    pub pinned: Vec<Place> = [],
+    /// Recents and Trash; their names are still to be put into the user's language.
+    pub views: Vec<Place> = [],
+    /// Something above is new since this was last set back.
+    pub changed: bool = false,
+    /// What went wrong, to be said.
+    pub failed: Vec<folio.words.Said> = [],
+    /// The names of folders in home that aren't listed.
+    priv hidden: Vec<str> = [],
+    priv complained: bool = false,
+}
+
+pub fn Places.new(home: str, config: str, data: str) -> Places needs { folio.sys.Sys } {
+    // Trash is told from paths once ".." is taken out of them, which isn't where a link leads.
+    let real = if "$data/".contains("/../") { folio.sys.real_path(data) } else { "" }
+    let trash = folio.text.clean("${if real.is_empty() { data.clone() } else { real }}/Trash/files")
+    let p = Places { home: folio.text.clean(home), config: config.clone(), data: data.clone() }
+    p.views = [Place { name: "Recents", path: "recent:", icon: "recent" }, Place { name: "Trash", path: trash, icon: "trash" }]
+    p.refresh()
+    p
+}
+
+priv fn Places.pins_file(p: Places) -> str { "${p.config}/folio/bookmarks.json" }
+priv fn Places.hidden_file(p: Places) -> str { "${p.config}/folio/hidden-in-home" }
+
+/// Looks at the folders and the files anew.
+pub fn Places.refresh(mut p: Places) needs { folio.sys.Sys } {
+    let folders = p.folders.clone()
+    let pinned = p.pinned.clone()
+    p.list_home()
+    p.list_pins()
+    if folders != p.folders || pinned != p.pinned { p.changed = true }
+}
+
+// ---- home
+
+/// The folders with a picture of their own, wherever the user or their language put them.
+priv fn Places.known(p: Places) -> Vec<(str, str)> needs { folio.sys.Sys } {
+    let out: Vec<(str, str)> = []
+    let set = folio.sys.read_text("${p.config}/user-dirs.dirs").split("\n")
+    for (name, usual, icon) in [("DOCUMENTS", "Documents", "documents"), ("DOWNLOAD", "Downloads", "downloads"), ("PICTURES", "Pictures", "pictures"), ("MUSIC", "Music", "music"), ("VIDEOS", "Videos", "videos")] {
+        let path = "${p.home}/$usual"
+        for line in set {
+            let line = std.text.trim(line)
+            if !line.starts_with("XDG_${name}_DIR=") { continue }
+            let v = std.text.replace(std.text.trim_matches(folio.text.after(line, "="), "\""), "$$HOME", p.home)
+            if v.starts_with("/") && folio.text.clean(v) != p.home { path = folio.text.clean(v) }
+        }
+        out.push((path, icon.clone()))
+    }
+    out
+}
+
+/// Names in the order of the alphabet, whatever their case, and "9" before "10".
+priv fn order(a: str, b: str) -> Ordering {
+    let x = std.text.lower(a)
+    let y = std.text.lower(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        let (n, m) = (digits(x, i), digits(y, j))
+        if n > i && m > j {
+            let (u, v) = (std.text.parse_u64(x[i..n]) catch { _ => 0 }, std.text.parse_u64(y[j..m]) catch { _ => 0 })
+            if u != v { return u.cmp(v) }
+            i = n
+            j = m
+            continue
+        }
+        if x.byte(i) != y.byte(j) { return x.byte(i).cmp(y.byte(j)) }
+        i += 1
+        j += 1
+    }
+    let rest = (x.len() - i).cmp(y.len() - j)
+    if rest == .Equal { std.text.cmp(a, b) } else { rest }
+}
+priv fn digits(s: str, from: u64) -> u64 { let i = from; while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }; i }
+
+/// Capitalized, as the usual ones are: go as Go.
+priv fn title(name: str) -> str {
+    let n = std.num.min(std.text.scalar_len(name.byte(0)), name.len())
+    "${std.text.upper(name[0..n])}${name[n..]}"
+}
+
+/// Every folder in home but those with a dot and those the user hid, so that whatever they keep there
+/// is one click away without pinning it.
+priv fn Places.list_home(mut p: Places) needs { folio.sys.Sys } {
+    p.hidden = strings(folio.sys.read_file(p.hidden_file()).view_of()) catch { std.json.Bad { .. } => [] }
+    let names: Vec<str> = []
+    let dir = folio.sys.open(p.home, folio.sys.o_directory())
+    if dir >= 0 {
+        // 4 is a folder; a link (10), or 0 where the file system doesn't say, may lead to one.
+        let _ = folio.sys.each_name(dir, { name, kind => if !name.starts_with(".") && !p.hidden.contains(name) && (kind == 4 || (kind == 10 || kind == 0) && folio.sys.is_dir("${p.home}/$name")) { names.push(name.clone()) } })
+        let _ = folio.sys.Sys.close(dir)
+    }
+    names.sort_by { a, b => order(a, b) }
+    let known = p.known()
+    let out: Vec<Place> = []
+    for n in names {
+        let shown = title(n)
+        // Two that would look the same, such as Work and work, keep their exact names.
+        for m in names { if m != n && title(m) == shown { shown = n.clone() } }
+        let row = Place { name: shown, path: "${p.home}/$n", icon: if n == "omarchy" { "omarchy" } else { "folder" } }
+        for (path, icon) in known { if path == row.path { row.icon = icon.clone() } }
+        out.push(move row)
+    }
+    p.folders = out
+}
+
+priv fn strings(d: [u8]) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let c = std.json.Cursor.new(d)
+    while c.next_elem()? is .Some(v) { if v.kind()? == .Str && !v.as_str()?.is_empty() { out.push(v.as_str()?) } }
+    out
+}
+
+/// Writes a list of JSON values, one to a line, as something people may read. True when that worked.
+priv fn save(path: str, list: [str]) -> bool needs { folio.sys.Sys } {
+    let _ = folio.sys.make_dirs(folio.text.parent_of(path))
+    folio.sys.replace_file(path, if list.is_empty() { "[\n]\n" } else { "[\n    ${std.text.join(list.to_vec(), ",\n    ")}\n]\n" }, 0o644) == 0
+}
+priv fn quoted(s: str) -> str { let b = std.bytes.Bytes.new(); std.json.push_str(mut b, s); std.text.from_utf8_lossy(b.view_of()) }
+
+/// Whether a folder lies in home itself.
+priv fn Places.in_home(p: Places, path: str) -> bool { path != "/" && folio.text.parent_of(path) == p.home }
+/// Whether it has a row there already.
+priv fn Places.listed(p: Places, path: str) -> bool {
+    let name = folio.text.name_of(path)
+    path == p.home || p.in_home(path) && !name.starts_with(".") && !p.hidden.contains(name)
+}
+pub fn Places.is_hidden(p: Places, path: str) -> bool { let at = folio.text.clean(path); p.in_home(at) && p.hidden.contains(folio.text.name_of(at)) }
+
+/// Takes one of home's folders out of the list, or puts it back.
+pub fn Places.hide(mut p: Places, path: str, hidden: bool) needs { folio.sys.Sys } {
+    let at = folio.text.clean(path)
+    if !p.in_home(at) || p.is_hidden(at) == hidden { return }
+    let name = folio.text.name_of(at)
+    let names = p.hidden.filter { n => n != name }
+    if hidden { names.push(name) }
+    if p.save_hidden(names) { p.refresh() }
+}
+priv fn Places.save_hidden(mut p: Places, names: [str]) -> bool needs { folio.sys.Sys } {
+    let list: Vec<str> = []
+    for n in names { list.push(quoted(n)) }
+    let ok = save(p.hidden_file(), list)
+    if !ok { p.failed.push(folio.words.said("Couldn't save the hidden folders to %1.", [p.hidden_file()])) }
+    ok
+}
+
+// ---- pins
+
+/// An address, if it is one.
+priv fn pin_of(uri: str, label: str) -> Option<Pin> {
+    let at = folio.text.first(uri, ":")?
+    if at == 0 || !std.text.is_ascii_alpha(uri.byte(0)) { return .None }
+    for i in 0..at { let c = uri.byte(i); if !std.text.is_ascii_alnum(c) && c != '+' && c != '-' && c != '.' { return .None } }
+    let path = folio.text.path_of(uri)
+    .Some(Pin { uri: uri.clone(), path: if path.is_empty() { "" } else { folio.text.clean(path) }, label: label.clone() })
+}
+
+/// The pins that are kept. Before Folio kept any, they are those of GTK's file dialogs, and `old` says
+/// so. `.None` when there is something but it can't be read, and then it must not be written over.
+priv fn Places.read_pins(p: Places, mut old: bool) -> Option<Vec<Pin>> needs { folio.sys.Sys } {
+    if folio.sys.stat(p.pins_file()).is_some() {
+        let d = folio.sys.read_file(p.pins_file())
+        let pins = parse(std.text.from_utf8_lossy(d.view_of())) catch { std.json.Bad { .. } => return .None }
+        return pins
+    }
+    let gtk = "${p.config}/gtk-3.0/bookmarks"
+    if folio.sys.stat(gtk).is_none() { return .Some([]) }
+    if !folio.sys.access(gtk, 4) { return .None }
+    old = true
+    let out: Vec<Pin> = []
+    for line in folio.sys.read_text(gtk).split("\n") {
+        let line = std.text.trim(line)
+        if pin_of(folio.text.before(line, " "), std.text.trim(folio.text.after(line, " "))) is .Some(one) { out.push(one) }
+    }
+    .Some(out)
+}
+
+priv fn parse(text: str) -> Option<Vec<Pin>> fails { std.json.Bad } {
+    // The whole of it has to be right, not only the part that is looked at.
+    if !folio.text.is_json(text) { return .None }
+    let c = std.json.Cursor.new(text)
+    if c.kind()? != .Array { return .None }
+    let out: Vec<Pin> = []
+    while c.next_elem()? is .Some(v) {
+        if v.kind()? != .Object { return .None }
+        let label = ""
+        if v.get_field("label")? is .Some(l) { match l.kind()? { .Str => label = l.as_str()?, .Null => {}, _ => return .None } }
+        let uri = ""
+        if v.get_field("uri")? is .Some(u) { if u.kind()? == .Str { uri = u.as_str()? } }
+        let .Some(one) = pin_of(uri, label) else { return .None }
+        out.push(one)
+    }
+    .Some(out)
+}
+
+priv fn Places.save_pins(p: Places, pins: [Pin]) -> bool needs { folio.sys.Sys } {
+    let list: Vec<str> = []
+    for one in pins { list.push("{\n        \"label\": ${quoted(one.label)},\n        \"uri\": ${quoted(one.uri)}\n    }") }
+    save(p.pins_file(), list)
+}
+
+/// Lists the pins that are folders here and not under Home already. Others are kept, but not shown.
+priv fn Places.list_pins(mut p: Places) needs { folio.sys.Sys } {
+    let old = false
+    let .Some(pins) = p.read_pins(mut old) else { return }
+    // Once written, the list is Folio's own. GTK's stays as it is.
+    if old {
+        if !p.save_pins(pins) {
+            if !p.complained { p.failed.push(folio.words.said("Couldn't import pins to %1.", [p.pins_file()])) }
+            p.complained = true
+            return
+        }
+        p.complained = false
+    }
+    let out: Vec<Place> = []
+    for one in pins {
+        if one.path.is_empty() || p.listed(one.path) || !folio.sys.is_dir(one.path) { continue }
+        let twice = false
+        for q in out { if q.path == one.path { twice = true } }
+        if twice { continue }
+        let label = std.text.trim(one.label)
+        out.push(Place { name: if label.is_empty() { shown(folio.text.name_of(one.path)) } else { label }, path: one.path.clone(), icon: "folder" })
+    }
+    p.pinned = out
+}
+/// Omarchy's own folder goes by its name.
+priv fn shown(name: str) -> str { if name == "omarchy" { "Omarchy" } else { name.clone() } }
+
+pub fn Places.is_pinned(p: Places, path: str) -> bool { let at = folio.text.clean(path); for q in p.pinned { if q.path == at { return true } }; false }
+
+/// The pins, or a complaint that `what` couldn't be done because they can't be read.
+priv fn Places.pins_or(mut p: Places, what: str) -> Option<Vec<Pin>> needs { folio.sys.Sys } {
+    let old = false
+    let pins = p.read_pins(mut old)
+    if pins.is_none() { p.failed.push(folio.words.said(what, [p.pins_file()])) }
+    pins
+}
+priv fn Places.keep(mut p: Places, pins: [Pin], what: str) -> bool needs { folio.sys.Sys } {
+    let ok = p.save_pins(pins)
+    if ok { p.refresh() } else { p.failed.push(folio.words.said(what, [p.pins_file()])) }
+    ok
+}
+priv const UNSAVED: str = "Couldn't save the pin to %1."
+priv const UNSORTED: str = "Couldn't save the pin order to %1."
+
+/// Pins a folder. What is in the way of that is said in `failed`.
+pub fn Places.pin(mut p: Places, path: str) needs { folio.sys.Sys } {
+    let at = folio.text.clean(path)
+    if !folio.sys.is_dir(at) { p.failed.push(folio.words.said("Only folders can be pinned.")); return }
+    if p.listed(at) { p.failed.push(folio.words.said("%1 is already under Home.", [shown(folio.text.name_of(at))])); return }
+    if p.is_pinned(at) { return }
+    let .Some(pins) = p.pins_or(UNSAVED) else { return }
+    pins.push(Pin { uri: folio.text.file_uri(at), path: at, label: "" })
+    let _ = p.keep(pins, UNSAVED)
+}
+
+pub fn Places.unpin(mut p: Places, path: str) needs { folio.sys.Sys } {
+    let at = folio.text.clean(path)
+    let .Some(pins) = p.pins_or(UNSAVED) else { return }
+    let n = pins.len()
+    pins.retain { q => q.path != at }
+    if pins.len() < n { let _ = p.keep(pins, UNSAVED) }
+}
+
+/// Moves a pin to the row another one has. True when it did.
+pub fn Places.move_pin(mut p: Places, path: str, to: str) -> bool needs { folio.sys.Sys } {
+    let from = folio.text.clean(path)
+    let to = folio.text.clean(to)
+    if from == to || !p.is_pinned(from) || !p.is_pinned(to) { return false }
+    let .Some(pins) = p.pins_or(UNSORTED) else { return false }
+    // Entries for the same folder move together. The others stay as they are, even those not shown.
+    let moved: Vec<Pin> = []
+    let rest: Vec<Pin> = []
+    let at: Option<u64> = .None
+    let down = false
+    for q in pins {
+        if q.path == from { moved.push(q.clone()); if at.is_none() { down = true }; continue }
+        if q.path == to && at.is_none() { at = .Some(rest.len()) }
+        rest.push(q.clone())
+    }
+    let .Some(at) = at else { return false }
+    let at = if down { at + 1 } else { at }
+    let out: Vec<Pin> = []
+    for i in 0..at { out.push(rest[i].clone()) }
+    out.append_cloned(moved)
+    for i in at..rest.len() { out.push(rest[i].clone()) }
+    p.keep(out, UNSORTED)
+}
+
+/// A folder has another name now: its pin, those of folders in it, and its place among the hidden
+/// ones go with it.
+pub fn Places.renamed(mut p: Places, from: str, to: str) needs { folio.sys.Sys } {
+    let from = folio.text.clean(from)
+    let to = folio.text.clean(to)
+    if p.is_hidden(from) {
+        let names = p.hidden.filter { n => n != folio.text.name_of(from) }
+        if p.in_home(to) { names.push(folio.text.name_of(to)) }
+        let _ = p.save_hidden(names)
+    }
+    // Not for a file: one that takes a removed folder's name isn't that folder.
+    if from != to && folio.sys.is_dir(to) { p.follow(from, to) }
+    p.refresh()
+}
+
+priv fn Places.follow(mut p: Places, from: str, to: str) needs { folio.sys.Sys } {
+    let old = false
+    let .Some(pins) = p.read_pins(mut old) else {
+        for q in p.pinned { if folio.text.inside(q.path, from) { p.failed.push(folio.words.said(UNSAVED, [p.pins_file()])); return } }
+        return
+    }
+    let moved = false
+    for q in mut pins {
+        if q.path.is_empty() || !folio.text.inside(q.path, from) { continue }
+        q.path = folio.text.clean("$to${q.path[from.len()..]}")
+        q.uri = folio.text.file_uri(q.path)
+        moved = true
+    }
+    if moved && !p.save_pins(pins) { p.failed.push(folio.words.said(UNSAVED, [p.pins_file()])) }
+}
+
+// ---- tests, in a home below /tmp
+
+struct Trial { home: str, places: Places }
+
+priv fn trial(name: str, folders: [str]) -> Trial needs { folio.sys.Sys } {
+    let home = "/tmp/folio-$name-${folio.sys.Sys.getpid()}"
+    let _ = folio.child.run(["rm", "-rf", home.clone()])
+    for f in folders { let _ = folio.sys.make_dirs("$home/$f") }
+    let _ = folio.sys.make_dirs("$home/.config/folio")
+    Trial { places: Places.new(home, "$home/.config", "$home/.local/share"), home }
+}
+priv fn Trial.pins(t: Trial) -> str needs { folio.sys.Sys } { folio.sys.read_text("${t.home}/.config/folio/bookmarks.json") }
+priv fn Trial.write_pins(t: Trial, s: str) needs { folio.sys.Sys } { let _ = folio.sys.replace_file("${t.home}/.config/folio/bookmarks.json", s) }
+priv fn Trial.said(mut t: Trial) -> Vec<str> { let out: Vec<str> = []; for s in std.mem.replace(mut t.places.failed, []) { out.push(s.key.clone()) }; out }
+priv fn Trial.end(t: Trial) needs { folio.sys.Sys } { let _ = folio.child.run(["rm", "-rf", t.home.clone()]) }
+priv fn names_of(rows: [Place]) -> Vec<str> { let out: Vec<str> = []; for r in rows { out.push(r.name.clone()) }; out }
+
+test "home lists its folders by name, but for those that are hidden" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("home", ["Documents", "Work 10", "Work 9", "go", "Go", "omarchy", ".cache", "Ønsker", "Musik", "élan"])
+        let _ = folio.sys.replace_file("${t.home}/.config/user-dirs.dirs", "# made by hand\nXDG_MUSIC_DIR=\"$$HOME/Musik\"\nXDG_DOWNLOAD_DIR=\"$$HOME/\"\nXDG_VIDEOS_DIR=\"/elsewhere\"\n")
+        let _ = folio.sys.replace_file("${t.home}/notes.txt", "")
+        let _ = folio.sys.symlink("${t.home}/Documents", "${t.home}/Linked")
+        let _ = folio.sys.symlink("${t.home}/notes.txt", "${t.home}/Notes")
+        t.places.changed = false
+        t.places.refresh()
+        assert t.places.changed && names_of(t.places.folders) == ["Documents", "Go", "go", "Linked", "Musik", "Omarchy", "Work 9", "Work 10", "Élan", "Ønsker"]
+        assert t.places.folders[0].icon == "documents" && t.places.folders[4].icon == "music" && t.places.folders[5].icon == "omarchy" && t.places.folders[1].icon == "folder"
+        assert t.places.views[0].path == "recent:" && t.places.views[1].path == "${t.home}/.local/share/Trash/files"
+        // Nothing new says nothing.
+        t.places.changed = false
+        t.places.refresh()
+        assert !t.places.changed
+        t.places.hide("${t.home}/go/", true)
+        t.places.hide("${t.home}/Documents/deeper", true)
+        assert t.places.changed && names_of(t.places.folders)[1] == "Go" && names_of(t.places.folders)[2] == "Linked" && t.places.is_hidden("${t.home}/go")
+        assert folio.sys.read_text("${t.home}/.config/folio/hidden-in-home") == "[\n    \"go\"\n]\n"
+        // Its place among the hidden goes with a new name, and out of home there is none.
+        let _ = folio.sys.rename("${t.home}/go", "${t.home}/gone")
+        t.places.renamed("${t.home}/go", "${t.home}/gone")
+        assert t.places.is_hidden("${t.home}/gone") && t.places.folders.len() == 9
+        t.places.hide("${t.home}/gone", false)
+        assert t.places.folders.len() == 10 && !t.places.is_hidden("${t.home}/gone")
+        t.end()
+    }
+}
+
+test "pins are kept in Folio's own file, after GTK's were taken over" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("pins", ["Documents", "Deep/Pinned here", "Deep/Other"])
+        assert t.pins().is_empty()
+        let h = t.home.clone()
+        let _ = folio.sys.make_dirs("$h/.config/gtk-3.0")
+        let gtk = "file://$h/Documents Docs\nfile://$h/Deep/Pinned%20here   My pin \nsftp://nas/data NAS\n\nfile://$h/Deep/Pinned%20here\nfile://$h/gone\nnot an address\n"
+        let _ = folio.sys.replace_file("$h/.config/gtk-3.0/bookmarks", gtk)
+        t.places.refresh()
+        assert names_of(t.places.pinned) == ["My pin"] && t.places.pinned[0].path == "$h/Deep/Pinned here" && t.pins().contains("\"label\": \"NAS\"") && t.pins().contains("sftp://nas/data")
+        assert folio.sys.read_text("$h/.config/gtk-3.0/bookmarks") == gtk
+        // From then on GTK's list says nothing more.
+        t.places.unpin("$h/Deep/Pinned here/")
+        assert t.places.pinned.is_empty() && !t.pins().contains("Pinned") && t.pins().contains("sftp://nas/data")
+        t.places.pin("$h/Deep/Other")
+        t.places.pin("$h/Deep/Other")
+        assert t.places.is_pinned("$h/Deep/Other/") && t.said().is_empty() && names_of(t.places.pinned) == ["Other"]
+        t.places.pin("$h/Documents")
+        t.places.pin("$h/nothing")
+        t.places.pin(h)
+        assert t.said() == ["%1 is already under Home.", "Only folders can be pinned.", "%1 is already under Home."]
+        // Hidden from Home, it can be pinned.
+        t.places.hide("$h/Documents", true)
+        t.places.pin("$h/Documents")
+        assert names_of(t.places.pinned) == ["Docs", "Other"]
+        t.end()
+    }
+}
+
+test "a list of pins that can't be read is never written over" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("broken", ["Deep/One", "Deep/Two"])
+        let h = t.home.clone()
+        t.places.pin("$h/Deep/One")
+        for broken in ["", "{}", "[1]", "[{\"uri\": \"no address\"}]", "[{\"uri\": \"file:///tmp\", \"label\": 4}]", "[{\"uri\": \"file:///tmp\"}] more", "[{\"label\": \"x\"}]"] {
+            t.write_pins(broken)
+            t.places.refresh()
+            t.places.pin("$h/Deep/Two")
+            t.places.unpin("$h/Deep/One")
+            let _ = t.places.move_pin("$h/Deep/One", "$h/Deep/One")
+            assert t.pins() == broken && names_of(t.places.pinned) == ["One"]
+            assert t.said() == ["Couldn't save the pin to %1.", "Couldn't save the pin to %1."]
+        }
+        let _ = folio.sys.rename("$h/Deep/One", "$h/Deep/Three")
+        t.places.renamed("$h/Deep/One", "$h/Deep/Three")
+        t.places.renamed("$h/Deep/Two", "$h/Deep/Two")
+        assert t.said() == ["Couldn't save the pin to %1."]
+        t.write_pins("[{\"uri\": \"file://$h/Deep/Two\", \"label\": null}]")
+        t.places.refresh()
+        assert names_of(t.places.pinned) == ["Two"]
+        t.end()
+        // What can't be written is said once, not each time the list is looked at.
+        let t = trial("import", ["Deep/One"])
+        let _ = folio.sys.make_dirs("${t.home}/.config/gtk-3.0")
+        let _ = folio.sys.replace_file("${t.home}/.config/gtk-3.0/bookmarks", "file://${t.home}/Deep/One\n")
+        let _ = folio.sys.rmdir("${t.home}/.config/folio")
+        let _ = folio.sys.replace_file("${t.home}/.config/folio", "in the way")
+        t.places.refresh()
+        t.places.refresh()
+        assert t.said() == ["Couldn't import pins to %1."] && t.places.pinned.is_empty()
+        t.end()
+    }
+}
+
+test "pins move, and follow their folders" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("order", ["d/a", "d/b", "d/c/in"])
+        let h = t.home.clone()
+        t.write_pins("[{\"uri\":\"file://$h/d/a\",\"label\":\"A\"},{\"uri\":\"sftp://nas/\",\"label\":\"\"},{\"uri\":\"file://$h/d/b\",\"label\":\"B\"},{\"uri\":\"file://$h/d/a\",\"label\":\"A2\"},{\"uri\":\"file://$h/d/c/in\",\"label\":\"In\"}]")
+        t.places.refresh()
+        assert names_of(t.places.pinned) == ["A", "B", "In"]
+        assert t.places.move_pin("$h/d/a", "$h/d/b") && names_of(t.places.pinned) == ["B", "A", "In"]
+        // Both of the same folder went along, and the server stayed first.
+        let order = std.text.split(t.pins(), "\"label\": ")
+        assert order[1].starts_with("\"\"") && order[3].starts_with("\"A\"") && order[4].starts_with("\"A2\"")
+        assert t.places.move_pin("$h/d/c/in", "$h/d/b") && names_of(t.places.pinned) == ["In", "B", "A"]
+        assert !t.places.move_pin("$h/d/a", "$h/d/a") && !t.places.move_pin("$h/d/a", "$h/d/c") && !t.places.move_pin("$h", "$h/d/a")
+        let _ = folio.sys.rename("$h/d/c", "$h/d/c d")
+        t.places.renamed("$h/d/c", "$h/d/c d")
+        assert t.places.pinned[0] == Place { name: "In", path: "$h/d/c d/in", icon: "folder" } && t.pins().contains("d/c%20d/in")
+        // A file that takes the name of a folder that is gone isn't that folder.
+        let before = t.pins()
+        let _ = folio.sys.replace_file("$h/d/file", "")
+        t.places.renamed("$h/d/a", "$h/d/file")
+        assert t.pins() == before && t.said().is_empty()
+        t.end()
+    }
+}

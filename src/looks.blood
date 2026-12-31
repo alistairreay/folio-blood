@@ -1,0 +1,167 @@
+/// How everything looks, as Omarchy says: its theme's colours, how round Hyprland's corners are, the
+/// fixed-width font, how large text is, and the language. All of it is followed while Folio runs.
+namespace folio.looks
+
+pub struct Looks {
+    home: str,
+    config: str,
+    /// Omarchy's current theme.
+    theme: str,
+    pub colors: folio.watch.Watch = folio.watch.Watch.new(),
+    pub fonts: folio.watch.Watch = folio.watch.Watch.new(),
+    pub sizes: folio.watch.Watch = folio.watch.Watch.new(),
+    pub speech: folio.watch.Watch = folio.watch.Watch.new(),
+    /// What Hyprland tells of; -1 elsewhere.
+    pub events: i32 = -1,
+    socket: str = "",
+    heard: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The two that look for fonts, while they do, and what they have said.
+    normal: Option<folio.child.Child> = .None,
+    bold: Option<folio.child.Child> = .None,
+    /// The files for text, for whoever draws elsewhere.
+    pub font: str = "",
+    pub language: str = "en",
+}
+
+/// What `Looks.tend` found to be different.
+@derive(Copy, Eq)
+pub enum News { Nothing, Colors, Everything }
+
+pub fn Looks.new(home: str) -> Looks needs { folio.sys.Sys, std.sys.Env } {
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
+    let l = Looks { home: home.clone(), config, theme: "$state/omarchy/current/theme" }
+    if std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE") is .Some(s) { l.socket = "${std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/tmp"}/hypr/$s" }
+    // They look for the fonts while everything else starts.
+    l.look_for_fonts()
+    l
+}
+priv const FORM: str = "%{file}|%{index}|%{fontvariations}"
+priv fn asking(what: str) -> Option<folio.child.Child> needs { folio.sys.Sys } {
+    let p = folio.child.plan(["fc-match", "-f", FORM.clone(), what.clone()])
+    p.out = .Pipe
+    folio.child.start(p).ok()
+}
+priv fn Looks.look_for_fonts(mut l: Looks) needs { folio.sys.Sys } {
+    if l.normal.is_some() || l.bold.is_some() { return }
+    l.normal = asking("monospace")
+    l.bold = asking("monospace:weight=180")
+}
+/// What one of them said, once it is done.
+priv fn answer(mut c: Option<folio.child.Child>) -> str needs { folio.sys.Sys } {
+    let .Some(found) = std.mem.replace(mut c, .None) else { return "" }
+    let child = found
+    let out = std.bytes.Bytes.new()
+    let until = folio.sys.now_ms() + 3000
+    while child.out >= 0 && folio.sys.now_ms() < until && folio.sys.wait(child.out, until - folio.sys.now_ms()) { if !folio.child.drain(mut child.out, mut out) { break } }
+    if child.out >= 0 { let _ = folio.sys.Sys.close(child.out); let _ = folio.sys.Sys.kill(child.pid, 9) }
+    let _ = child.ended(true)
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// Takes the fonts that were found.
+pub fn Looks.take_fonts(mut l: Looks, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    if l.normal.is_none() { return }
+    let normal = answer(mut l.normal)
+    let bold = answer(mut l.bold)
+    if normal.is_empty() { return }
+    k.ink.set_fonts(normal, bold)
+    l.font = normal
+}
+
+/// Reads the colours, the size of text and the language, and watches where they come from.
+pub fn Looks.read(mut l: Looks, mut k: folio.kit.Kit) needs { folio.sys.Sys, std.sys.Env } {
+    let _ = l.read_colors(mut k)
+    let _ = l.read_size(mut k)
+    let _ = l.read_language(mut k)
+}
+priv fn Looks.read_colors(mut l: Looks, mut k: folio.kit.Kit) -> bool needs { folio.sys.Sys } {
+    l.colors.aim(["${l.theme}/colors.toml", "${l.theme}/shell.toml"], 3)
+    k.theme.read(folio.sys.read_text("${l.theme}/colors.toml"))
+}
+/// What the user set for the shell counts, then what the theme did.
+priv fn Looks.read_size(mut l: Looks, mut k: folio.kit.Kit) -> bool needs { folio.sys.Sys } {
+    l.sizes.aim(["${l.config}/omarchy/shell.toml"], 2)
+    let s = folio.theme.shell_scale(folio.sys.read_text("${l.config}/omarchy/shell.toml"))
+    if s == 0.0 { s = folio.theme.shell_scale(folio.sys.read_text("${l.theme}/shell.toml")) }
+    if s == 0.0 { s = 1.0 }
+    let new = s != k.theme.text
+    k.theme.text = s
+    new
+}
+priv fn Looks.read_language(mut l: Looks, mut k: folio.kit.Kit) -> bool needs { folio.sys.Sys, std.sys.Env } {
+    l.speech.aim(["${l.config}/omarchy/language"], 2)
+    let language = folio.words.picked(l.home)
+    if language == l.language && k.words.language == language { return false }
+    k.words = folio.words.Words.load(language)
+    l.language = language
+    true
+}
+
+/// Asks Hyprland how round windows are, and listens for when its settings are read again. Without
+/// Hyprland corners are square, as in Omarchy.
+pub fn Looks.ask_hyprland(mut l: Looks, mut k: folio.kit.Kit) -> bool needs { folio.sys.Sys } {
+    if l.socket.is_empty() { return false }
+    if l.events < 0 { l.events = folio.sys.connect("${l.socket}/.socket2.sock"); if l.events >= 0 { folio.sys.set_blocking(l.events, false) } }
+    let fd = folio.sys.connect("${l.socket}/.socket.sock")
+    if fd < 0 { return false }
+    let _ = folio.sys.write_all(fd, "j/getoption decoration:rounding")
+    let text = ""
+    let out = std.bytes.Bytes.new()
+    let until = folio.sys.now_ms() + 300
+    while fd >= 0 && folio.sys.now_ms() < until && folio.sys.wait(fd, until - folio.sys.now_ms()) { if !folio.child.drain(mut fd, mut out) { break } }
+    if fd >= 0 { let _ = folio.sys.Sys.close(fd) }
+    text = std.text.from_utf8_lossy(out.view_of())
+    let at = folio.text.after(text, "\"int\":")
+    if at.is_empty() { return false }
+    let n: u64 = 0
+    let digits = std.text.trim(at).clone()
+    while n < digits.len() && std.text.is_ascii_digit(digits.byte(n)) { n += 1 }
+    let r = std.num.parse_f64_bytes(digits[0..n]) catch { _ => return false }
+    let new = r != k.theme.radius
+    k.theme.radius = r
+    new
+}
+
+/// What there is to wait for.
+pub fn Looks.fds(l: Looks) -> [i32; 5] { [l.colors.fd, l.fonts.fd, l.sizes.fd, l.speech.fd, l.events] }
+/// Call when the `n`th of them can be read.
+pub fn Looks.notice(mut l: Looks, n: u64, now: i64, mut k: folio.kit.Kit) -> News needs { folio.sys.Sys } {
+    match n {
+        0 => l.colors.notice(now),
+        1 => l.fonts.notice(now),
+        2 => l.sizes.notice(now),
+        3 => l.speech.notice(now),
+        _ => {
+            let open = folio.child.drain(mut l.events, mut l.heard)
+            let again = std.text.from_utf8_lossy(l.heard.view_of()).contains("configreloaded>>")
+            l.heard.clear()
+            if open && again && l.ask_hyprland(mut k) { return .Everything }
+        },
+    }
+    .Nothing
+}
+/// Follows the fonts too. That comes after the first frame, as it isn't needed for it.
+pub fn Looks.watch_fonts(mut l: Looks) needs { folio.sys.Sys } { l.fonts.aim(["${l.config}/fontconfig/fonts.conf"], 2) }
+
+/// When `tend` is due, or 0.
+pub fn Looks.due(l: Looks) -> i64 { let d: i64 = 0; for w in [l.colors.due, l.fonts.due, l.sizes.due, l.speech.due] { d = folio.front.soon(d, w) }; d }
+pub fn Looks.tend(mut l: Looks, now: i64, mut k: folio.kit.Kit) -> News needs { folio.sys.Sys, std.sys.Env } {
+    let out: News = .Nothing
+    if l.colors.due != 0 && now >= l.colors.due {
+        l.colors.due = 0
+        if l.read_colors(mut k) { out = .Colors }
+        // A theme may say how large text is, and Hyprland reads its settings anew.
+        if l.read_size(mut k) { out = .Everything }
+        if l.ask_hyprland(mut k) { out = .Everything }
+    }
+    if l.sizes.due != 0 && now >= l.sizes.due { l.sizes.due = 0; if l.read_size(mut k) { out = .Everything } }
+    if l.speech.due != 0 && now >= l.speech.due { l.speech.due = 0; if l.read_language(mut k) { out = .Everything } }
+    if l.fonts.due != 0 && now >= l.fonts.due {
+        l.fonts.due = 0
+        l.watch_fonts()
+        l.look_for_fonts()
+        l.take_fonts(mut k)
+        out = .Everything
+    }
+    out
+}

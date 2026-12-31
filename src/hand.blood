@@ -1,0 +1,953 @@
+/// What hands do to a window: the pointer, fingers and keys, and what each of them means there.
+/// What takes other means than the window has goes to the desk as a wish.
+namespace folio.hand
+
+/// What a pressed button or finger is doing.
+@derive(Copy, Eq)
+enum Doing {
+    Nothing,
+    /// It may become a click, or something else when it moves.
+    Waiting,
+    /// Draws a frame around files.
+    Band,
+    Slider,
+    /// A finger scrolls what is under it.
+    Rolling,
+    /// Marks text in a field.
+    Marking,
+    /// Moves a pin.
+    Pin,
+    /// Files are dragged; the window's drag goes on without it.
+    Carrying,
+}
+
+/// What scrolls.
+@derive(Copy, Eq)
+enum Rolls { Nothing, Side, List(u64, folio.front.Which), Across(u64) }
+
+pub struct Hand {
+    doing: Doing = .Nothing,
+    over: folio.front.Over = .Nothing,
+    x0: f64 = 0.0,
+    y0: f64 = 0.0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    /// The finger that is on the screen, or -1 for the mouse.
+    finger: i32 = -1,
+    since: i64 = 0,
+    rolls: Rolls = .Nothing,
+    /// Where a slider was taken hold of.
+    held: f64 = 0.0,
+    /// What was selected before a frame was drawn, if it adds to that.
+    before: Vec<i64> = [],
+    adds: bool = false,
+    /// The last click, which a second one makes a double click.
+    path: str = "",
+    clicked: i64 = 0,
+    cx: f64 = 0.0,
+    cy: f64 = 0.0,
+    clicks: u32 = 0,
+    pub shift: bool = false,
+    pub ctrl: bool = false,
+    pub alt: bool = false,
+    /// Where the pointer was when a key was pressed.
+    anchor: Option<(f64, f64)> = .None,
+    /// Turned with Control and not used yet, in 120ths.
+    turned: f64 = 0.0,
+    /// The files that are to be dragged, for the window to begin with.
+    pub carries: Vec<str> = [],
+}
+pub fn Hand.new() -> Hand { Hand {} }
+
+/// How far something has to move to be dragged, and how long two clicks may be apart.
+priv const FAR: f64 = 10.0
+priv const TWICE: i64 = 400
+/// How long a finger rests to mean a click of the right button.
+priv const REST: i64 = 500
+
+priv fn plain(h: Hand) -> bool { !h.shift && !h.ctrl && !h.alt }
+
+/// Looks again what is under the pointer.
+priv fn look(mut f: folio.front.Front, x: f64, y: f64) {
+    let over = f.under(x, y)
+    if over == f.over { return }
+    // Lists look after themselves; the rest is drawn when something in it changed.
+    if !is_list(over) || !is_list(f.over) { f.touch() }
+    f.over = over
+}
+priv fn is_list(o: folio.front.Over) -> bool { match o { .File(_, _, _, _) => true, .Empty(_, _) => true, .Slider(_, _) => true, .Nothing => true, _ => false } }
+
+/// How the pointer looks where it is.
+pub fn shape(f: folio.front.Front, h: Hand) -> folio.wayland.Shape {
+    if h.doing == .Pin { return .Grab }
+    match f.over {
+        .Side(folio.side.HOME, _) => .Hand,
+        .Banner(_, folio.front.FOLD, _) => .Hand,
+        .Bar(_, folio.bar.PATH, _) | .Bar(_, folio.bar.SEARCH, _) => .Beam,
+        .Bar(i, folio.bar.CRUMB, n) => if n + 1 == f.halves[i].bar.crumbs { .Beam } else { .Hand },
+        _ => .Arrow,
+    }
+}
+
+// ---- the pointer
+
+pub fn motion(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk, x: f64, y: f64) needs { folio.sys.Sys } {
+    let was = (h.x, h.y)
+    h.x = x
+    h.y = y
+    if f.keyboard {
+        // A key that scrolls the files under a pointer that rests doesn't make that one matter.
+        let moved = match h.anchor { .Some(a) => (x - a.0).abs() > 1.0 || (y - a.1).abs() > 1.0, .None => true }
+        if moved { h.anchor = .None; f.keyboard = false; f.touch() }
+    }
+    if h.doing == .Nothing { look(mut f, x, y); return }
+    drag(mut f, mut h, mut k, mut d, was)
+}
+pub fn leave(mut f: folio.front.Front, mut h: Hand) { h.anchor = .None; if f.over != .Nothing { f.over = .Nothing; f.touch() } }
+
+priv fn drag(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk, was: (f64, f64)) needs { folio.sys.Sys } {
+    let far = (h.x - h.x0).abs() + (h.y - h.y0).abs()
+    match h.doing {
+        .Waiting => match h.over {
+            .Empty(i, w) if far >= 6.0 && begins_band(f, i, w) => { h.doing = .Band; band(mut f, h, i, w) },
+            .File(i, w, row, _) if far >= FAR => {
+                let folder = f.column(i, w).folder
+                if row.to_u64() >= folder.count() || folder.item(row.to_u64()).is_some() { return }
+                h.carries = if folder.is_selected(row) && folder.selected > 1 { folder.selection() } else { [folder.path_of(row.to_u64())] }
+                h.doing = .Carrying
+            },
+            .Side(folio.side.ROW, n) if far >= FAR => {
+                let pins: u64 = 0
+                for r in f.side.rows { if r.sort == .Pin { pins += 1 } }
+                if pins > 1 && n.to_u64() < f.side.rows.len() && f.side.rows[n.to_u64()].sort == .Pin { h.doing = .Pin; f.side.carried = n.to_i64(); f.touch() }
+            },
+            _ => {},
+        },
+        .Band => if h.over is .Empty(i, w) { band(mut f, h, i, w) },
+        .Slider => if h.over is .Slider(i, w) { slide(mut f, h, i, w) },
+        .Marking => mark(mut f, mut k, h.x),
+        .Pin => {
+            f.over = f.under(h.x, h.y)
+            let on: i64 = if f.over is .Side(_, n) && f.over != folio.front.Over.Side(0, 0) { n.to_i64() } else { -1 }
+            let over = if on >= 0 && on.to_u64() < f.side.rows.len() && f.side.rows[on.to_u64()].sort == .Pin { on } else { 0 - 1 }
+            if over != f.side.over { f.side.over = over; f.touch() }
+        },
+        _ => {},
+    }
+}
+priv fn begins_band(f: folio.front.Front, i: u64, w: folio.front.Which) -> bool { w == .Here || w == .Inside }
+
+/// Selects what is in the frame between where the button went down and where the pointer is.
+priv fn band(mut f: folio.front.Front, h: Hand, i: u64, w: folio.front.Which) {
+    let g = f.halves[i].pane.grid
+    let grid = f.halves[i].pane.mode == .Grid
+    let c = f.column(i, w).box
+    let at = f.column(i, w).scroll.at
+    let b = match f.halves[i].band { .Some(b) => b, .None => folio.front.Band { which: w, x0: h.x0 - c.x, y0: h.y0 - c.y + at, x1: 0.0, y1: 0.0 } }
+    b.x1 = h.x - c.x
+    b.y1 = h.y - c.y + at
+    f.halves[i].band = .Some(b)
+    let (left, right) = (std.num.min(b.x0, b.x1), std.num.max(b.x0, b.x1))
+    let (top, foot) = (std.num.min(b.y0, b.y1), std.num.max(b.y0, b.y1))
+    let n = f.column(i, w).folder.count().to_i64()
+    let first = std.num.max((top / g.high).floor().to_i64(), 0)
+    let last = (foot / g.high).floor().to_i64()
+    let rows = h.before.clone()
+    for line in first..=std.num.max(last, first) {
+        for column in 0..g.columns {
+            let row = line * g.columns + column
+            if row >= n { break }
+            if grid {
+                let x = if f.is_mirrored() { c.w - (column + 1).to_f64() * g.wide } else { column.to_f64() * g.wide }
+                let y = line.to_f64() * g.high
+                if right <= x + 14.0 || left >= x + g.wide - 14.0 || foot <= y + 12.0 || top >= y + g.high - 12.0 { continue }
+            } else if foot <= line.to_f64() * g.high || right <= 0.0 || left >= c.w { continue }
+            rows.push(row)
+        }
+    }
+    let y = h.y - c.y
+    let by: f64 = if y > c.h - 24.0 { 16.0 } else if y < 24.0 { 0.0 - 16.0 } else { 0.0 }
+    if w == .Here { f.halves[i].pane.here.folder.select_rows(rows); f.halves[i].pane.version += 1; if by != 0.0 { let to = f.halves[i].pane.here.scroll.at + by; f.halves[i].pane.here.scroll.jump(to) } }
+    else { f.halves[i].pane.inside.folder.select_rows(rows); if by != 0.0 { let to = f.halves[i].pane.inside.scroll.at + by; f.halves[i].pane.inside.scroll.jump(to) } }
+}
+
+priv fn slide(mut f: folio.front.Front, h: Hand, i: u64, w: folio.front.Which) {
+    let c = f.column(i, w).box
+    let most = f.column(i, w).scroll.most
+    let tall = folio.rows.bar_height(c.h, most)
+    let to = (h.y - c.y - 2.0 - h.held) / std.num.max(c.h - 4.0 - tall, 1.0) * most
+    match w { .Here => f.halves[i].pane.here.scroll.jump(to), .Inside => f.halves[i].pane.inside.scroll.jump(to), .Trail(t) => f.halves[i].pane.trail[t].scroll.jump(to) }
+}
+priv fn hold(mut f: folio.front.Front, i: u64, w: folio.front.Which, on: bool) {
+    match w { .Here => f.halves[i].pane.here.held = on, .Inside => f.halves[i].pane.inside.held = on, .Trail(t) => if t < f.halves[i].pane.trail.len() { f.halves[i].pane.trail[t].held = on } }
+}
+
+/// The text under a place of the field that is written into.
+priv fn mark(mut f: folio.front.Front, mut k: folio.kit.Kit, x: f64) needs { folio.sys.Sys } {
+    let i = f.active
+    let (a, b) = f.halves[i].bar.fields
+    if f.halves[i].bar.on == .Path { let at = f.halves[i].bar.path.place(mut k, x - a.x, 14.0); f.halves[i].bar.path.press(at, true) }
+    else if f.halves[i].bar.on == .Search { let at = f.halves[i].bar.search.place(mut k, x - b.x, 14.0); f.halves[i].bar.search.press(at, true) }
+    f.touch()
+}
+
+pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk, x: f64, y: f64, finger: i32 = -1) needs { folio.sys.Sys } {
+    if h.doing != .Nothing { return }
+    h.x = x
+    h.y = y
+    h.x0 = x
+    h.y0 = y
+    h.finger = finger
+    h.since = d.now
+    h.over = f.under(x, y)
+    h.doing = .Waiting
+    h.rolls = under_finger(f, h.over)
+    h.adds = h.ctrl || h.alt
+    h.before = []
+    if finger >= 0 {
+        // A finger on something that moves stops it, and means nothing else.
+        if stop(mut f, h.rolls) { h.over = .Nothing }
+        return
+    }
+    match h.over {
+        .Slider(i, w) => {
+            let c = f.column(i, w).box
+            let s = f.column(i, w).scroll
+            let tall = folio.rows.bar_height(c.h, s.most)
+            let top = 2.0 + (c.h - 4.0 - tall) * (if s.most > 0.0 { s.at / s.most } else { 0.0 })
+            let at = y - c.y
+            // Beside the handle, that comes to the pointer.
+            h.held = if at >= top && at < top + tall { at - top } else { tall / 2.0 }
+            h.doing = .Slider
+            hold(mut f, i, w, true)
+            slide(mut f, h, i, w)
+        },
+        .Empty(i, w) => {
+            activate(mut f, i)
+            if w == .Here { to_files(mut f, mut d) }
+            if h.adds && w == .Here { let folder = f.halves[i].pane.here.folder; for r in 0..folder.count() { if folder.is_selected(r.to_i64()) { h.before.push(r.to_i64()) } } }
+        },
+        .Bar(i, what, _) if what == folio.bar.PATH || what == folio.bar.SEARCH => {
+            activate(mut f, i)
+            let (a, b) = f.halves[i].bar.fields
+            let again = d.now - h.clicked <= TWICE && (x - h.cx).abs() < 5.0 && h.path == "field"
+            if what == folio.bar.PATH {
+                let at = f.halves[i].bar.path.place(mut k, x - a.x, 14.0)
+                f.halves[i].bar.path.press(at, h.shift)
+                if again { f.halves[i].bar.path.pick_word() }
+            } else {
+                f.halves[i].bar.on = .Search
+                let at = f.halves[i].bar.search.place(mut k, x - b.x, 14.0)
+                f.halves[i].bar.search.press(at, h.shift)
+                if again { f.halves[i].bar.search.pick_word() }
+            }
+            h.path = "field"
+            h.clicked = d.now
+            h.cx = x
+            h.doing = .Marking
+            f.touch()
+        },
+        _ => {},
+    }
+}
+
+pub fn release(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    let doing = h.doing
+    h.doing = .Nothing
+    match doing {
+        .Waiting => click(mut f, mut h, mut k, mut d),
+        .Slider => if h.over is .Slider(i, w) { hold(mut f, i, w, false) },
+        .Band => if h.over is .Empty(i, w) {
+            f.halves[i].band = .None
+            if w == .Inside {
+                // What was chosen in the next column is shown where it is.
+                let folder = f.halves[i].pane.inside.folder.path.clone()
+                let some = f.halves[i].pane.inside.folder.selection()
+                f.halves[i].pane.inside.folder.select_none()
+                f.halves[i].pane.show_all(mut d, folder, some)
+            } else { f.halves[i].pane.settle_band() }
+        },
+        .Pin => {
+            let (from, to) = (f.side.carried, f.side.over)
+            f.side.carried = -1
+            f.side.over = -1
+            if from >= 0 && to >= 0 && from != to { d.wants.push(.Do(number(f), .MovePin(f.side.rows[from.to_u64()].path.clone(), f.side.rows[to.to_u64()].path.clone()))) }
+            f.touch()
+        },
+        _ => {},
+    }
+    look(mut f, h.x, h.y)
+}
+/// Files are on their way to somewhere, or a gesture was taken over.
+pub fn cancel(mut f: folio.front.Front, mut h: Hand) {
+    if h.over is .Slider(i, w) { hold(mut f, i, w, false) }
+    for i in 0..f.halves.len() { f.halves[i].band = .None }
+    f.side.carried = -1
+    f.side.over = -1
+    h.doing = .Nothing
+    f.touch()
+}
+
+pub fn number(f: folio.front.Front) -> u64 { f.halves[f.active].pane.here.number }
+priv fn activate(mut f: folio.front.Front, i: u64) { if f.active != i { leave_bar(mut f); f.active = i; f.touch() } }
+/// The keyboard goes to the files. What was typed over them stays only if it still narrows them.
+pub fn to_files(mut f: folio.front.Front, mut d: folio.desk.Desk) { f.focus = .Files; leave_bar(mut f); f.touch() }
+priv fn leave_bar(mut f: folio.front.Front) {
+    let i = f.active
+    let on = f.halves[i].bar.on
+    f.halves[i].bar.on = .Nothing
+    if on == .Search && f.halves[i].pane.here.folder.narrow.is_empty() { f.halves[i].bar.narrowing = false }
+}
+
+/// A click, once the button is up again.
+priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    let now = f.under(h.x, h.y)
+    let twice = plain(h) && d.now - h.clicked <= TWICE && (h.x - h.cx).abs() + (h.y - h.cy).abs() <= (if h.finger >= 0 { 24.0 } else { 5.0 })
+    match h.over {
+        .File(i, w, row, arrow) => {
+            activate(mut f, i)
+            // The second click opens what the first one chose, though it may be in another place.
+            if twice && !h.path.is_empty() && !arrow { let path = std.mem.replace(mut h.path, ""); to_files(mut f, mut d); f.halves[i].pane.open(mut d, path); return }
+            if row.to_u64() >= f.column(i, w).folder.count() { return }
+            let path = f.column(i, w).folder.path_of(row.to_u64())
+            to_files(mut f, mut d)
+            if arrow {
+                if f.halves[i].pane.here.folder.is_open(row.to_u64()) { f.halves[i].pane.here.folder.close(row.to_u64()) } else { f.halves[i].pane.here.folder.open(row.to_u64()) }
+                f.halves[i].pane.version += 1
+                return
+            }
+            if w == .Here { f.halves[i].pane.here.folder.click(row, h.shift, h.ctrl || h.alt); f.halves[i].pane.moved() }
+            else { f.halves[i].pane.show(mut d, path) }
+            h.path = if plain(h) { path } else { "" }
+            h.clicked = d.now
+            h.cx = h.x
+            h.cy = h.y
+        },
+        .Empty(i, w) => {
+            activate(mut f, i)
+            if twice && !h.path.is_empty() && w != .Here { let path = std.mem.replace(mut h.path, ""); f.halves[i].pane.open(mut d, path); return }
+            to_files(mut f, mut d)
+            h.path = ""
+            if w == .Here { if !h.adds { f.halves[i].pane.here.folder.select_none(); f.halves[i].pane.release() } }
+            else { let folder = f.column(i, w).folder.path.clone(); if !folder.is_empty() { f.halves[i].pane.show_folder(mut d, folder) } }
+        },
+        .Bar(i, what, n) if now == h.over => {
+            activate(mut f, i)
+            match what {
+                folio.bar.CRUMB => {
+                    let crumbs = d.crumbs(k.words, f.halves[i].pane.path())
+                    if n.to_u64() + 1 >= crumbs.len() { edit_path(mut f, d) } else { to_files(mut f, mut d); let to = crumbs[n.to_u64()].path.clone(); f.halves[i].pane.navigate(mut d, to) }
+                },
+                folio.bar.BACK => { to_files(mut f, mut d); f.halves[i].pane.back(mut d) },
+                folio.bar.FORWARD => { to_files(mut f, mut d); f.halves[i].pane.forward(mut d) },
+                folio.bar.CLOSE => d.wants.push(.Do(number(f), .Unsplit)),
+                folio.bar.PATH => {},
+                folio.bar.SEARCH => {},
+                _ => {},
+            }
+        },
+        .Banner(i, what, n) if now == h.over => match what {
+            folio.front.DISMISS => { f.halves[i].pane.say(folio.words.nothing()) },
+            folio.front.FOLD => { f.halves[i].unfolded = !f.halves[i].unfolded; f.touch() },
+            folio.front.CANCEL => d.wants.push(.Do(f.halves[i].pane.here.number, .Cancel)),
+            folio.front.CLEAR => d.wants.push(.Do(f.halves[i].pane.here.number, .ClearQueue)),
+            folio.front.DEQUEUE => d.wants.push(.Do(f.halves[i].pane.here.number, .Dequeue(n.to_u64()))),
+            folio.front.EMPTY => d.wants.push(.Do(f.halves[i].pane.here.number, .AskEmpty)),
+            _ => {},
+        },
+        .Foot(what) if now == h.over => foot(mut f, mut d, what),
+        .Side(what, n) if now == h.over => side_click(mut f, mut d, what, n.to_u64()),
+        _ => {},
+    }
+}
+
+/// A button under the sidebar.
+priv fn foot(mut f: folio.front.Front, mut d: folio.desk.Desk, what: u32) needs { folio.sys.Sys } {
+    let b = f.foot_spot(what)
+    match what {
+        folio.front.HELP => d.wants.push(.Do(number(f), .Help)),
+        folio.front.VIEW => cycle(mut f, mut d),
+        folio.front.SORT => d.wants.push(.Do(number(f), .SortMenu { x: b.0, y: b.1 })),
+        folio.front.FILTER => d.wants.push(.Do(number(f), .FilterMenu { x: b.0, y: b.1 })),
+        _ => {},
+    }
+}
+pub fn set_mode(mut f: folio.front.Front, mut d: folio.desk.Desk, mode: folio.pane.Mode) needs { folio.sys.Sys } {
+    f.halves[f.active].pane.set_mode(mut d, mode)
+    if f.active == 0 { d.settings.set("General", "viewMode", mode.name()) }
+    f.touch()
+}
+priv fn cycle(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } { let m = f.halves[f.active].pane.mode; set_mode(mut f, mut d, match m { .Columns => .List, .List => .Grid, .Grid => .Columns }) }
+
+priv const STEPS: [f64; 5] = [0.75, 1.0, 1.25, 1.5, 2.0]
+pub fn zoom(mut f: folio.front.Front, mut d: folio.desk.Desk, by: i64) needs { folio.sys.Sys } {
+    let now = f.halves[f.active].pane.zoom
+    let at: i64 = 1
+    for i in 0..5u64 { if (STEPS[i] - now).abs() < 0.01 { at = i.to_i64() } }
+    set_zoom(mut f, mut d, if by == 0 { 1.0 } else { STEPS[std.num.clamp(at + by, 0, 4).to_u64()] })
+}
+priv fn set_zoom(mut f: folio.front.Front, mut d: folio.desk.Desk, to: f64) needs { folio.sys.Sys } {
+    f.halves[f.active].pane.zoom = to
+    if f.active == 0 { d.settings.set("General", "zoom", "$to") }
+    f.touch()
+}
+
+priv fn side_click(mut f: folio.front.Front, mut d: folio.desk.Desk, what: u32, n: u64) needs { folio.sys.Sys } {
+    if what == folio.side.HOME { go(mut f, mut d, d.home.clone()); return }
+    if n >= f.side.rows.len() { return }
+    let r = f.side.rows[n].clone()
+    match what {
+        folio.side.ROW => side_open(mut f, mut d, n),
+        folio.side.DISMISS => d.wants.push(.Do(number(f), if r.sort == .Pin { .Unpin(r.path.clone()) } else { .Forget { plugin: r.plugin.clone(), id: r.id.clone() } })),
+        folio.side.EJECT => if r.volume.is_empty() { d.wants.push(.Do(number(f), .Release { path: r.path.clone(), identity: r.identity.clone() })) } else { side_open(mut f, mut d, n) },
+        _ => {},
+    }
+}
+/// Goes to the place of a row of the sidebar.
+priv fn side_open(mut f: folio.front.Front, mut d: folio.desk.Desk, n: u64) needs { folio.sys.Sys } {
+    let r = f.side.rows[n].clone()
+    if !r.volume.is_empty() { d.wants.push(.Do(number(f), .MountDrive { volume: r.volume.clone(), identity: r.identity.clone(), key: r.key.clone() })) }
+    else if r.sort == .Plugin && !r.id.is_empty() { f.halves[f.active].pane.open(mut d, r.path) }
+    else { go(mut f, mut d, r.path.clone()) }
+    to_files(mut f, mut d)
+}
+/// Goes to a place from the sidebar: the columns begin there.
+pub fn go(mut f: folio.front.Front, mut d: folio.desk.Desk, path: str) needs { folio.sys.Sys } {
+    f.halves[f.active].pane.begin_at(path)
+    f.halves[f.active].pane.navigate(mut d, path)
+    f.touch()
+}
+
+/// The right button, or a finger that rests: the menu for what is there.
+pub fn menu(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f64, y: f64) needs { folio.sys.Sys } {
+    match f.under(x, y) {
+        .File(i, w, row, _) => {
+            activate(mut f, i)
+            to_files(mut f, mut d)
+            if w == .Here && !f.halves[i].pane.here.folder.is_selected(row) { f.halves[i].pane.here.folder.click(row, false, false); f.halves[i].pane.moved() }
+            let c = f.column(i, w).folder
+            d.wants.push(.Do(number(f), .Menu { path: c.path_of(row.to_u64()), folder: c.path.clone(), x, y, shift: false }))
+        },
+        .Empty(i, w) => {
+            activate(mut f, i)
+            to_files(mut f, mut d)
+            d.wants.push(.Do(number(f), .Menu { path: "", folder: f.column(i, w).folder.path.clone(), x, y, shift: false }))
+        },
+        .Side(what, n) if what != 0 && what != folio.side.HOME => d.wants.push(.Do(number(f), .SideMenu { row: n.to_u64(), x, y, shift: false })),
+        _ => {},
+    }
+}
+
+// ---- scrolling
+
+priv fn under_finger(f: folio.front.Front, o: folio.front.Over) -> Rolls {
+    match o { .File(i, w, _, _) => .List(i, w), .Empty(i, w) => .List(i, w), .Slider(i, w) => .List(i, w), .Side(_, _) => .Side, _ => .Nothing }
+}
+/// Stops what moves. Answers whether it did.
+priv fn stop(mut f: folio.front.Front, r: Rolls) -> bool {
+    match r {
+        .Side => { let on = f.side.scroll.is_moving(); f.side.scroll.stop(); on },
+        .List(i, w) => {
+            let on = f.column(i, w).scroll.is_moving() || f.halves[i].pane.across.is_moving()
+            f.halves[i].pane.across.stop()
+            match w { .Here => f.halves[i].pane.here.scroll.stop(), .Inside => f.halves[i].pane.inside.scroll.stop(), .Trail(t) => f.halves[i].pane.trail[t].scroll.stop() }
+            on
+        },
+        _ => false,
+    }
+}
+/// How long a scroll bar shows after the list has moved.
+priv const SHOWS: i64 = 900
+priv fn roll(mut f: folio.front.Front, r: Rolls, by: f64, at: u32, now: i64) {
+    match r {
+        .Side => f.side.scroll.drag(by, at),
+        .Across(i) => f.halves[i].pane.across.drag(by, at),
+        .List(i, w) => match w {
+            .Here => { f.halves[i].pane.here.scroll.drag(by, at); f.halves[i].pane.here.bar_until = now + SHOWS },
+            .Inside => { f.halves[i].pane.inside.scroll.drag(by, at); f.halves[i].pane.inside.bar_until = now + SHOWS },
+            .Trail(t) => if t < f.halves[i].pane.trail.len() { f.halves[i].pane.trail[t].scroll.drag(by, at); f.halves[i].pane.trail[t].bar_until = now + SHOWS },
+        },
+        _ => {},
+    }
+}
+priv fn let_go(mut f: folio.front.Front, r: Rolls, at: u32, now: f64) {
+    match r {
+        .Side => f.side.scroll.let_go(at, now),
+        .Across(i) => f.halves[i].pane.across.let_go(at, now),
+        .List(i, w) => match w {
+            .Here => f.halves[i].pane.here.scroll.let_go(at, now),
+            .Inside => f.halves[i].pane.inside.scroll.let_go(at, now),
+            .Trail(t) => if t < f.halves[i].pane.trail.len() { f.halves[i].pane.trail[t].scroll.let_go(at, now) },
+        },
+        _ => {},
+    }
+}
+
+/// A wheel turned, or fingers moved on a touchpad. `at` is the device's time, `seen` when the next
+/// frame will be.
+pub fn scroll(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f64, y: f64, clicks_x: i32, clicks_y: i32, stopped: bool, at: u32, seen: f64) needs { folio.sys.Sys } {
+    f.keyboard = false
+    h.anchor = .None
+    let over = f.under(h.x, h.y)
+    if h.ctrl {
+        h.turned -= if clicks_y != 0 { clicks_y.to_f64() } else { y * 12.0 }
+        while h.turned.abs() >= 120.0 { let up = h.turned > 0.0; zoom(mut f, mut d, if up { 1 } else { 0 - 1 }); h.turned -= if up { 120.0 } else { 0.0 - 120.0 } }
+        return
+    }
+    let down = under_finger(f, over)
+    let across: Rolls = if down is .List(i, _) { if f.halves[i].pane.mode == .Columns { .Across(i) } else { .Nothing } } else { .Nothing }
+    h.path = ""
+    if clicks_x != 0 || clicks_y != 0 {
+        if clicks_y != 0 {
+            match down {
+                .Side => { let _ = f.side.scroll.wheel(clicks_y, seen) },
+                .List(i, w) => {
+                    let until = d.now + SHOWS
+                    match w {
+                        .Here => { let _ = f.halves[i].pane.here.scroll.wheel(clicks_y, seen); f.halves[i].pane.here.bar_until = until },
+                        .Inside => { let _ = f.halves[i].pane.inside.scroll.wheel(clicks_y, seen); f.halves[i].pane.inside.bar_until = until },
+                        .Trail(t) => { let _ = f.halves[i].pane.trail[t].scroll.wheel(clicks_y, seen); f.halves[i].pane.trail[t].bar_until = until },
+                    }
+                },
+                _ => {},
+            }
+        }
+        if clicks_x != 0 { if across is .Across(i) { let _ = f.halves[i].pane.across.wheel(clicks_x, seen) } }
+        return
+    }
+    // The axis that moves more is meant.
+    if x != 0.0 || y != 0.0 {
+        if y.abs() >= x.abs() || across == .Nothing { h.rolls = down; roll(mut f, down, y, at, d.now) } else { h.rolls = across; roll(mut f, across, x, at, d.now) }
+    }
+    if stopped { let_go(mut f, h.rolls, at, seen); h.rolls = .Nothing }
+}
+
+/// A finger moves. The first few pixels say along which axis.
+pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk, id: i32, x: f64, y: f64, at: u32) needs { folio.sys.Sys } {
+    if id != h.finger || h.doing == .Nothing { return }
+    let (dx, dy) = (x - h.x, y - h.y)
+    if h.doing == .Rolling { h.x = x; h.y = y; roll(mut f, h.rolls, if h.rolls is .Across(_) { 0.0 - dx } else { 0.0 - dy }, at, d.now); return }
+    if h.doing == .Waiting {
+        if (x - h.x0).abs() + (y - h.y0).abs() < 8.0 { return }
+        let sideways = (x - h.x0).abs() > (y - h.y0).abs()
+        let rolls = h.rolls
+        if sideways { rolls = if h.rolls is .List(i, _) { if f.halves[i].pane.mode == .Columns { .Across(i) } else { h.rolls } } else { h.rolls } }
+        h.x = x
+        h.y = y
+        if rolls == .Nothing { h.doing = .Nothing; return }
+        h.rolls = rolls
+        h.doing = .Rolling
+        h.path = ""
+        // The finger has come this far already, and the contents with it.
+        roll(mut f, rolls, 0.0, at, d.now)
+        return
+    }
+    motion(mut f, mut h, mut k, mut d, x, y)
+}
+pub fn touch_up(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk, id: i32, at: u32, seen: f64) needs { folio.sys.Sys } {
+    if id != h.finger { return }
+    if h.doing == .Rolling { let_go(mut f, h.rolls, at, seen); h.doing = .Nothing } else { release(mut f, mut h, mut k, mut d); f.over = .Nothing }
+    h.finger = -1
+}
+
+/// Moves what goes on by itself to where it is when the next frame is seen. Answers whether
+/// anything still moves.
+pub fn tick(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, seen: f64) -> bool needs { folio.sys.Sys } {
+    let on = f.side.scroll.tick(seen)
+    for i in 0..f.halves.len() {
+        on = f.halves[i].pane.across.tick(seen) || on
+        if f.halves[i].pane.here.scroll.tick(seen) { on = true; f.halves[i].pane.here.bar_until = d.now + SHOWS }
+        if f.halves[i].pane.inside.scroll.tick(seen) { on = true; f.halves[i].pane.inside.bar_until = d.now + SHOWS }
+        for t in 0..f.halves[i].pane.trail.len() { if f.halves[i].pane.trail[t].scroll.tick(seen) { on = true; f.halves[i].pane.trail[t].bar_until = d.now + SHOWS } }
+    }
+    if h.doing == .Waiting && h.finger >= 0 && d.now - h.since >= REST { h.doing = .Nothing; h.finger = -1; menu(mut f, mut h, mut d, h.x, h.y) }
+    on
+}
+/// When `tick` is due though nothing moves, or 0; and scroll bars that have shown long enough go.
+pub fn due(mut f: folio.front.Front, h: Hand, now: i64) -> i64 {
+    let out: i64 = if h.doing == .Waiting && h.finger >= 0 { h.since + REST } else { 0 }
+    for i in 0..f.halves.len() {
+        out = folio.front.soon(out, fade(mut f.halves[i].pane.here, now))
+        out = folio.front.soon(out, fade(mut f.halves[i].pane.inside, now))
+        for t in 0..f.halves[i].pane.trail.len() { out = folio.front.soon(out, fade(mut f.halves[i].pane.trail[t], now)) }
+    }
+    out
+}
+priv fn fade(mut c: folio.pane.Column, now: i64) -> i64 { if c.bar_until != 0 && !c.held && now >= c.bar_until { c.bar_until = 0 }; if c.held { 0 } else { c.bar_until } }
+
+// ---- the bar
+
+/// Begins to write a path.
+pub fn edit_path(mut f: folio.front.Front, d: folio.desk.Desk) {
+    let i = f.active
+    let folder = f.halves[i].pane.here.folder
+    f.halves[i].bar.due = 0
+    if folder.query.is_empty() && folder.narrow.is_empty() { f.halves[i].bar.search.put("") }
+    if f.halves[i].bar.on != .Path { let path = d.typed(f.halves[i].pane.path()); f.halves[i].bar.path.put(path); f.halves[i].bar.on = .Path }
+    f.halves[i].bar.path.select_all()
+    f.touch()
+}
+/// Looks for something here and below.
+pub fn search(mut f: folio.front.Front, mut d: folio.desk.Desk) {
+    let i = f.active
+    let narrow = f.halves[i].pane.here.folder.narrow.clone()
+    f.halves[i].bar.narrowing = false
+    f.halves[i].bar.on = .Search
+    f.touch()
+    if !narrow.is_empty() {
+        let q = std.text.trim(narrow).clone()
+        if !q.is_empty() { f.halves[i].bar.search.put(narrow); f.halves[i].pane.here.folder.set_query(q, d.now, mut d.cache); f.halves[i].pane.version += 1; return }
+        f.halves[i].pane.narrow("")
+        f.halves[i].bar.search.put("")
+    }
+    f.halves[i].bar.search.select_all()
+}
+/// A letter typed over the files narrows them, or goes on with what is searched for.
+priv fn narrow_by(mut f: folio.front.Front, d: folio.desk.Desk, text: str) {
+    let i = f.active
+    let folder = f.halves[i].pane.here.folder
+    if !folder.query.is_empty() || f.halves[i].bar.due != 0 {
+        f.halves[i].bar.search.put("${f.halves[i].bar.search.text}$text")
+        f.halves[i].bar.due = d.now + 150
+    } else {
+        let all = "${folder.narrow}$text"
+        f.halves[i].bar.narrowing = true
+        f.halves[i].bar.search.put(all)
+        f.halves[i].pane.narrow(all)
+    }
+    f.halves[i].bar.on = .Search
+    f.touch()
+}
+pub fn end_search(mut f: folio.front.Front, mut d: folio.desk.Desk) {
+    let i = f.active
+    f.halves[i].bar.due = 0
+    f.halves[i].bar.search.put("")
+    if !f.halves[i].pane.here.folder.query.is_empty() { f.halves[i].pane.here.folder.set_query("", d.now, mut d.cache) }
+    if !f.halves[i].pane.here.folder.narrow.is_empty() { f.halves[i].pane.narrow("") }
+    f.halves[i].bar.narrowing = false
+    to_files(mut f, mut d)
+}
+/// What was typed is looked for when no key came for a moment. Call it when the bar's `due` is.
+pub fn looked(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64) {
+    f.halves[i].bar.due = 0
+    f.halves[i].pane.here.folder.set_query(std.text.trim(f.halves[i].bar.search.text), d.now, mut d.cache)
+    f.halves[i].pane.version += 1
+}
+/// Another folder is shown: what narrowed the last one is over.
+pub fn moved_on(mut f: folio.front.Front, i: u64) {
+    let pending = f.halves[i].bar.due != 0
+    f.halves[i].bar.due = 0
+    if f.halves[i].bar.narrowing || pending { if f.halves[i].bar.on == .Search { f.halves[i].bar.on = .Nothing } }
+    f.halves[i].bar.narrowing = false
+    if f.halves[i].bar.on != .Search { f.halves[i].bar.search.put("") }
+}
+
+/// A key while a field over the files is written into. Answers whether it was meant for that.
+priv fn bar_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyboard.Stroke) -> bool needs { folio.sys.Sys } {
+    let i = f.active
+    let sym = folio.keys.plain(s.sym)
+    let path = f.halves[i].bar.on == .Path
+    f.touch()
+    if s.ctrl && !s.other && !s.shift && (sym == 'c' || sym == 'x') {
+        let part = if path { f.halves[i].bar.path.chosen() } else { f.halves[i].bar.search.chosen() }
+        if part.is_empty() { return true }
+        d.wants.push(.CopyText(part))
+        if sym == 'x' { type_text(mut f, mut d, "") }
+        return true
+    }
+    if s.ctrl && !s.other && !s.shift && sym == 'v' { d.wants.push(.PasteText); return true }
+    if path {
+        if sym == folio.keys.RETURN { let text = f.halves[i].bar.path.text.clone(); if go_typed(mut f, mut d, text) { to_files(mut f, mut d) }; return true }
+        if sym == folio.keys.ESCAPE { to_files(mut f, mut d); return true }
+        if sym == folio.keys.TAB { let text = d.complete(f.halves[i].bar.path.text, f.halves[i].pane.path()); f.halves[i].bar.path.put(text); return true }
+        return f.halves[i].bar.path.key(s) != .Nothing
+    }
+    if sym == folio.keys.ESCAPE { end_search(mut f, mut d); return true }
+    let narrowing = f.halves[i].bar.narrowing
+    if sym == folio.keys.RETURN && narrowing {
+        let folder = f.halves[i].pane.here.folder
+        if std.text.trim(folder.narrow).is_empty() { end_search(mut f, mut d); return true }
+        if folder.count() == 0 { return true }
+        let first = folder.path_of(0)
+        to_files(mut f, mut d)
+        f.halves[i].pane.open(mut d, first)
+        return true
+    }
+    if sym == folio.keys.RETURN || sym == folio.keys.DOWN {
+        f.halves[i].bar.due = 0
+        let text = std.text.trim(if narrowing { f.halves[i].pane.here.folder.narrow } else { f.halves[i].bar.search.text }).clone()
+        if text.is_empty() { end_search(mut f, mut d); return true }
+        if !narrowing { looked(mut f, mut d, i) }
+        to_files(mut f, mut d)
+        return true
+    }
+    if narrowing && s.text == '/' { if f.halves[i].pane.path() != folio.folder.RECENT { search(mut f, mut d) }; return true }
+    let did = f.halves[i].bar.search.key(s)
+    if did == .Changed { search_typed(mut f, d) }
+    did != .Nothing
+}
+priv fn search_typed(mut f: folio.front.Front, d: folio.desk.Desk) {
+    let i = f.active
+    if f.halves[i].bar.narrowing { let text = f.halves[i].bar.search.text.clone(); f.halves[i].pane.narrow(text) } else { f.halves[i].bar.due = d.now + 150 }
+}
+/// Text from the clipboard or an input method goes into the field that is written into.
+pub fn type_text(mut f: folio.front.Front, mut d: folio.desk.Desk, text: str) {
+    let i = f.active
+    match f.halves[i].bar.on {
+        .Path => f.halves[i].bar.path.insert(text),
+        .Search => { f.halves[i].bar.search.insert(text); search_typed(mut f, d) },
+        .Nothing => return,
+    }
+    f.touch()
+}
+pub fn compose(mut f: folio.front.Front, d: folio.desk.Desk, text: str, pending: str, before: u64, after: u64) {
+    let i = f.active
+    match f.halves[i].bar.on {
+        .Path => { let _ = f.halves[i].bar.path.compose(text, pending, before, after) },
+        .Search => if f.halves[i].bar.search.compose(text, pending, before, after) == .Changed { search_typed(mut f, d) },
+        .Nothing => return,
+    }
+    f.touch()
+}
+
+/// Goes to what was typed. False if there is no such place.
+priv fn go_typed(mut f: folio.front.Front, mut d: folio.desk.Desk, text: str) -> bool needs { folio.sys.Sys } {
+    let i = f.active
+    let t = std.text.trim(text).clone()
+    if t.contains("://") && !t.starts_with("file://") || t.starts_with("\\\\") {
+        let (address, why) = folio.mounter.server_address(t)
+        if !why.is_empty() { f.halves[i].pane.say(why); return false }
+        if !address.is_empty() { d.wants.push(.Do(number(f), .Mount(address))); return true }
+    }
+    if folio.folder.is_view(t) { f.halves[i].pane.navigate(mut d, t); return f.halves[i].pane.message.is_empty() }
+    let to = folio.text.clean(d.expand(t, f.halves[i].pane.path()))
+    if folio.sys.is_dir(to) { f.halves[i].pane.navigate(mut d, to); return true }
+    if folio.sys.exists(to) { f.halves[i].pane.show(mut d, to); return true }
+    f.halves[i].pane.say(folio.words.said("%1 doesn't exist.", [t]))
+    false
+}
+
+// ---- keys
+
+/// What is selected, or else what the cursor is on.
+pub fn chosen(f: folio.front.Front) -> Vec<str> {
+    let folder = f.halves[f.active].pane.here.folder
+    if folder.selected > 0 { return folder.selection() }
+    let one = folder.current()
+    if one.is_empty() { [] } else { [one] }
+}
+
+/// Works a key.
+pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, repeated: bool) needs { folio.sys.Sys } {
+    if h.doing == .Nothing {
+        if !f.keyboard { f.keyboard = true; h.anchor = .Some((h.x, h.y)); f.touch() }
+    }
+    h.path = ""
+    let i = f.active
+    let sym = folio.keys.plain(s.sym)
+    let typing = f.halves[i].bar.on != .Nothing
+    if typing { if bar_key(mut f, mut d, s) { return } }
+    let me = number(f)
+    let bare = !s.ctrl && !s.other && !s.logo
+
+    // Keys for the whole window.
+    if !typing && s.text == '?' && !s.ctrl && !s.other { d.wants.push(.Do(me, .Help)); return }
+    if s.ctrl && s.other && sym == 'n' && !typing { d.wants.push(.Do(me, .Split)); return }
+    if s.ctrl && !s.other && sym == 'w' && f.halves.len() > 1 { d.wants.push(.Do(me, .Unsplit)); return }
+    if !typing && !s.ctrl && !s.other && (sym == folio.keys.TAB || sym == folio.keys.BACKTAB) { move_keyboard(mut f, mut d, if s.shift || sym == folio.keys.BACKTAB { 0 - 1 } else { 1 }); return }
+
+    // Keys for the pane, whatever has the keyboard.
+    if s.ctrl && !s.other {
+        match sym {
+            'l' if !s.shift => { edit_path(mut f, d); return },
+            '1' => { set_mode(mut f, mut d, .Columns); return },
+            '2' => { set_mode(mut f, mut d, .List); return },
+            '3' => { set_mode(mut f, mut d, .Grid); return },
+            '=' | '+' | 0xffab => { zoom(mut f, mut d, 1); return },
+            '-' | 0xffad => { zoom(mut f, mut d, 0 - 1); return },
+            '0' => { zoom(mut f, mut d, 0); return },
+            'h' if !s.shift => { let on = !f.halves[i].pane.here.folder.hidden; f.halves[i].pane.set_hidden(mut d, on); f.touch(); return },
+            's' => { step_sort(mut f, mut d, if s.shift { 0 - 1 } else { 1 }); return },
+            'p' if !s.shift => { if !folio.folder.is_plugin_view(f.halves[i].pane.path()) { d.wants.push(.Do(me, .Pin(pinned(f)))) }; return },
+            _ => {},
+        }
+    }
+    if s.ctrl && s.other && sym == 's' {
+        let on = !d.settings.folders_first()
+        d.settings.set("General", "foldersFirst", if on { "true" } else { "false" })
+        for n in 0..f.halves.len() { f.halves[n].pane.resort(mut d) }
+        say_order(mut f, d, .Folder, if on { "Folders first" } else { "Folders mixed in" })
+        return
+    }
+    if s.other && !s.ctrl {
+        match sym {
+            'd' => { edit_path(mut f, d); return },
+            folio.keys.LEFT => { f.halves[i].pane.back(mut d); return },
+            folio.keys.RIGHT => { f.halves[i].pane.forward(mut d); return },
+            folio.keys.HOME => { let home = d.home.clone(); f.halves[i].pane.navigate(mut d, home); return },
+            _ => {},
+        }
+    }
+    if sym == folio.keys.XF_BACK { f.halves[i].pane.back(mut d); return }
+    if sym == folio.keys.XF_FORWARD { f.halves[i].pane.forward(mut d); return }
+    if sym == folio.keys.F5 && bare || sym == folio.keys.XF_REFRESH { f.halves[i].pane.here.folder.reload(d.now); d.wants.push(.Do(me, .Refresh)); return }
+    if typing { return }
+
+    if s.ctrl && !s.other {
+        match sym {
+            'z' => { d.wants.push(.Do(me, if s.shift { .Redo } else { .Undo })); return },
+            'y' if !s.shift => { d.wants.push(.Do(me, .Redo)); return },
+            'n' if !s.shift => { let path = f.halves[i].pane.path(); d.wants.push(.Window(if folio.folder.is_view(path) { d.home.clone() } else { path })); return },
+            _ => {},
+        }
+    }
+    if bare && s.text == '/' && f.halves[i].pane.path() != folio.folder.RECENT { f.focus = .Files; search(mut f, mut d); return }
+    match f.focus {
+        .Side => side_key(mut f, mut d, s, sym),
+        .Files => files_key(mut f, mut d, s, sym),
+        _ => {},
+    }
+}
+
+/// What Ctrl+P pins: the folder that is selected, or the one shown.
+priv fn pinned(f: folio.front.Front) -> str {
+    let folder = f.halves[f.active].pane.here.folder
+    if folder.cursor >= 0 && folder.cursor.to_u64() < folder.count() && folder.is_dir(folder.cursor.to_u64()) { folder.current() } else { folder.path.clone() }
+}
+pub fn step_sort(mut f: folio.front.Front, mut d: folio.desk.Desk, by: i64) needs { folio.sys.Sys } {
+    let now = f.halves[f.active].pane.here.folder.sort
+    let at: i64 = 0
+    for i in 0..folio.listing.SORTS.len() { if folio.listing.SORTS[i].1 == now { at = i.to_i64() } }
+    let next = folio.listing.SORTS[(at + by).rem_floor(folio.listing.SORTS.len().to_i64()).to_u64()].1
+    f.halves[f.active].pane.set_sort(mut d, next)
+    for i in 0..f.halves.len() { if i != f.active { f.halves[i].pane.resort(mut d) } }
+    say_order(mut f, d, folio.front.sort_icon(next), order_tip(next))
+}
+pub fn order_tip(s: folio.listing.Sort) -> str { match s { .Name => "Sorted by name", .Kind => "Sorted by kind", .Newest => "Newest first", .Oldest => "Oldest first", .Size => "Biggest first" } }
+priv fn say_order(mut f: folio.front.Front, d: folio.desk.Desk, icon: folio.icon.Icon, key: str) { f.halves[f.active].said = .Some((icon, folio.words.said(key))); f.halves[f.active].said_at = d.now; f.touch() }
+
+/// Tab moves the keyboard from the sidebar over the panes, and round again.
+priv fn move_keyboard(mut f: folio.front.Front, mut d: folio.desk.Desk, step: i64) {
+    let n = f.halves.len().to_i64() + 1
+    let here = if f.focus == .Side { 0 } else { f.active.to_i64() + 1 }
+    let next = (here + step).rem_floor(n)
+    if next == 0 { let row = f.side.active(f.halves[f.active].pane.path()); f.side.cursor = std.num.max(row, 0); f.focus = .Side; f.touch() }
+    else { activate(mut f, (next - 1).to_u64()); to_files(mut f, mut d) }
+}
+
+priv fn side_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, sym: u32) needs { folio.sys.Sys } {
+    let at = f.side.cursor
+    let view = f.view_of_side
+    let some = at >= 0 && at.to_u64() < f.side.rows.len()
+    if some && (sym == folio.keys.RETURN && s.other || sym == folio.keys.MENU || sym == folio.keys.F10 && s.shift) {
+        let (x, y) = f.side_spot(at.to_u64())
+        d.wants.push(.Do(number(f), .SideMenu { row: at.to_u64(), x, y, shift: s.shift && sym == folio.keys.F10 }))
+        return
+    }
+    match sym {
+        folio.keys.UP => f.side.go(at - 1, view),
+        folio.keys.DOWN => f.side.go(at + 1, view),
+        folio.keys.RETURN => if some { side_open(mut f, mut d, at.to_u64()) },
+        folio.keys.RIGHT if !f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()) },
+        folio.keys.LEFT if f.is_mirrored() => if some { side_open(mut f, mut d, at.to_u64()) },
+        folio.keys.ESCAPE => to_files(mut f, mut d),
+        folio.keys.DELETE => if some { let r = f.side.rows[at.to_u64()].clone(); if r.sort == .Pin { d.wants.push(.Do(number(f), .Unpin(r.path.clone()))) } else if r.forgettable { d.wants.push(.Do(number(f), .Forget { plugin: r.plugin.clone(), id: r.id.clone() })) } },
+        _ => {},
+    }
+    f.touch()
+}
+
+priv fn files_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, sym: u32) needs { folio.sys.Sys } {
+    let i = f.active
+    let me = number(f)
+    let folder = f.halves[i].pane.here.folder
+    let path = f.halves[i].pane.path()
+    let view = folio.folder.is_plugin_view(path)
+    let trash = path == d.trash || path.starts_with("${d.trash}/")
+    let current = folder.current()
+    let bare = !s.ctrl && !s.other && !s.logo
+    if s.ctrl && !s.other && !s.logo {
+        match sym {
+            'a' if !s.shift => { f.halves[i].pane.here.folder.select_all(); f.halves[i].pane.version += 1; return },
+            'c' if !view => { d.wants.push(.Do(me, if s.shift { let some = chosen(f); .CopyPaths(if some.is_empty() { [path] } else { some }) } else { .Copy(chosen(f)) })); return },
+            'x' if !view && !s.shift => { d.wants.push(.Do(me, .Cut(chosen(f)))); return },
+            'v' if !view && !s.shift => { d.wants.push(.Do(me, .Paste(path))); return },
+            'd' if s.shift && !view && !trash => { if !current.is_empty() { d.wants.push(.Do(me, .Duplicate(current))) }; return },
+            'n' if s.shift && !view && !trash => { d.wants.push(.Do(me, .AskFolder(path))); return },
+            _ => {},
+        }
+    }
+    if sym == folio.keys.RETURN && s.other && !s.ctrl || sym == folio.keys.MENU || sym == folio.keys.F10 && s.shift {
+        let (x, y) = f.cursor_spot()
+        d.wants.push(.Do(me, .Menu { path: current, folder: path, x, y, shift: sym == folio.keys.F10 }))
+        return
+    }
+    if sym == folio.keys.UP && s.other && !s.ctrl { f.halves[i].pane.up(mut d); return }
+    if sym == folio.keys.ESCAPE {
+        if s.shift { d.wants.push(.Do(me, .ClearQueue)); return }
+        if f.halves[i].busy.files { d.wants.push(.Do(me, .Cancel)) }
+        else if !f.halves[i].pane.message.is_empty() { f.halves[i].pane.say(folio.words.nothing()) }
+        else if folder.selected > 1 { f.halves[i].pane.here.folder.select_only(folder.cursor); f.halves[i].pane.version += 1 }
+        else if !folder.query.is_empty() || !folder.narrow.is_empty() { end_search(mut f, mut d) }
+        else if f.chooser { d.wants.push(.Do(me, .Cancel)) }
+        return
+    }
+    if !view && bare {
+        if sym == ' ' && !s.shift { d.wants.push(.Do(me, .Preview(current))); return }
+        if sym == folio.keys.DELETE {
+            let some = chosen(f)
+            if !some.is_empty() { d.wants.push(.Do(me, if s.shift || trash { .AskDelete(some) } else { .Trash(some) })) }
+            return
+        }
+        if sym == folio.keys.F2 && !trash { if !current.is_empty() { d.wants.push(.Do(me, .AskRename(current))) }; return }
+    }
+    if bare && !s.shift {
+        if sym == folio.keys.RETURN { if !current.is_empty() { f.halves[i].pane.open(mut d, current) }; return }
+        if sym == folio.keys.BACKSPACE { f.halves[i].pane.up(mut d); return }
+    }
+    if move_cursor(mut f, mut d, s, sym) { return }
+    if bare && is_letter(s.text) { narrow_by(mut f, d, std.text.from_scalar(s.text)) }
+}
+/// Letters and digits, of any script.
+priv fn is_letter(c: u32) -> bool {
+    if c < 128 { return c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+    // Beyond ASCII what is typed is a letter, but for signs and spaces.
+    c >= 0xc0 && c != 0xd7 && c != 0xf7 && !(c >= 0x2000 && c < 0x2c00) && !(c >= 0x3000 && c < 0x3005) && !(c >= 0xe000 && c < 0xf900) && !(c >= 0x1f000 && c < 0x20000)
+}
+
+/// Moves the cursor among the files, and what is selected with it.
+priv fn move_cursor(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, sym: u32) -> bool needs { folio.sys.Sys } {
+    let i = f.active
+    if s.other || s.logo { return false }
+    let g = f.halves[i].pane.grid
+    let grid = f.halves[i].pane.mode == .Grid
+    let n = f.halves[i].pane.here.folder.count().to_i64()
+    let at = f.halves[i].pane.here.folder.cursor
+    if sym == ' ' && s.ctrl && !s.shift { if at >= 0 { f.halves[i].pane.here.folder.toggle(at); f.halves[i].pane.here.folder.anchor = at; f.halves[i].pane.version += 1 }; return true }
+    if !s.ctrl && (sym == folio.keys.HOME || sym == folio.keys.END || sym == folio.keys.PAGE_UP || sym == folio.keys.PAGE_DOWN) {
+        if n == 0 { return true }
+        let page = std.num.max((f.halves[i].pane.here.box.h / g.high).floor().to_i64() - 1, 1) * g.columns
+        let from = std.num.max(at, 0)
+        let to = match sym { folio.keys.HOME => 0, folio.keys.END => n - 1, folio.keys.PAGE_UP => std.num.max(from - page, 0), _ => std.num.min(from + page, n - 1) }
+        if s.shift { f.halves[i].pane.here.folder.extend(to); f.halves[i].pane.moved() } else { f.halves[i].pane.select(to, false) }
+        return true
+    }
+    let ahead: i64 = if f.is_mirrored() { -1 } else { 1 }
+    if !grid && !s.ctrl && !s.shift && (sym == folio.keys.LEFT || sym == folio.keys.RIGHT) {
+        if (sym == folio.keys.RIGHT) == (ahead > 0) { f.halves[i].pane.deeper(mut d) } else { f.halves[i].pane.shallower(mut d) }
+        f.touch()
+        return true
+    }
+    let step: i64 = match sym {
+        folio.keys.UP => 0 - g.columns,
+        folio.keys.DOWN => g.columns,
+        folio.keys.LEFT if grid => 0 - ahead,
+        folio.keys.RIGHT if grid => ahead,
+        _ => return false,
+    }
+    if n == 0 { return true }
+    if grid && at < 0 && sym == folio.keys.DOWN { f.halves[i].pane.select(0, false); return true }
+    // Down from the last full line goes to the last file, as it does in the original.
+    if f.halves[i].pane.here.folder.step(step, if s.ctrl { .Alone } else if s.shift { .Extend } else { .Select }) { f.halves[i].pane.moved() }
+    true
+}

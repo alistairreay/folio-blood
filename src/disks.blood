@@ -1,0 +1,768 @@
+/// Disks as UDisks2 knows them, and the few changes Folio makes to them. Every change goes through
+/// UDisks, so polkit decides who may make it and what is in use is refused. All of it waits for
+/// answers, so it is for threads at work; `ask` is how UDisks is asked, which tests put a stand-in for.
+namespace folio.disks
+
+priv const SERVICE: str = "org.freedesktop.UDisks2"
+/// As long as someone may take to type a password.
+priv const HOUR: i64 = 3_600_000
+
+/// A file system on a disk (a partition, the whole disk, or an encrypted volume that is unlocked),
+/// mounted or not.
+@derive(Eq)
+pub struct Volume {
+    pub block: str = "",
+    pub device: str = "",
+    pub kind: str = "",
+    pub label: str = "",
+    pub uuid: str = "",
+    pub mounts: Vec<str> = [],
+    /// Not to be shown: a recovery partition, or one the system mounts for itself.
+    pub ignored: bool = false,
+    /// The encrypted volume it was unlocked from.
+    pub backing: str = "",
+}
+
+/// A whole disk, with what is on it gathered from its partitions and what is unlocked on them.
+@derive(Eq)
+pub struct Disk {
+    /// UDisks' objects: the disk as a block device, and its drive.
+    pub block: str = "",
+    pub drive: str = "",
+    pub device: str = "",
+    /// Who it is, not only where: its object, its drive's id (maker, model and serial number), its
+    /// size, when it was put in and what is on it. A stick pulled out and another put in takes the
+    /// same object, and a card swapped in a reader the same drive, so a disk picked in a menu is only
+    /// changed while this still matches.
+    pub identity: str = "",
+    pub vendor: str = "",
+    pub model: str = "",
+    pub label: str = "",
+    pub size: i64 = 0,
+    pub bus: str = "",
+    pub removable: bool = false,
+    pub powers_off: bool = false,
+    pub ejectable: bool = false,
+    pub read_only: bool = false,
+    pub optical: bool = false,
+    /// UDisks' own guess that it belongs to the computer rather than being plugged into it.
+    pub system: bool = false,
+    pub ignored: bool = false,
+    /// Part of it makes up another device (a volume group, an array) or is swap in use. What is
+    /// mounted from those can't be followed back here, so it may hold the system without saying so.
+    pub in_use: bool = false,
+    pub volumes: Vec<Volume> = [],
+    /// Where anything on it is mounted, and the file systems mounted there, which have to let go
+    /// before the disk can be written.
+    pub mounts: Vec<str> = [],
+    pub filesystems: Vec<str> = [],
+    /// Encrypted volumes that are unlocked, which hold it until they are locked again.
+    pub unlocked: Vec<str> = [],
+    pub partitions: Vec<str> = [],
+}
+
+// ---- what UDisks lists
+
+/// One of UDisks' objects. A property is found as "Drive.Size".
+pub struct Thing { pub path: str, pub has: Vec<str> = [], pub is: Map<str, folio.bus.Value> = Map.new() }
+pub fn Thing.text(t: Thing, name: str) -> str { if t.is.get_view(name) is .Some(v) { v.text() } else { "" } }
+pub fn Thing.number(t: Thing, name: str) -> f64 { if t.is.get_view(name) is .Some(v) { v.number() } else { 0.0 } }
+pub fn Thing.flag(t: Thing, name: str) -> bool { t.number(name) != 0.0 }
+pub fn Thing.texts(t: Thing, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.is.get_view(name) is .Some(v) { for one in v.list() { out.push(one.text()) } }
+    out
+}
+/// An object another one names, or nothing: "/" stands for none.
+priv fn Thing.link(t: Thing, name: str) -> str { let v = t.text(name); if v == "/" { "" } else { v } }
+
+/// The answer to GetManagedObjects, in the order of the paths.
+pub fn things(d: [u8]) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    let at: u64 = 0
+    let end = folio.bus.items(d, mut at, 8)
+    while at < end {
+        at = (at + 7) / 8 * 8
+        let t = Thing { path: folio.bus.text(d, mut at) }
+        let faces = folio.bus.items(d, mut at, 8)
+        while at < faces {
+            at = (at + 7) / 8 * 8
+            let face = folio.text.after(folio.bus.text(d, mut at), "$SERVICE.")
+            if !face.is_empty() { t.has.push(face.clone()) }
+            folio.bus.each(d, mut at, { name, v => if !face.is_empty() { t.is.insert("$face.$name", v.clone()) } })
+        }
+        if !t.has.is_empty() { out.push(move t) }
+    }
+    out.sort_by_key { t => t.path.clone() }
+    out
+}
+
+priv fn thing(all: [Thing], path: str) -> Thing {
+    for t in all { if t.path == path { return t.clone() } }
+    Thing { path: path.clone() }
+}
+
+/// The whole disk a block device is part of: from a partition to its table, and from an unlocked
+/// volume to the encrypted device, down to a disk.
+priv fn whole(all: [Thing], path: str) -> str {
+    let path = path.clone()
+    for _ in 0..8 {
+        let t = thing(all, path)
+        let next = t.link("Partition.Table")
+        if next.is_empty() { next = t.link("Block.CryptoBackingDevice") }
+        if next.is_empty() { break }
+        path = next
+    }
+    path
+}
+
+/// Whether the system's own table of mounts has a place for it where the system lives.
+priv fn configured(t: Thing) -> bool {
+    let .Some(v) = t.is.get_view("Block.Configuration") else { return false }
+    for entry in v.list() {
+        let parts = entry.list()
+        if parts.len() < 2 || parts[0].text() != "fstab" { continue }
+        for pair in parts[1].list() {
+            let named = pair.list()
+            if named.len() == 2 && named[0].text() == "dir" && !named[1].text().is_empty() && is_system(folio.text.clean(named[1].text())) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a file system is one UDisks or the system wants left alone, itself or for what it is
+/// unlocked from.
+priv fn left_alone(all: [Thing], t: Thing, mounted: bool) -> bool {
+    let t = t.clone()
+    for _ in 0..9 {
+        if t.flag("Block.HintIgnore") || !mounted && configured(t) { return true }
+        let next = t.link("Block.CryptoBackingDevice")
+        if next.is_empty() { break }
+        t = thing(all, next)
+    }
+    false
+}
+
+/// The disks among the objects, in the order of their devices.
+pub fn parse(all: [Thing]) -> Vec<Disk> {
+    let out: Vec<Disk> = []
+    for t in all {
+        let drive = t.link("Block.Drive")
+        if drive.is_empty() || t.has.contains("Partition") || t.has.contains("Loop") || t.number("Block.Size") <= 0.0 { continue }
+        let about = thing(all, drive)
+        let optical = about.flag("Drive.Optical")
+        for m in about.texts("Drive.MediaCompatibility") { if m.starts_with("optical") { optical = true } }
+        out.push(Disk {
+            block: t.path.clone(), device: t.text("Block.Device"),
+            identity: "${t.path}\n${about.text("Drive.Id")}\n${t.number("Block.Size").to_i64()}\n${about.number("Drive.TimeMediaDetected").to_i64()}",
+            vendor: std.text.trim(about.text("Drive.Vendor")), model: std.text.trim(about.text("Drive.Model")),
+            size: t.number("Block.Size").to_i64(), bus: about.text("Drive.ConnectionBus"),
+            removable: about.flag("Drive.Removable") || about.flag("Drive.MediaRemovable"),
+            powers_off: about.flag("Drive.CanPowerOff"), ejectable: about.flag("Drive.Ejectable"),
+            read_only: t.flag("Block.ReadOnly"), system: t.flag("Block.HintSystem"), ignored: t.flag("Block.HintIgnore"),
+            optical, drive,
+        })
+    }
+    for t in all {
+        let of = whole(all, t.path)
+        for d in mut out { if d.block == of { d.gather(all, t) } }
+    }
+    out.sort_by_key { d => d.device.clone() }
+    out
+}
+
+/// Adds what one of its block devices says about a disk.
+priv fn Disk.gather(mut d: Disk, all: [Thing], t: Thing) {
+    if t.has.contains("Partition") { d.partitions.push(t.path.clone()) }
+    // What is unlocked comes and goes with its key, so it is no part of which disk this is.
+    let backing = t.link("Block.CryptoBackingDevice")
+    if backing.is_empty() { d.identity.push("\n${t.text("Block.IdUUID")}") } else { d.unlocked.push(backing.clone()) }
+    let usage = t.text("Block.IdUsage")
+    // Members of volume groups and arrays are "raid" to UDisks.
+    if usage == "raid" || t.flag("Swapspace.Active") { d.in_use = true }
+    if d.label.is_empty() && usage == "filesystem" { d.label = t.text("Block.IdLabel") }
+    if !t.has.contains("Filesystem") { return }
+    let mounts = t.texts("Filesystem.MountPoints")
+    let sized = !t.is.contains("Block.Size") || t.number("Block.Size") > 0.0
+    if mounts.is_empty() && !(sized && !t.has.contains("PartitionTable") && (usage.is_empty() || usage == "filesystem")) { return }
+    if !mounts.is_empty() {
+        d.mounts.append_cloned(mounts)
+        d.filesystems.push(t.path.clone())
+    }
+    d.volumes.push(Volume {
+        block: t.path.clone(), device: t.text("Block.Device"), kind: t.text("Block.IdType"), label: t.text("Block.IdLabel"),
+        uuid: t.text("Block.IdUUID"), ignored: left_alone(all, t, !mounts.is_empty()), mounts, backing,
+    })
+}
+
+// ---- what may be done to a disk
+
+/// Where the system itself lives: a drive mounted there is the computer, not something plugged in.
+pub fn is_system(root: str) -> bool {
+    if root == "/" || root.starts_with("/.") { return true }
+    for r in ["/boot", "/efi", "/home", "/var", "/usr", "/opt", "/srv", "/root", "/tmp", "/nix", "/snap", "/swap"] { if folio.text.inside(root, r) { return true } }
+    false
+}
+pub fn Volume.holds_system(v: Volume) -> bool { for m in v.mounts { if is_system(folio.text.clean(m)) { return true } }; false }
+pub fn Disk.holds_system(d: Disk) -> bool { if d.in_use { return true }; for m in d.mounts { if is_system(m) { return true } }; false }
+
+@derive(Copy, Eq)
+pub enum Fit { Unfit, TooSmall, Fits }
+
+/// Whether a disk may be erased, to format it or to burn an image of that size onto it: only one that
+/// is plugged into the computer rather than part of it, can be written, isn't the system's and is
+/// big enough.
+pub fn Disk.fit(d: Disk, bytes: i64 = 0) -> Fit {
+    if d.holds_system() || d.system || d.read_only || d.optical || d.size <= 0 { return .Unfit }
+    if !d.removable && d.bus != "usb" && d.bus != "sdio" && !d.powers_off { return .Unfit }
+    if d.size < bytes { .TooSmall } else { .Fits }
+}
+
+/// Whether a file lies on the disk: burning it there would erase it while it is read.
+pub fn Disk.holds(d: Disk, path: str) -> bool needs { folio.sys.Sys } {
+    let real = folio.sys.real_path(path)
+    for m in d.mounts { if folio.text.inside(path, folio.text.trim_slash(m)) || folio.text.inside(real, folio.text.trim_slash(m)) { return true } }
+    false
+}
+
+/// Tells two file systems apart that take the same object after each other: one encrypted partition
+/// locked and another unlocked.
+pub fn Volume.key(v: Volume) -> str { if v.backing.is_empty() && v.uuid.is_empty() { "" } else { "${v.backing}\n${v.uuid}" } }
+
+/// How a person knows the disk: by its maker and model, or its label.
+pub fn Disk.name(d: Disk) -> str {
+    // Card readers and cheap sticks have something meaningless for their maker.
+    let generic = match std.text.lower(d.vendor) { "usb" | "generic" | "ata" | "mass" | "mass storage" | "linux" => true, _ => false }
+    let vendor = if generic || std.text.lower(d.model).starts_with(std.text.lower(d.vendor)) { "" } else { d.vendor.clone() }
+    let made = std.text.trim("$vendor ${d.model}")
+    if !made.is_empty() { made } else if !d.label.is_empty() { d.label.clone() } else { folio.text.name_of(d.device) }
+}
+/// Whole units, as drives are sold, but a tenth below ten of them.
+pub fn size(bytes: i64) -> str {
+    let v = bytes.to_f64()
+    let unit: u64 = 0
+    while v >= 1000.0 && unit < 6 { v /= 1000.0; unit += 1 }
+    let names: [str; 7] = ["bytes", "kB", "MB", "GB", "TB", "PB", "EB"]
+    "${std.text.fmt_f64_fixed(v, if v < 9.95 && unit > 0 { 1 } else { 0 })} ${names[unit]}"
+}
+/// "SanDisk Ultra · 32 GB".
+pub fn Disk.title(d: Disk, w: folio.words.Words) -> str { w.say(folio.words.said("%1 · %2", [d.name(), w.digits(size(d.size))])) }
+
+// ---- what a drive can be formatted as
+
+pub struct Kind {
+    /// UDisks' name for it, a person's, what it is good for, how long a name it keeps, and what a
+    /// partition of it is called in the table.
+    pub id: str, pub name: str, pub detail: str, pub most: u64, partition: str,
+}
+
+/// In the order they are offered. exFAT works everywhere and holds anything; FAT32 is for old devices
+/// that know nothing newer; ext4 for drives only Linux will use.
+pub fn kinds() -> Vec<Kind> {
+    let basic = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"
+    [
+        Kind { id: "exfat", name: "exFAT", detail: "Works with Mac, Windows and Linux, and holds big files.", most: 11, partition: basic.clone() },
+        Kind { id: "vfat", name: "FAT32", detail: "Works almost anywhere, old cameras and car stereos too, but no file can be over 4 GB.", most: 11, partition: basic },
+        Kind { id: "ext4", name: "ext4", detail: "For Linux only, keeping Linux's permissions.", most: 16, partition: "0fc63daf-8483-4772-8e79-3d69d8477de4" },
+    ]
+}
+pub fn kind(id: str) -> Option<Kind> { for k in move kinds() { if k.id == id { return .Some(k) } }; .None }
+
+/// Why a drive can't have this name, or nothing. Looked at before anything is erased, because UDisks
+/// only looks once it is.
+pub fn Kind.refuses(k: Kind, label: str) -> folio.words.Said {
+    let long: u64 = 0
+    for c in std.text.chars(label) { long += if c > 0xffff { 2 } else { 1 } }
+    // ext4 counts bytes, the others what Windows counts.
+    if (if k.id == "ext4" { label.len() } else { long }) > k.most { return folio.words.said("%1 keeps at most %2 characters of a drive's name.", [k.name.clone(), "${k.most}"]) }
+    if k.id != "vfat" { return folio.words.nothing() }
+    // FAT keeps plain ASCII, without what DOS kept for paths.
+    for c in std.text.chars(label) {
+        let one = std.text.from_scalar(c)
+        if c < 32 || c > 126 || "\"*/:<>?\\|".contains(one) { return folio.words.said("FAT32 can't have %1 in a drive's name.", [one]) }
+    }
+    folio.words.nothing()
+}
+
+// ---- asking UDisks
+
+/// One question to UDisks. Most changes take only options, and get none.
+pub struct Call { pub path: str, pub interface: str, pub member: str, pub signature: str, pub body: folio.bus.Body, pub ms: i64 = HOUR }
+
+/// Asks the real one. A password may be asked for.
+pub fn call(mut b: folio.bus.Bus, c: Call) -> folio.bus.Message needs { folio.sys.Sys } {
+    if b.fd < 0 { return folio.bus.Message { kind: folio.bus.ERROR, flags: 0, serial: 0, error: "org.freedesktop.DBus.Error.ServiceUnknown" } }
+    b.ask(SERVICE, c.path, c.interface, c.member, c.signature, c.body, c.ms, folio.bus.MAY_ASK)
+}
+
+/// Adds one option after another.
+priv fn options(mut o: folio.bus.Body, list: [(str, str)]) {
+    let at = o.open(8)
+    for (name, v) in list {
+        o.align(8)
+        o.text(name)
+        if v == "true" { o.variant("b"); o.flag(true) } else { o.variant("s"); o.text(v) }
+    }
+    o.close(at)
+}
+
+/// A change with nothing to say but what: `Filesystem.Unmount`, `Block.Format("empty")`.
+priv fn change(path: str, interface: str, member: str, what: str = "") -> Call {
+    let o = folio.bus.Body.new()
+    if !what.is_empty() { o.text(what) }
+    options(mut o, [])
+    Call { path: path.clone(), interface: "$SERVICE.$interface", member: member.clone(), signature: if what.is_empty() { "a{sv}" } else { "sa{sv}" }, body: o }
+}
+
+/// Why a call failed, as something a person can act on, or in UDisks' own words. Nothing when it
+/// didn't.
+priv fn failure(m: folio.bus.Message) -> folio.words.Said {
+    if m.kind != folio.bus.ERROR { return folio.words.nothing() }
+    if m.error.starts_with("$SERVICE.Error.NotAuthorized") { return folio.words.said("Permission was refused.") }
+    match m.error {
+        "org.freedesktop.UDisks2.Error.DeviceBusy" => folio.words.said("Something is still using it."),
+        "org.freedesktop.DBus.Error.UnknownObject" | "org.freedesktop.DBus.Error.UnknownMethod" => folio.words.said("The drive is gone."),
+        "org.freedesktop.DBus.Error.ServiceUnknown" => folio.words.said("Drives can't be changed without udisks2."),
+        e => folio.words.verbatim(if m.first().is_empty() { e.clone() } else { m.first() }),
+    }
+}
+
+priv fn changed() -> folio.words.Said { folio.words.said("The drive was changed or removed.") }
+
+pub fn list(ask: (Call) -> folio.bus.Message) -> Vec<Disk> {
+    let m = ask(Call { path: "/org/freedesktop/UDisks2", interface: "org.freedesktop.DBus.ObjectManager", member: "GetManagedObjects", signature: "", body: folio.bus.Body.new(), ms: 5000 })
+    if m.kind == folio.bus.ANSWER { parse(things(m.body)) } else { [] }
+}
+
+/// The disk that is now listed as this one, if it is still there and still the same.
+pub fn find(ask: (Call) -> folio.bus.Message, identity: str) -> Option<Disk> {
+    for d in move list(ask) { if d.identity == identity { return .Some(d) } }
+    .None
+}
+
+/// Whether this computer has what it takes to make one: mkfs.exfat, mkfs.fat and so on.
+pub fn can_make(ask: (Call) -> folio.bus.Message, kind: str) -> bool {
+    let o = folio.bus.Body.new()
+    o.text(kind)
+    let m = ask(Call { path: "/org/freedesktop/UDisks2/Manager", interface: "$SERVICE.Manager", member: "CanFormat", signature: "s", body: o, ms: 5000 })
+    let at: u64 = 0
+    m.kind == folio.bus.ANSWER && folio.bus.number(m.body, mut at) != 0
+}
+
+priv fn unmount(ask: (Call) -> folio.bus.Message, filesystem: str) -> folio.words.Said {
+    let m = ask(change(filesystem, "Filesystem", "Unmount"))
+    // Unmounted in the meantime is what was wanted.
+    if m.error == "org.freedesktop.UDisks2.Error.NotMounted" { folio.words.nothing() } else { failure(m) }
+}
+
+/// Lets a disk go for good, so that it is safe to pull out. Optical drives open their tray, even USB
+/// ones; others power off when they can, or else let their medium go.
+priv fn eject(ask: (Call) -> folio.bus.Message, d: Disk) -> folio.words.Said {
+    let off = d.powers_off && !(d.optical && d.ejectable)
+    if off || d.ejectable { failure(ask(change(d.drive, "Drive", if off { "PowerOff" } else { "Eject" }))) } else { folio.words.nothing() }
+}
+
+priv fn shortest(mounts: [str]) -> str {
+    let best = ""
+    for m in mounts { if best.is_empty() || m.len() < best.len() { best = m.clone() } }
+    if best.is_empty() { "" } else { folio.text.clean(best) }
+}
+
+/// Where a file system that may be mounted already is, going by its disk.
+priv fn volume_of(d: Disk, volume: str, key: str) -> Option<Volume> {
+    for v in d.volumes { if v.block == volume && (key.is_empty() || v.key() == key) { return .Some(v.clone()) } }
+    .None
+}
+
+/// Mounts a file system, if it still is the one that was picked. Answers where, or why not.
+pub fn mount(ask: (Call) -> folio.bus.Message, volume: str, identity: str, key: str) -> (str, folio.words.Said) {
+    let .Some(d) = find(ask, identity) else { return ("", changed()) }
+    let .Some(v) = volume_of(d, volume, key) else { return ("", changed()) }
+    if d.ignored || v.ignored { return ("", changed()) }
+    if !v.mounts.is_empty() { return (shortest(v.mounts), folio.words.nothing()) }
+    let m = ask(change(volume, "Filesystem", "Mount"))
+    // Mounted in the meantime, by something that mounts whatever is plugged in, is what was wanted.
+    if m.kind == folio.bus.ERROR && m.error != "org.freedesktop.UDisks2.Error.AlreadyMounted" { return ("", failure(m)) }
+    let root = if m.kind == folio.bus.ANSWER { m.first() } else { "" }
+    if !root.is_empty() { return (folio.text.clean(root), folio.words.nothing()) }
+    let .Some(d) = find(ask, identity) else { return ("", folio.words.nothing()) }
+    (if volume_of(d, volume, key) is .Some(v) { shortest(v.mounts) } else { "" }, folio.words.nothing())
+}
+
+/// The disk, if nothing of the system is on it.
+priv fn plain(ask: (Call) -> folio.bus.Message, identity: str) -> Option<Disk> {
+    let d = find(ask, identity)?
+    if d.holds_system() { .None } else { .Some(d) }
+}
+
+/// Unmounts everything on a drive and lets it go. Which drive it is, is looked at again before each
+/// step.
+pub fn release(ask: (Call) -> folio.bus.Message, identity: str) -> folio.words.Said {
+    let .Some(d) = plain(ask, identity) else { return changed() }
+    // What is mounted inside something else goes first.
+    let list: Vec<(i64, str)> = []
+    for v in d.volumes {
+        let longest: u64 = 0
+        for m in v.mounts { longest = std.num.max(longest, folio.text.clean(m).len()) }
+        if !v.mounts.is_empty() { list.push((0 - longest.to_i64(), v.block.clone())) }
+    }
+    list.sort_by_key { x => x.0 }
+    for (_, filesystem) in list {
+        let .Some(now) = plain(ask, identity) else { return changed() }
+        if !now.filesystems.contains(filesystem) { continue }
+        let error = unmount(ask, filesystem)
+        if !error.is_empty() { return error }
+    }
+    for volume in d.unlocked {
+        let .Some(now) = plain(ask, identity) else { return changed() }
+        if !now.unlocked.contains(volume) { continue }
+        let error = failure(ask(change(volume, "Encrypted", "Lock")))
+        if !error.is_empty() { return error }
+    }
+    let .Some(now) = plain(ask, identity) else { return changed() }
+    eject(ask, now)
+}
+
+/// Unmounts the one file system a row stands for: never one beside it, and never the system's.
+pub fn let_go(ask: (Call) -> folio.bus.Message, identity: str, filesystem: str, root: str) -> folio.words.Said {
+    let .Some(d) = find(ask, identity) else { return changed() }
+    for v in d.volumes {
+        if v.block != filesystem { continue }
+        let here = false
+        for m in v.mounts { if folio.text.clean(m) == root { here = true } }
+        if here { return if v.holds_system() { changed() } else { unmount(ask, v.block) } }
+    }
+    folio.words.nothing()
+}
+
+/// How formatting or burning went. `after` is a step that failed when the disk was written already:
+/// mounting what was made, or ejecting what was burned.
+pub struct Written { pub error: folio.words.Said = folio.words.nothing(), pub after: folio.words.Said = folio.words.nothing(), pub completed: bool = false }
+
+/// The disk, if it may be erased.
+priv fn fitting(ask: (Call) -> folio.bus.Message, identity: str) -> Option<Disk> {
+    let d = find(ask, identity)?
+    if d.fit() == .Fits { .Some(d) } else { .None }
+}
+
+/// Unmounts and locks everything on a disk before it is written.
+priv fn free(ask: (Call) -> folio.bus.Message, d: Disk) -> folio.words.Said {
+    for f in d.filesystems { let e = unmount(ask, f); if !e.is_empty() { return e } }
+    for v in d.unlocked { let e = failure(ask(change(v, "Encrypted", "Lock"))); if !e.is_empty() { return e } }
+    folio.words.nothing()
+}
+
+/// Erases a disk and makes one partition with a file system that fills it.
+pub fn format(ask: (Call) -> folio.bus.Message, identity: str, kind: Kind, label: str, job: folio.work.Job) -> Written needs { folio.sys.Sys } {
+    let out = Written {}
+    let .Some(d) = fitting(ask, identity) else { out.error = changed(); return out }
+    out.error = free(ask, d)
+    // Until here nothing is erased. Once UDisks is formatting, it can't be stopped.
+    if !out.error.is_empty() || job.stopped() { return out }
+    // Someone may have typed a password by now, and swapped the stick: another one takes the same object.
+    let .Some(d) = fitting(ask, identity) else { out.error = changed(); return out }
+    // What each partition was goes first: the new one starts where the first did, and would come up
+    // looking like its file system, for something to mount before UDisks could wipe it.
+    for p in d.partitions { out.error = failure(ask(change(p, "Block", "Format", "empty"))); if !out.error.is_empty() { return out } }
+    out.error = failure(ask(change(d.block, "Block", "Format", "gpt")))
+    if !out.error.is_empty() { return out }
+    let o = folio.bus.Body.new()
+    // From 1 MiB on; a size of 0 fills the rest of the disk.
+    o.long(1 << 20)
+    o.long(0)
+    o.text(kind.partition)
+    o.text("")
+    options(mut o, [])
+    o.text(kind.id)
+    // A file system of Linux keeps owners, and a new one is root's: whoever formats it couldn't put
+    // anything on it.
+    if kind.id == "ext4" { options(mut o, [("label", label.clone()), ("take-ownership", "true")]) } else { options(mut o, [("label", label.clone())]) }
+    let m = ask(Call { path: d.block.clone(), interface: "$SERVICE.PartitionTable", member: "CreatePartitionAndFormat", signature: "ttssa{sv}sa{sv}", body: o })
+    out.error = failure(m)
+    if !out.error.is_empty() { return out }
+    out.completed = true
+    // Mounted again, it is back in the sidebar, ready to be filled.
+    let at: u64 = 0
+    let made = ask(change(folio.bus.text(m.body, mut at), "Filesystem", "Mount"))
+    if made.error != "org.freedesktop.UDisks2.Error.AlreadyMounted" { out.after = failure(made) }
+    out
+}
+
+/// Writes an image over a whole disk, and lets the disk go once all of it is there.
+pub fn burn(ask: (Call) -> folio.bus.Message, identity: str, image: str, job: folio.work.Job) -> Written needs { folio.sys.Sys } {
+    let out = Written {}
+    let .Some(d) = fitting(ask, identity) else { out.error = changed(); return out }
+    if d.holds(image) { out.error = changed(); return out }
+    out.error = free(ask, d)
+    if !out.error.is_empty() || job.stopped() { return out }
+    // For this alone, and each write to the end, so that the progress shown is what is on the disk.
+    let o = folio.bus.Body.new()
+    o.text("w")
+    let at = o.open(8)
+    o.text("flags")
+    o.variant("i")
+    o.int(folio.sys.O_EXCL | folio.sys.O_CLOEXEC | 0o4010000)
+    o.close(at)
+    let m = ask(Call { path: d.block.clone(), interface: "$SERVICE.Block", member: "OpenDevice", signature: "sa{sv}", body: o })
+    out.error = failure(m)
+    if !out.error.is_empty() { return out }
+    if m.files.is_empty() { out.error = folio.words.said("The drive couldn't be opened."); return out }
+    // Opening it may have waited for a password, long enough to swap one stick for another.
+    out.error = if find(ask, identity).is_none() { changed() } else { write(image, m.files[0], job) }
+    for f in m.files { let _ = folio.sys.Sys.close(f) }
+    // A part of an image stays, to be burned again.
+    if out.error.is_empty() && !job.stopped() {
+        out.completed = true
+        out.after = eject(ask, d)
+    }
+    out
+}
+
+/// How much is read and written at a time.
+priv const CHUNK: u64 = 4 << 20
+
+/// Copies an image to an open device and counts its bytes in `job`. Answers why it failed.
+priv fn write(image: str, to: i32, job: folio.work.Job) -> folio.words.Said needs { folio.sys.Sys } {
+    let unread = folio.words.said("%1 couldn't be read.", [folio.text.name_of(image)])
+    let from = folio.sys.open(image)
+    if from < 0 { return unread }
+    let page = folio.sys.pages(CHUNK)
+    let out = if page == 0 { move unread } else { copy(from, to, page, job, move unread) }
+    if page != 0 { folio.sys.Sys.munmap(page, CHUNK) }
+    let _ = folio.sys.Sys.close(from)
+    out
+}
+
+/// An image is gigabytes that are read once. Kept in memory, it and its copy would push out what
+/// every other program has there and stall the desktop, so what is read is let go of right away, and
+/// what is written goes straight to the drive.
+priv fn copy(from: i32, to: i32, page: u64, job: folio.work.Job, move unread: folio.words.Said) -> folio.words.Said needs { folio.sys.Sys } {
+    folio.sys.advise(from, 0, 0, 2)
+    // Not for a pipe, where it means something else.
+    let piped = if folio.sys.stat("/proc/self/fd/$to") is .Some(s) { s.mode & 0o170000 == 0o010000 } else { true }
+    let direct = !piped && folio.sys.set_direct(to, true)
+    let done: i64 = 0
+    while !job.stopped() {
+        let n = folio.sys.Sys.read_page(from, page, CHUNK)
+        if n == -folio.sys.EINTR { continue }
+        if n < 0 { return unread }
+        if n == 0 { break }
+        folio.sys.advise(from, done, n, 4)
+        done += n
+        let at: i64 = 0
+        while at < n {
+            let w = folio.sys.Sys.write_page(to, page + at.to_u64(), (n - at).to_u64())
+            if w == -folio.sys.EINTR { continue }
+            // An image's last piece, short of a whole sector, goes the usual way.
+            if w == -folio.sys.EINVAL && direct { direct = false; if folio.sys.set_direct(to, false) { continue } }
+            // A device that takes nothing more is full, or gone.
+            if w <= 0 { return stopped(if w < 0 { w } else { folio.sys.ENOSPC }) }
+            at += w
+            let _ = job.add(w)
+        }
+    }
+    let r = folio.sys.fsync(to)
+    // What can't be synced has nothing waiting to be.
+    if r < 0 && r != -folio.sys.EINVAL { stopped(r) } else { folio.words.nothing() }
+}
+priv fn stopped(code: i64) -> folio.words.Said needs { folio.sys.Sys } { folio.words.said("The drive stopped taking data (%1).", [folio.sys.reason(code)]) }
+
+// ---- tests, with a UDisks that is only a table
+
+priv fn only(d: folio.pretend.Disks) -> Disk { let l = parse(things(d.objects())); l[0].clone() }
+
+test "UDisks' objects become disks with what is on them" {
+    let d = only(folio.pretend.Disks.new(folio.pretend.stick()))
+    assert d.identity == "/org/freedesktop/UDisks2/block_devices/sdb\nSanDisk-Ultra-4C530001\n31914983424\n1700000000000000\n\n4C53-0001"
+    assert d.device == "/dev/sdb" && d.name() == "SanDisk Ultra" && d.label == "STICK" && d.title(folio.words.Words.english()) == "SanDisk Ultra · 32 GB"
+    assert d.mounts == ["/run/media/me/STICK"] && d.partitions == d.filesystems && d.volumes.len() == 1 && d.volumes[0].key() == "\n4C53-0001"
+    assert d.fit() == .Fits && d.fit(31914983425) == .TooSmall && size(1500000000000) == "1.5 TB" && size(1000000) == "1.0 MB"
+    // Another stick in the same place is another disk, and so is this one with something else on it.
+    let stick = folio.pretend.stick()
+    for (from, to) in [("4C530001", "4C530002"), ("4C53-0001", "AAAA-0001"), ("t 1700000000000000", "t 1700000000000001")] {
+        assert only(folio.pretend.Disks.new(folio.pretend.with(stick, from, to))).identity != d.identity
+    }
+    // The makers that mean nothing are left out, and one that the model repeats.
+    assert named("Generic", "MassStorageClass") == "MassStorageClass" && named("Samsung", "samsung T7") == "samsung T7" && named("usb", "") == "Label"
+}
+
+priv fn named(maker: str, model: str) -> str { Disk { vendor: maker.clone(), model: model.clone(), label: "Label", device: "/dev/sdz" }.name() }
+priv fn fits(table: Vec<str>) -> bool { only(folio.pretend.Disks.new(table.clone())).fit() == .Fits }
+
+test "the computer's own disks are never erased" {
+    let stick = folio.pretend.stick()
+    assert fits(stick)
+    for root in ["/", "/boot/efi", "/home", "/var/lib/x", "/.snapshots"] { assert !fits(folio.pretend.with(stick, "/run/media/me/STICK", root)) }
+    assert fits(folio.pretend.with(stick, "/run/media/me/STICK", "/homework"))
+    for more in [
+        "block_devices/sdb Block.HintSystem b 1", "block_devices/sdb Block.ReadOnly b 1", "drives/SanDisk Drive.Optical b 1",
+        "drives/SanDisk Drive.MediaCompatibility ay optical_dvd", "block_devices/sdb1 Swapspace.Active b 1",
+        // A volume group on it may be what the system runs from.
+        "block_devices/sdb2 Block.IdUsage s raid,block_devices/sdb2 Partition.Table o block_devices/sdb",
+    ] {
+        let table = stick.clone()
+        for l in more.split(",") { table.push(l.clone()) }
+        assert !fits(table)
+    }
+    // Built in: nothing says that it can be unplugged.
+    let inside = folio.pretend.with(folio.pretend.with(folio.pretend.with(stick, "s usb", "s"), "Removable b 1", "Removable b 0"), "CanPowerOff b 1", "CanPowerOff b 0")
+    assert !fits(inside)
+}
+
+priv fn the(id: str) -> Kind { kind(id) ?? Kind { id: "", name: "", detail: "", most: 0, partition: "" } }
+
+/// A stick whose partition is encrypted and unlocked.
+priv fn locked() -> Vec<str> {
+    let t = folio.pretend.with(folio.pretend.stick(""), "s filesystem", "s crypto").filter { l => !l.contains("Filesystem.") }
+    for l in [
+        "dm Block.Device y /dev/dm-3", "dm Block.CryptoBackingDevice o block_devices/sdb1", "dm Block.IdUsage s filesystem", "dm Block.IdLabel s Secret",
+        "dm Block.IdUUID s feed", "dm Block.Size t 100", "dm Filesystem.MountPoints ay /run/media/me/Secret",
+    ] { t.push("block_devices/$l") }
+    t
+}
+
+test "what is unlocked belongs to its disk, and hides with it" {
+    let d = only(folio.pretend.Disks.new(locked()))
+    assert d.mounts == ["/run/media/me/Secret"] && d.unlocked.len() == 1 && d.unlocked[0].ends_with("sdb1") && !d.identity.contains("feed")
+    assert d.volumes[0].key().ends_with("sdb1\nfeed") && !d.volumes[0].ignored
+    let table = locked()
+    table.push("block_devices/sdb1 Block.HintIgnore b 1")
+    assert only(folio.pretend.Disks.new(table)).volumes[0].ignored
+    // A place in the system's table hides what isn't mounted, not what is.
+    let table = folio.pretend.stick()
+    table.push("block_devices/sdb1 Block.Configuration f /boot/")
+    assert !only(folio.pretend.Disks.new(table.clone())).volumes[0].ignored
+    assert only(folio.pretend.Disks.new(folio.pretend.with(table, "/run/media/me/STICK", ""))).volumes[0].ignored
+}
+
+test "drives are let go of step by step, and never the wrong one" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let f = folio.pretend.Disks.new(locked())
+        let who = only(f).identity
+        assert release({ c => f.ask(c) }, who).is_empty() && f.calls == ["unmount dm", "lock sdb1", "poweroff SanDisk"]
+        // Two partitions: the one mounted inside the other goes first.
+        let table = folio.pretend.stick()
+        for l in folio.pretend.stick("/run/media/me/STICK/inner") { if l.starts_with("block_devices/sdb1 ") { table.push(std.text.replace(l, "sdb1", "sdb2")) } }
+        let f = folio.pretend.Disks.new(table.clone())
+        let who = only(f).identity
+        assert release({ c => f.ask(c) }, who).is_empty() && f.calls == ["unmount sdb2", "unmount sdb1", "poweroff SanDisk"]
+        // Swapped after the first step: the other stick stays as it is.
+        let f = folio.pretend.Disks.new(table.clone())
+        f.after = "unmount sdb2"
+        f.then = folio.pretend.with(folio.pretend.stick(), "4C530001", "4C530002")
+        assert release({ c => f.ask(c) }, who).key == "The drive was changed or removed." && f.calls == ["unmount sdb2"]
+        // What is busy says so, and nothing more is done.
+        let f = folio.pretend.Disks.new(table)
+        f.refuse = "unmount sdb1"
+        assert release({ c => f.ask(c) }, who).key == "Something is still using it." && f.calls.len() == 2
+        // One row's file system, but not at a place it isn't at, nor the system's.
+        let f = folio.pretend.Disks.new(folio.pretend.stick())
+        let d = only(f)
+        assert let_go({ c => f.ask(c) }, d.identity, d.filesystems[0], "/elsewhere").is_empty() && f.calls.is_empty()
+        assert let_go({ c => f.ask(c) }, d.identity, d.filesystems[0], "/run/media/me/STICK").is_empty() && f.calls == ["unmount sdb1"]
+        let f = folio.pretend.Disks.new(folio.pretend.stick("/home"))
+        let who = only(f).identity
+        assert !let_go({ c => f.ask(c) }, who, d.filesystems[0], "/home").is_empty() && f.calls.is_empty()
+    }
+}
+
+test "file systems are mounted only if they are the ones picked" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let f = folio.pretend.Disks.new(folio.pretend.stick(""))
+        let d = only(f)
+        let v = d.volumes[0].block.clone()
+        assert mount({ c => f.ask(c) }, v, d.identity, "\nother").1.key == "The drive was changed or removed." && f.calls.is_empty()
+        assert mount({ c => f.ask(c) }, v, "other", "").0 == ""
+        assert mount({ c => f.ask(c) }, v, d.identity, d.volumes[0].key()).0 == "/run/media/me/STICK" && f.calls == ["mount sdb1"]
+        // Mounted by now: nothing is left to do.
+        assert mount({ c => f.ask(c) }, v, d.identity, "").0 == "/run/media/me/STICK" && f.calls.len() == 1
+        // Something else was faster, and UDisks says where it is.
+        let f = folio.pretend.Disks.new(folio.pretend.stick(""))
+        f.refuse = "mount"
+        f.error = "org.freedesktop.UDisks2.Error.AlreadyMounted"
+        f.after = "mount sdb1"
+        f.then = folio.pretend.stick("/media/long/name,/media/stick/")
+        let (root, error) = mount({ c => f.ask(c) }, v, d.identity, "")
+        assert root == "/media/stick" && error.is_empty()
+        f.table = folio.pretend.stick("")
+        f.after = ""
+        f.error = "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed"
+        assert mount({ c => f.ask(c) }, v, d.identity, "").1.key == "Permission was refused."
+    }
+}
+
+test "formatting erases only the disk that was picked" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let job = folio.work.Job.new()
+        let f = folio.pretend.Disks.new(folio.pretend.stick())
+        let who = only(f).identity
+        let made = the("exfat")
+        let w = format({ c => f.ask(c) }, who, made, "Photos", job)
+        assert w.completed && w.error.is_empty() && w.after.is_empty()
+        assert f.calls == ["unmount sdb1", "wipe sdb1", "table sdb gpt", "make sdb exfat Photos ebd0a0a2-b9e5-4433-87c0-68b6b72699c7 1048576 1", "mount sdb1"]
+        // For Linux the new file system is given to whoever makes it.
+        let f = folio.pretend.Disks.new(folio.pretend.stick(""))
+        f.refuse = "mount"
+        let w = format({ c => f.ask(c) }, who, the("ext4"), "", job)
+        assert w.completed && w.after.key == "Something is still using it." && f.calls[2] == "make sdb ext4  0fc63daf-8483-4772-8e79-3d69d8477de4 1048576 2"
+        // Swapped, or grown a place of the system's, while it was let go of.
+        for other in [folio.pretend.with(folio.pretend.stick(""), "4C530001", "4C530002"), folio.pretend.stick("/home")] {
+            let f = folio.pretend.Disks.new(folio.pretend.stick())
+            f.after = "unmount sdb1"
+            f.then = other.clone()
+            f.refuse = "unmount"
+            f.error = "org.freedesktop.UDisks2.Error.NotMounted"
+            let w = format({ c => f.ask(c) }, who, made, "", job)
+            assert !w.completed && w.error.key == "The drive was changed or removed." && f.calls == ["unmount sdb1"]
+        }
+        // Stopped before anything is erased.
+        job.stop()
+        let f = folio.pretend.Disks.new(folio.pretend.stick())
+        let w = format({ c => f.ask(c) }, who, made, "", job)
+        assert !w.completed && w.error.is_empty() && f.calls == ["unmount sdb1"]
+        job.release()
+    }
+    assert the("exfat").refuses("Twelve chars").args == ["exFAT", "11"] && the("exfat").refuses("Eleven char").is_empty()
+    assert !the("ext4").refuses("ååååååååå").is_empty() && the("exfat").refuses("ååååååååå").is_empty()
+    assert the("vfat").refuses("a:b").args == [":"] && the("vfat").refuses("PHOTOS").is_empty() && !the("vfat").refuses("é").is_empty()
+}
+
+test "an image is written whole, and the disk let go of" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let dir = "/tmp/folio-disks-${folio.sys.Sys.getpid()}"
+        assert folio.sys.mkdir(dir) == 0
+        // More than one piece, and an end that is no whole sector.
+        let image: Vec<u8> = Vec.filled(5_000_001, 7)
+        image[4_999_999] = 9
+        assert folio.sys.replace_file("$dir/x.iso", image) == 0 && folio.sys.replace_file("$dir/disk", []) == 0
+        let job = folio.work.Job.new()
+        let f = folio.pretend.Disks.new(folio.pretend.stick())
+        f.file = "$dir/disk"
+        let who = only(f).identity
+        let w = burn({ c => f.ask(c) }, who, "$dir/x.iso", job)
+        assert w.completed && w.error.is_empty() && f.calls == ["unmount sdb1", "open sdb", "poweroff SanDisk"] && job.progress().done == 5_000_001
+        assert std.bytes.eq(folio.sys.read_file("$dir/disk", 10_000_000).view_of(), image)
+        // Another stick was there once the password was typed: not a byte is written.
+        let _ = folio.sys.replace_file("$dir/disk", [])
+        let f = folio.pretend.Disks.new(folio.pretend.stick())
+        f.file = "$dir/disk"
+        f.after = "open sdb"
+        f.then = folio.pretend.with(folio.pretend.stick(), "4C530001", "4C530002")
+        assert burn({ c => f.ask(c) }, who, "$dir/x.iso", job).error.key == "The drive was changed or removed." && folio.sys.read_file("$dir/disk").len() == 0
+        // Not the disk the image is on, and an image that isn't there.
+        let f = folio.pretend.Disks.new(folio.pretend.stick(dir))
+        let who = only(f).identity
+        assert !burn({ c => f.ask(c) }, who, "$dir/x.iso", job).error.is_empty() && f.calls.is_empty()
+        let f = folio.pretend.Disks.new(folio.pretend.stick(""))
+        let who = only(f).identity
+        f.file = "$dir/disk"
+        let w = burn({ c => f.ask(c) }, who, "$dir/none.iso", job)
+        assert w.error.key == "%1 couldn't be read." && !w.completed && f.calls == ["open sdb"]
+        // A device that is full says so in the system's words.
+        f.file = "/dev/full"
+        assert burn({ c => f.ask(c) }, who, "$dir/x.iso", job).error.args == ["No space left on device"]
+        job.release()
+        for name in ["x.iso", "disk"] { let _ = folio.sys.unlink("$dir/$name") }
+        assert folio.sys.rmdir(dir) == 0
+    }
+}

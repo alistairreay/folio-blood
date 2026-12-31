@@ -1,0 +1,194 @@
+/// The sidebar: the user's folders, what is pinned, views, drives, and what plugins add.
+namespace folio.side
+
+@derive(Copy, Eq)
+pub enum Sort { Home, Pin, View, Drive, Plugin }
+
+pub struct Row {
+    pub sort: Sort,
+    /// The heading of its section. Rows with the same one belong together.
+    pub title: str = "",
+    pub name: str,
+    pub path: str = "",
+    pub icon: str = "folder",
+    /// A second line, and a word at the end with its colour's name.
+    pub detail: str = "",
+    pub status: str = "",
+    pub tone: str = "",
+    /// A drive that isn't mounted, what lets go of one that is, and one that is being mounted.
+    pub volume: str = "",
+    pub identity: str = "",
+    pub key: str = "",
+    pub release: str = "",
+    pub spins: bool = false,
+    /// Everything below this folder counts as here, for a plugin's rows.
+    pub root: str = "",
+    pub plugin: str = "",
+    pub id: str = "",
+    pub forgettable: bool = false,
+    /// A folder that takes what is dropped on it, or the trash.
+    pub takes: str = "",
+    pub trash: bool = false,
+}
+
+// What can be pointed at.
+pub const ROW: u32 = 1
+/// The button at a row's end, or in place of a drive's icon.
+pub const DISMISS: u32 = 2
+pub const EJECT: u32 = 3
+pub const HOME: u32 = 4
+pub const PIN_HERE: u32 = 5
+
+pub struct Side {
+    pub rows: Vec<Row> = [],
+    pub scroll: folio.scroll.Scroll = folio.scroll.Scroll.new(),
+    pub cursor: i64 = 0,
+    /// Something is dragged over it, and which row would take it.
+    pub dragging: bool = false,
+    pub drop: i64 = -1,
+    pub drop_pin: bool = false,
+    /// A pin that is moved, and the one it would go to.
+    pub carried: i64 = -1,
+    pub over: i64 = -1,
+    /// Tops and heights of the rows, from the last drawing.
+    pub spots: Vec<(f64, f64)> = [],
+    pub tall: f64 = 0.0,
+}
+pub fn Side.new() -> Side { Side {} }
+
+/// The row whose folder holds the one that is shown.
+pub fn Side.active(s: Side, path: str) -> i64 {
+    let best: i64 = -1
+    let len: u64 = 0
+    for i in 0..s.rows.len() {
+        let root = if s.rows[i].sort == .Plugin && !s.rows[i].root.is_empty() { s.rows[i].root.clone() } else { s.rows[i].path.clone() }
+        if root.is_empty() || root == "/" || !(path == root || path.starts_with("$root/")) { continue }
+        if root.len() > len { len = root.len(); best = i.to_i64() }
+    }
+    best
+}
+
+pub struct Look { pub path: str, pub home: str, pub hover: (u32, u32), pub keyed: bool, pub now: i64 = 0 }
+
+pub fn Side.draw(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, wide: f64, look: Look) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let whole = folio.scene.box(0.0, 0.0, wide, 1.0)
+    let w = wide - 24.0
+    let y = 20.0
+    let label = folio.ink.Style { size: k.style(11.0, 0).size, color: t.second, spacing: 1.3 }
+    let line = k.ink.line_height(label.size)
+    let radius = k.corner(4.0) * l.scale
+    let active = s.active(look.path)
+    s.spots = []
+    // The heading of the first section goes home.
+    let home = k.side(folio.scene.box(26.0, y, w - 14.0, line), whole)
+    let color = if look.path == look.home { t.accent } else if look.hover.0 == HOME { t.ink } else { t.second }
+    let _ = k.ink.label(mut l, home, std.text.upper(k.tr("Home")), folio.ink.Style { size: label.size, color, spacing: 1.3 }, k.near())
+    l.hit(l.area(folio.scene.box(home.x, y - 6.0, home.w, line + 12.0)), HOME)
+    y += line + 6.0 + 1.0
+    let title = "Home"
+    let pins = false
+    let marked = false
+    for i in 0..=s.rows.len() {
+        let end = i == s.rows.len()
+        if !end && s.rows[i].sort == .Pin { pins = true }
+        // Dragged files can be pinned: the place for that comes after the last pin.
+        if s.dragging && !marked && (end || s.rows[i].sort != .Home && s.rows[i].sort != .Pin) {
+            marked = true
+            if !pins { y = heading(mut l, mut k, y, k.tr("Pinned"), w, whole, label) }
+            let b = folio.scene.box(12.0, y, w, std.num.max(34.0, k.at(28.0)))
+            l.part()
+            l.round(mut k.ink.masks, l.area(b), radius, folio.theme.over(t.ground, t.accent, if s.drop_pin { 0.22 } else { 0.08 }), (if s.drop_pin { 2 } else { 1 }) * l.hair(), t.accent)
+            l.lift()
+            let _ = k.ink.label(mut l, b, k.tr("Drop to pin"), k.style(12.0, t.accent), .Center)
+            l.hit(l.area(b), PIN_HERE)
+            y += b.h + 1.0
+        }
+        if end { break }
+        if s.rows[i].title != title {
+            title = s.rows[i].title.clone()
+            y = heading(mut l, mut k, y, title, w, whole, label)
+        }
+        let high = if s.rows[i].detail.is_empty() { std.num.max(34.0, k.at(28.0)) } else { std.num.max(44.0, k.at(40.0)) }
+        s.spots.push((y, high))
+        s.row(mut l, mut k, i, folio.scene.box(12.0, y, w, high), whole, active == i.to_i64(), look, radius)
+        y += high + 1.0
+    }
+    s.tall = y + 28.0
+    l.end()
+}
+priv fn heading(mut l: folio.scene.Layer, mut k: folio.kit.Kit, y: f64, text: str, w: f64, whole: folio.scene.Box, st: folio.ink.Style) -> f64 needs { folio.sys.Sys } {
+    let line = k.ink.line_height(st.size)
+    l.part()
+    let _ = k.ink.label(mut l, k.side(folio.scene.box(26.0, y + 20.0, w - 14.0, line), whole), std.text.upper(text), st, k.near())
+    y + 21.0 + line + 6.0
+}
+
+priv fn Side.row(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i: u64, b: folio.scene.Box, whole: folio.scene.Box, active: bool, look: Look, radius: f64) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let r = s.rows[i]
+    let n = i.to_i64()
+    let keyed = look.keyed && s.cursor == n
+    let hover = look.hover.0 != 0 && look.hover.0 <= EJECT && look.hover.1.to_i64() == n
+    let lit = s.drop == n
+    l.part()
+    let ground = if active || lit { folio.theme.over(t.ground, t.accent, 0.16) } else if hover { folio.theme.over(t.ground, t.ink, 0.06) } else { 0 }
+    let line = if lit { 2 * l.hair() } else if keyed { l.hair() } else { 0 }
+    if ground != 0 || line != 0 { l.round(mut k.ink.masks, l.area(b), radius, if ground == 0 { t.ground } else { ground }, line, if line == 0 { 0 } else { t.accent }) }
+    if line != 0 { l.lift() }
+    l.hit(l.area(b), ROW, i.to_u32())
+    let dim = !r.volume.is_empty() && !hover && !keyed && !r.spins
+    let faint = if s.carried == n { 0.5 } else { 1.0 }
+    let base = if ground == 0 { t.ground } else { ground }
+    let ink = folio.theme.over(base, if active { t.bright } else if dim { t.second } else { t.ink }, faint)
+    let size = k.at(18.0)
+    let left = b.x + 14.0
+    let sign = k.side(folio.scene.box(left, b.y, size, b.h), whole)
+    let button = k.at(28.0)
+    let lets_go = r.sort == .Drive && !r.spins && (!r.volume.is_empty() || !r.release.is_empty()) && (hover || keyed)
+    if r.spins { folio.controls.spinner(mut l, mut k, sign, t.ink, look.now) }
+    else if lets_go {
+        let own = sign.middle(button, button)
+        folio.controls.icon_button(mut l, mut k, own, if r.volume.is_empty() { .Eject } else { .Mount }, 18.0, folio.controls.State { hover: look.hover.0 == EJECT })
+        l.hit(l.area(own), EJECT, i.to_u32())
+    } else if !r.icon.is_empty() { k.icon(mut l, folio.icon.named(r.icon), sign, size, if dim { folio.theme.over(base, ink, 0.65) } else { ink }) }
+    let right = b.x + b.w - 14.0
+    let leaves = r.sort == .Pin || r.forgettable
+    if leaves && (hover || keyed) {
+        let own = k.side(folio.scene.box(b.x + b.w - button, b.y + ((b.h - button) / 2.0).floor(), button, button), whole)
+        folio.controls.icon_button(mut l, mut k, own, .Close, 18.0, folio.controls.State { hover: look.hover.0 == DISMISS })
+        l.hit(l.area(own), DISMISS, i.to_u32())
+        right = b.x + b.w - button - 6.0
+    }
+    let x = left + size + 14.0
+    if !r.status.is_empty() {
+        let color = match r.tone { "error" => t.red, "warning" => t.yellow, _ => t.second }
+        let st = k.style(11.0, color)
+        let w = k.ink.width(r.status, st).ceil()
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(right - w, b.y, w, b.h), whole), r.status, st, k.far())
+        right -= w + 14.0
+    }
+    let st = k.style(13.0, ink)
+    let w = std.num.max(right - x, 0.0)
+    if r.detail.is_empty() { let _ = k.ink.label(mut l, k.side(folio.scene.box(x, b.y, w, b.h), whole), r.name, st, k.near()) }
+    else {
+        let small = k.style(11.0, t.second)
+        let (a, c) = (k.ink.line_height(st.size), k.ink.line_height(small.size))
+        let y = b.y + ((b.h - a - 2.0 - c) / 2.0).floor()
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(x, y, w, a), whole), r.name, st, k.near())
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(x, y + a + 2.0, w, c), whole), r.detail, small, k.near())
+    }
+    if s.over == n && s.carried >= 0 && s.carried != n {
+        l.lift()
+        let at = if s.carried < n { b.y + b.h - 2.0 } else { b.y }
+        l.fill(l.area(folio.scene.box(b.x, at, b.w, 2.0)), t.accent)
+    }
+}
+
+/// Moves the cursor, and brings it into sight. `view` is how high the list is.
+pub fn Side.go(mut s: Side, to: i64, view: f64) {
+    s.cursor = std.num.clamp(to, 0, std.num.max(s.rows.len().to_i64() - 1, 0))
+    if s.cursor.to_u64() >= s.spots.len() { return }
+    let (y, h) = s.spots[s.cursor.to_u64()]
+    if y - 20.0 < s.scroll.at { s.scroll.jump(y - 40.0) } else if y + h > s.scroll.at + view - 28.0 { s.scroll.jump(y + h - view + 28.0) }
+}

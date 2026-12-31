@@ -1,0 +1,455 @@
+/// Other machines, phones and whatever else GVfs mounts, so that they land where every program sees
+/// them. Spoken to over the session's bus, as GIO does it. GVfs asks questions while it mounts: those
+/// that a plugin already knows the answer to are answered here, all others go to the user.
+namespace folio.mounter
+
+// ---- addresses
+
+/// An address of a server, taken apart. A question mark or a hash in it is part of a name: nothing
+/// that is mounted has a query.
+struct Url { scheme: str, user: str = "", secret: bool = false, host: str = "", port: str = "", path: str = "" }
+
+priv fn url_of(text: str) -> Url {
+    let u = Url { scheme: "" }
+    let at = folio.text.first(text, "://") ?? return u
+    u.scheme = std.text.lower(text[0..at])
+    let rest = text[at + 3..].clone()
+    let slash = folio.text.first(rest, "/") ?? rest.len()
+    u.path = folio.text.decode(rest[slash..])
+    let server = rest[0..slash].clone()
+    if folio.text.last(server, "@") is .Some(i) {
+        let user = server[0..i].clone()
+        u.secret = user.contains(":")
+        u.user = folio.text.decode(folio.text.before(user, ":"))
+        server = server[i + 1..].clone()
+    }
+    // The colons of [fe80::1] belong to the name.
+    let end = folio.text.last(server, "]") ?? 0
+    if folio.text.last(server, ":") is .Some(i) { if i >= end { u.port = server[i + 1..].clone(); server = server[0..i].clone() } }
+    u.host = std.text.lower(folio.text.decode(std.text.trim_matches(std.text.trim_matches(server, "["), "]")))
+    u
+}
+
+/// The address of a server the user typed, in the form it is mounted by. Empty when it is none; then
+/// the second says why, if it nearly was.
+pub fn server_address(text: str) -> (str, folio.words.Said) {
+    let raw = std.text.trim(text)
+    let u = if raw.starts_with("\\\\") {
+        // As Windows writes it, with every character as it stands.
+        let parts = std.text.replace(raw[2..].clone(), "\\", "/")
+        let at = folio.text.first(parts, "/") ?? parts.len()
+        Url { scheme: "smb", host: std.text.lower(parts[0..at]), path: parts[at..].clone() }
+    } else { url_of(raw) }
+    u.scheme = match u.scheme { "ssh" => "sftp", "cifs" => "smb", "webdav" => "dav", "webdavs" => "davs", s => s.clone() }
+    if u.host.is_empty() || !" sftp smb nfs ftp ftps dav davs ".contains(" ${u.scheme} ") { return ("", folio.words.nothing()) }
+    if u.secret { return ("", folio.words.said("Leave the password out of the address; enter it when asked to sign in.")) }
+    // A Windows machine alone is fine, its shares are offered to pick from. NFS has no such list.
+    if u.scheme == "nfs" && steps(u.path).is_empty() { return ("", folio.words.said("Add the exported folder, as in nfs://%1/export.", [u.host.clone()])) }
+    let user = if u.user.is_empty() { "" } else { "${folio.text.encode(u.user)}@" }
+    let host = if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }
+    let port = if u.port.is_empty() { "" } else { ":${u.port}" }
+    ("${u.scheme}://$user$host$port${if u.path.is_empty() { "/" } else { folio.text.encode(u.path) }}", folio.words.nothing())
+}
+
+/// The folders on a path, from the server's top. ".." goes no higher than that, as GVfs reads it;
+/// or an address could lead to a folder of this machine.
+priv fn steps(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." { let _ = out.try_pop() } else if !part.is_empty() && part != "." { out.push(part.clone()) }
+    }
+    out
+}
+priv fn joined(parts: [str]) -> str { "/${std.text.join(parts.to_vec(), "/")}" }
+
+/// What is mounted, as GVfs wants to be told: what makes it a mount of its own, and the path there.
+priv fn spec(url: str) -> (Vec<(str, str)>, str) {
+    let u = url_of(url)
+    let parts = steps(u.path)
+    let usual = match u.scheme { "sftp" => "22", "ftp" | "ftps" => "21", "ftpis" => "990", "dav" => "80", "davs" => "443", "smb" => "445", "afp" => "548", _ => "" }
+    let port = if u.port == usual { "" } else { u.port.clone() }
+    let user = u.user.clone()
+    let all: Vec<(str, str)> = match u.scheme {
+        "dav" | "davs" => [("host", u.host.clone()), ("ssl", if u.scheme == "davs" { "true" } else { "false" }), ("type", "dav")],
+        "smb" => {
+            // The first folder is the share, and its name has no case.
+            let share = if parts.is_empty() { "" } else { std.text.lower(parts.try_remove(0) ?? "") }
+            let domain = if user.contains(";") { folio.text.before(user, ";") } else { "" }
+            if !domain.is_empty() { user = folio.text.after(user, ";") }
+            [("server", u.host.clone()), ("share", share.clone()), ("domain", domain), ("type", if share.is_empty() { "smb-server" } else { "smb-share" })]
+        },
+        "afp" => {
+            let volume = if parts.is_empty() { "" } else { parts.try_remove(0) ?? "" }
+            [("host", u.host.clone()), ("volume", volume.clone()), ("type", if volume.is_empty() { "afp-server" } else { "afp-volume" })]
+        },
+        _ => [("host", u.host.clone()), ("type", u.scheme.clone())],
+    }
+    all.push(("port", port))
+    all.push(("user", user))
+    (all.filter { e => !e.1.is_empty() }, joined(parts))
+}
+
+/// Where GVfs keeps what it mounts.
+pub fn root() -> str needs { folio.sys.Sys } { "/run/user/${folio.sys.Sys.getuid()}/gvfs" }
+
+/// What a mount is called when nothing better is known: the server's name, taken from the name of the
+/// mount's folder, such as "sftp:host=nas,user=me".
+pub fn label(folder: str) -> str {
+    for field in folio.text.after(folder, ":").split(",") { if field.starts_with("host=") || field.starts_with("server=") { return folio.text.after(field, "=") } }
+    folder.clone()
+}
+
+// ---- mounting
+
+/// What GVfs wants to know. It is about a password, unless there are answers to choose from.
+@derive(Eq)
+pub struct Question {
+    pub prompt: str = "",
+    pub choices: Vec<str> = [],
+    pub user: str = "",
+    pub domain: str = "",
+    pub needs_domain: bool = false,
+    /// It would also let someone in without a name, or keep the password in the keyring.
+    pub guest: bool = false,
+    pub remember: bool = false,
+}
+
+/// A window's way to another machine.
+pub struct Connecting {
+    pub window: u64,
+    pub name: str,
+    pub question: Option<Question> = .None,
+    priv url: str,
+    priv verified: bool,
+    /// The call that is still to be answered, and whether it asks for the mount, or where it is.
+    priv serial: u32 = 0,
+    priv mounting: bool = false,
+    priv mounted: bool = false,
+    priv given_up: bool = false,
+    /// The call the question came with.
+    priv asker: Option<folio.bus.Message> = .None,
+}
+
+pub enum Told {
+    /// It is there. `land` says what to show.
+    Arrived { window: u64, path: str, bare: bool },
+    Failed { window: u64, why: folio.words.Said },
+}
+
+struct Known { url: str, mount: str, path: str }
+
+pub struct Mounter {
+    pub connecting: Vec<Connecting> = [],
+    pub told: Vec<Told> = [],
+    /// A window begins or ends to connect, or has another question to show.
+    pub changed: bool = false,
+    /// Where each address was mounted: only for SFTP it can be told before.
+    priv known: Vec<Known> = [],
+}
+pub fn Mounter.new() -> Mounter { Mounter {} }
+
+priv const DAEMON: str = "org.gtk.vfs.Daemon"
+priv const TRACKER: str = "org.gtk.vfs.MountTracker"
+priv const OPERATION: str = "org.gtk.vfs.MountOperation"
+priv const HERE: str = "/org/folio/mount/"
+
+/// The folder of the mount an address is in, by which its row is lit; empty when it isn't known.
+pub fn Mounter.folder(s: Mounter, url: str) -> str needs { folio.sys.Sys } {
+    for k in s.known { if k.url == url { return k.mount.clone() } }
+    let u = url_of(url)
+    if u.scheme != "sftp" || u.host.is_empty() { return "" }
+    // GVfs sorts what it names a mount by.
+    "${root()}/sftp:host=${u.host}${if u.port.is_empty() || u.port == "22" { "" } else { ",port=${u.port}" }}${if u.user.is_empty() { "" } else { ",user=${u.user}" }}"
+}
+
+pub fn Mounter.is_busy(s: Mounter, window: u64) -> bool { for c in s.connecting { if c.window == window { return true } }; false }
+
+/// Goes to an address, and mounts it if it isn't yet. The questions of a `verified` one are answered
+/// with their first choice.
+pub fn Mounter.mount(mut s: Mounter, mut bus: folio.bus.Bus, window: u64, url: str, name: str, verified: bool) {
+    if s.is_busy(window) { return }
+    let c = Connecting { window, name: name.clone(), url: url.clone(), verified }
+    c.ask(mut bus)
+    s.connecting.push(move c)
+    s.changed = true
+}
+
+/// Asks where it is mounted, or for it to be mounted.
+priv fn Connecting.ask(mut c: Connecting, mut bus: folio.bus.Bus) {
+    let (items, path) = spec(c.url)
+    let o = folio.bus.Body.new()
+    o.align(8)
+    o.path(path)
+    let list = o.open(8)
+    for (key, value) in items { o.align(8); o.text(key); o.variant("ay"); o.path(value) }
+    o.close(list)
+    if c.mounting { o.align(8); o.text(bus.name); o.text("$HERE${c.window}") }
+    c.serial = bus.call(DAEMON, "/org/gtk/vfs/mounttracker", TRACKER, if c.mounting { "MountLocation" } else { "LookupMount" }, if c.mounting { "(aya{sv})(so)" } else { "(aya{sv})" }, o)
+}
+
+/// Errors of GIO, by their number.
+priv fn is(m: folio.bus.Message, code: u32) -> bool { m.kind == folio.bus.ERROR && m.error.starts_with("org.gtk.GDBus.UnmappedGError.") && m.error.ends_with(".Code$code") }
+priv const NOT_MOUNTED: u32 = 16
+priv const ALREADY: u32 = 17
+/// The user gave up.
+priv const HANDLED: u32 = 30
+
+/// Takes a message from the bus. False when it was meant for someone else.
+pub fn Mounter.receive(mut s: Mounter, mut bus: folio.bus.Bus, m: folio.bus.Message) -> bool {
+    for i in 0..s.connecting.len() {
+        if m.kind == folio.bus.CALL && m.path == "$HERE${s.connecting[i].window}" { s.connecting[i].hear(mut bus, m); s.changed = true; return true }
+        if m.reply_to == 0 || m.reply_to != s.connecting[i].serial { continue }
+        let c = s.connecting.try_remove(i) ?? return true
+        s.go_on(mut bus, move c, m)
+        return true
+    }
+    // A question that nobody is there to answer any more would keep GVfs waiting.
+    if m.kind == folio.bus.CALL && m.path.starts_with(HERE) { bus.refuse(m); return true }
+    false
+}
+
+/// Looks for the mount, mounts it if there is none, and looks again.
+priv fn Mounter.go_on(mut s: Mounter, mut bus: folio.bus.Bus, move c: Connecting, m: folio.bus.Message) {
+    s.changed = true
+    c.question = .None
+    let window = c.window
+    if c.mounting && (m.kind == folio.bus.ANSWER || is(m, ALREADY)) || !c.mounted && !c.mounting && is(m, NOT_MOUNTED) {
+        c.mounted = c.mounting
+        c.mounting = !c.mounting
+        c.ask(mut bus)
+        s.connecting.push(move c)
+        return
+    }
+    if !c.mounting && m.kind == folio.bus.ANSWER {
+        let (mount, path) = place(m, spec(c.url).1)
+        if !mount.is_empty() {
+            let bare = steps(url_of(c.url).path).is_empty()
+            s.known.retain { k => k.url != c.url }
+            s.known.push(Known { url: c.url.clone(), mount, path: path.clone() })
+            s.told.push(.Arrived { window, path, bare })
+            return
+        }
+    }
+    if c.mounting && (c.given_up || is(m, HANDLED)) { return }
+    let why = if c.mounting || m.kind == folio.bus.ERROR && !c.mounted { folio.words.verbatim(m.first()) } else { folio.words.said("GVfs gave no local folder for the mount") }
+    s.told.push(.Failed { window, why: folio.words.said("Couldn't connect to %1: %2", [c.name.clone()]).because(move why) })
+}
+
+/// The folder of a mount on this machine and that of a path on it, from what GVfs tells about it.
+priv fn place(m: folio.bus.Message, path: str) -> (str, str) {
+    let at: u64 = 0
+    let kind: u64 = 0
+    let about = folio.bus.typed(m.body.view_of(), m.signature, mut kind, mut at).list()
+    if about.len() < 11 { return ("", "") }
+    let mount = about[9].text()
+    let top = about[10].list()
+    // A path can be part of the mount itself, as with WebDAV.
+    let prefix = if top.is_empty() { "" } else { folio.text.trim_slash(top[0].text()) }
+    let rest = if prefix.len() > 1 && folio.text.inside(path, prefix) { path[prefix.len()..].clone() } else { path.clone() }
+    if mount.is_empty() { ("", "") } else { (mount.clone(), folio.text.trim_slash("$mount$rest")) }
+}
+
+// ---- questions
+
+priv fn Connecting.hear(mut c: Connecting, mut bus: folio.bus.Bus, m: folio.bus.Message) {
+    let at: u64 = 0
+    let d = m.body.view_of()
+    match m.member {
+        "AskQuestion" => {
+            let prompt = std.text.trim(folio.bus.text(d, mut at))
+            let choices: Vec<str> = []
+            let end = folio.bus.items(d, mut at, 4)
+            while at < end { choices.push(folio.bus.text(d, mut at)) }
+            c.asker = .Some(m.clone())
+            c.question = .Some(Question { prompt, choices })
+            // SFTP asks about a machine it sees for the first time, and about one whose key isn't the
+            // one of its address, and lists "Log In Anyway" first. When the key of a known machine
+            // changed it doesn't ask but refuses.
+            if c.verified { c.reply(mut bus, "bbu") { o => o.flag(true); o.flag(false); o.number(0) } }
+        },
+        "AskPassword" => {
+            let prompt = std.text.trim(folio.bus.text(d, mut at))
+            let user = folio.bus.text(d, mut at)
+            let domain = folio.bus.text(d, mut at)
+            let flags = folio.bus.number(d, mut at)
+            c.asker = .Some(m.clone())
+            c.question = .Some(Question { prompt, user, domain, needs_domain: flags & 4 != 0, remember: flags & 8 != 0, guest: flags & 16 != 0 })
+        },
+        // GVfs doesn't wait for the answer any longer.
+        "Aborted" => { c.asker = .None; c.question = .None; bus.answer(m, "", folio.bus.Body.new()) },
+        _ => bus.refuse(m),
+    }
+}
+
+priv fn Connecting.reply(mut c: Connecting, mut bus: folio.bus.Bus, signature: str, fill: |mut folio.bus.Body| -> ()) {
+    let o = folio.bus.Body.new()
+    fill(mut o)
+    if std.mem.replace(mut c.asker, .None) is .Some(m) { bus.answer(m, signature, o) }
+    c.question = .None
+}
+priv fn Connecting.sign_in(mut c: Connecting, mut bus: folio.bus.Bus, aborted: bool, password: str, user: str, domain: str, guest: bool, keep: u32) {
+    c.reply(mut bus, "bbsssbu") { o => o.flag(true); o.flag(aborted); o.text(password); o.text(user); o.text(domain); o.flag(guest); o.number(keep) }
+}
+
+/// Hands the window's question to `then`, if it has one.
+priv fn Mounter.answer(mut s: Mounter, window: u64, then: |mut Connecting, Question| -> ()) {
+    for i in 0..s.connecting.len() {
+        if s.connecting[i].window != window { continue }
+        if s.connecting[i].question.clone() is .Some(q) { then(mut s.connecting[i], q); s.changed = true }
+    }
+}
+
+/// Signs in. The password is remembered until the user logs out, or in the keyring if they want that.
+pub fn Mounter.password(mut s: Mounter, mut bus: folio.bus.Bus, window: u64, user: str, password: str, domain: str, remember: bool) {
+    s.answer(window) { c, q => if q.choices.is_empty() { c.sign_in(mut bus, false, password, user, if q.needs_domain { domain } else { "" }, false, if remember && q.remember { 2 } else { 1 }) } }
+}
+/// Signs in without a name, where that is allowed.
+pub fn Mounter.guest(mut s: Mounter, mut bus: folio.bus.Bus, window: u64) {
+    s.answer(window) { c, q => if q.guest { c.sign_in(mut bus, false, "", "", "", true, 0) } }
+}
+/// Picks one of the choices, by its place.
+pub fn Mounter.choose(mut s: Mounter, mut bus: folio.bus.Bus, window: u64, choice: u64) {
+    s.answer(window) { c, q => if choice < q.choices.len() { c.reply(mut bus, "bbu") { o => o.flag(true); o.flag(false); o.number(choice.to_u32()) } } }
+}
+/// Gives up on it. Also for a window that is closed while it is asked something.
+pub fn Mounter.cancel(mut s: Mounter, mut bus: folio.bus.Bus, window: u64) {
+    s.answer(window) { c, q => c.given_up = true; if q.choices.is_empty() { c.sign_in(mut bus, true, "", "", "", false, 0) } else { c.reply(mut bus, "bbu") { o => o.flag(true); o.flag(true); o.number(0) } } }
+}
+
+/// What the window's status bar says meanwhile.
+pub fn Mounter.busy(s: Mounter, window: u64) -> folio.words.Said {
+    for c in s.connecting { if c.window == window { return folio.words.said("Connecting to %1…", [c.name.clone()]) } }
+    folio.words.nothing()
+}
+
+/// A folder to show, and what to select in it.
+@derive(Eq)
+pub struct Landing { pub folder: str, pub select: str = "" }
+
+/// What to show of an address that was mounted. For a thread: the other machine is asked. A server
+/// alone lands in the folder that matches the user's home if there is one, which is likely when both
+/// are theirs; an address can also be that of a file.
+pub fn land(path: str, bare: bool, home: str) -> Landing needs { folio.sys.Sys } {
+    let there = "$path$home"
+    if bare && folio.sys.is_dir(there) { return Landing { folder: there } }
+    if folio.sys.stat(path) is .Some(s) { if !s.is_dir() { return Landing { folder: folio.text.parent_of(path), select: folio.text.name_of(path) } } }
+    Landing { folder: path.clone() }
+}
+
+// ---- tests
+
+test "typed addresses of servers are told from paths" {
+    for (typed, address) in [
+        ("sftp://nas", "sftp://nas/"), ("  SFTP://me@nas:2222/srv/My Files ", "sftp://me@nas:2222/srv/My%20Files"), ("ssh://me@nas:2222/srv", "sftp://me@nas:2222/srv"),
+        ("smb://nas/media/Films", "smb://nas/media/Films"), ("cifs://NAS/media", "smb://nas/media"), ("\\\\nas", "smb://nas/"), ("\\\\nas\\media\\Project#1", "smb://nas/media/Project%231"),
+        ("nfs://nas/srv/export", "nfs://nas/srv/export"), ("ftps://ftp.example.com/pub/", "ftps://ftp.example.com/pub/"), ("webdavs://cloud.example.com/dav", "davs://cloud.example.com/dav"),
+        ("webdav://10.0.0.5:8080", "dav://10.0.0.5:8080/"), ("sftp://[fe80::1]:22/x", "sftp://[fe80::1]:22/x"),
+    ] { let (a, why) = server_address(typed); assert a == address && why.is_empty() }
+    for typed in ["~/Work", "/etc", "Work/folio", "file:///etc", "http://example.com", "sftp://", "smb:/nas", "\\\\", ""] { let (a, why) = server_address(typed); assert a.is_empty() && why.is_empty() }
+    for typed in ["nfs://nas", "nfs://nas/", "sftp://me:secret@nas/"] { let (a, why) = server_address(typed); assert a.is_empty() && !why.is_empty() }
+}
+
+/// What GIO makes of the same addresses, as seen on the bus.
+test "GVfs is told of a mount as GIO tells it" {
+    for (url, want) in [
+        ("sftp://Ann@NAS.local:22/", "host=nas.local type=sftp user=Ann /"), ("sftp://ann@nas:2222/home/x/", "host=nas port=2222 type=sftp user=ann /home/x"), ("ftp://a%40b@nas:21/pub/", "host=nas type=ftp user=a@b /pub"),
+        ("smb://NAS/Share Name/dir", "server=nas share=share name type=smb-share /dir"), ("smb://DOM;ann@nas:4455/share/d%20e/", "domain=DOM port=4455 server=nas share=share type=smb-share user=ann /d e"),
+        ("smb://nas/", "server=nas type=smb-server /"), ("smb://nas:445/share", "server=nas share=share type=smb-share /"), ("nfs://nas:2050/x", "host=nas port=2050 type=nfs /x"),
+        ("davs://ann@nas:443/dav", "host=nas ssl=true type=dav user=ann /dav"), ("dav://nas:443/a/../b", "host=nas port=443 ssl=false type=dav /b"), ("sftp://[fe80::1]/x", "host=fe80::1 type=sftp /x"),
+        ("afp://Ann@nas/Volume/x", "host=nas type=afp-volume user=Ann volume=Volume /x"), ("google-drive://me@gmail.com/x", "host=gmail.com type=google-drive user=me /x"), ("mtp://dev_1/x", "host=dev_1 type=mtp /x"),
+        ("sftp://nas/../../tmp", "host=nas type=sftp /tmp"),
+    ] {
+        let (items, path) = spec(url)
+        items.sort_by_key { e => e.0.clone() }
+        let said = ""
+        for (key, value) in items { said.push("$key=$value ") }
+        assert "$said$path" == want
+    }
+}
+
+/// The answer to where something is mounted.
+priv fn about(to: u32, mount: str, top: str) -> folio.bus.Message {
+    let o = folio.bus.Body.new()
+    o.align(8)
+    for s in [":1.7", "/org/gtk/vfs/mount/1", "nas", "", "", "", "", ""] { o.text(s) }
+    o.flag(true)
+    o.path(mount)
+    o.align(8)
+    o.path(top)
+    let list = o.open(8)
+    o.align(8); o.text("type"); o.variant("ay"); o.path("dav")
+    o.close(list)
+    o.path("/")
+    folio.bus.Message { kind: folio.bus.ANSWER, flags: 0, serial: 1, reply_to: to, signature: "(sossssssbay(aya{sv})ay)", body: o.bytes() }
+}
+priv fn failed(to: u32, code: u32, why: str) -> folio.bus.Message {
+    let o = folio.bus.Body.new()
+    o.text(why)
+    folio.bus.Message { kind: folio.bus.ERROR, flags: 0, serial: 1, reply_to: to, error: "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code$code", signature: "s", body: o.bytes() }
+}
+priv fn asks(member: str, prompt: str, choices: [str], flags: u32) -> folio.bus.Message {
+    let o = folio.bus.Body.new()
+    o.text(prompt)
+    if member == "AskQuestion" { o.texts(choices) } else { o.text("ann"); o.text("HOME"); o.number(flags) }
+    folio.bus.Message { kind: folio.bus.CALL, flags: 0, serial: 9, path: "/org/folio/mount/4", interface: OPERATION, member: member.clone(), body: o.bytes() }
+}
+
+test "an address is mounted unless it is already, and questions go to the window" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let bus = folio.bus.Bus.none()
+        let s = Mounter.new()
+        let w = folio.words.Words.english()
+        assert s.folder("smb://nas/media/films").is_empty() && s.folder("sftp://me@nas:2222/srv") == "${root()}/sftp:host=nas,port=2222,user=me"
+        s.mount(mut bus, 4, "smb://nas/media/films", "NAS", false)
+        s.mount(mut bus, 4, "smb://other/x", "Other", false)
+        assert s.connecting.len() == 1 && w.say(s.busy(4)) == "Connecting to NAS…" && !s.connecting[0].mounting
+        assert !s.receive(mut bus, failed(s.connecting[0].serial + 40, 1, ""))
+        assert s.receive(mut bus, failed(s.connecting[0].serial, 16, "The specified location is not mounted")) && s.connecting[0].mounting
+        assert s.receive(mut bus, asks("AskPassword", " Password for nas\n", [], 31))
+        assert s.connecting[0].question == .Some(Question { prompt: "Password for nas", user: "ann", domain: "HOME", needs_domain: true, guest: true, remember: true })
+        s.choose(mut bus, 4, 0)
+        assert s.connecting[0].question.is_some()
+        s.password(mut bus, 4, "ann", "secret", "", true)
+        s.guest(mut bus, 4)
+        assert s.connecting[0].question.is_none() && s.connecting[0].asker.is_none()
+        assert s.receive(mut bus, asks("AskQuestion", "Really?", ["Log In Anyway", "Cancel"], 0))
+        s.choose(mut bus, 4, 2)
+        assert s.connecting[0].question.is_some()
+        s.choose(mut bus, 4, 1)
+        assert s.connecting[0].question.is_none()
+        let mount = "/run/user/1000/gvfs/smb-share:server=nas,share=media"
+        assert s.receive(mut bus, folio.bus.Message { kind: folio.bus.ANSWER, flags: 0, serial: 1, reply_to: s.connecting[0].serial }) && !s.connecting[0].mounting
+        assert s.receive(mut bus, about(s.connecting[0].serial, mount, "/")) && s.connecting.is_empty()
+        assert s.told.len() == 1
+        if s.told[0] is .Arrived { path, bare, .. } { assert path == "$mount/films" && !bare } else { assert false }
+        assert s.folder("smb://nas/media/films") == mount && label(folio.text.name_of(mount)) == "nas" && label("odd") == "odd"
+        // That the user gave up is nothing to report, whatever GVfs calls it. What goes wrong is.
+        s.told = []
+        for (code, why) in [(30u32, ""), (0, "Unauthorized")] {
+            s.mount(mut bus, 4, "sftp://nas/", "NAS", true)
+            let _ = s.receive(mut bus, failed(s.connecting[0].serial, 16, ""))
+            // The first choice is taken without asking anyone.
+            let _ = s.receive(mut bus, asks("AskQuestion", "Really?", ["Log In Anyway", "Cancel"], 0))
+            assert s.connecting[0].question.is_none()
+            let _ = s.receive(mut bus, asks("AskPassword", "Password", [], 0))
+            s.cancel(mut bus, 4)
+            assert s.connecting[0].question.is_none() && s.receive(mut bus, failed(s.connecting[0].serial, code, why)) && s.connecting.is_empty() && s.told.is_empty()
+        }
+        s.mount(mut bus, 4, "sftp://nas/", "NAS", true)
+        assert s.receive(mut bus, failed(s.connecting[0].serial, 0, "No route to host")) && s.told.len() == 1
+        if s.told[0] is .Failed { why, .. } { assert w.say(why) == "Couldn't connect to NAS: No route to host" }
+        // WebDAV can have a folder of the server as the top of the mount.
+        assert place(about(1, "/g/dav", "/remote.php"), "/remote.php/files/a").1 == "/g/dav/files/a" && place(about(1, "", "/"), "/x").1.is_empty()
+    }
+}
+
+test "a server alone lands in the home folder it has, and a file in its folder" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let at = "/tmp/folio-mounter-${folio.sys.Sys.getpid()}"
+        let _ = folio.sys.make_dirs("$at/home/me")
+        let _ = folio.sys.replace_file("$at/file", "")
+        assert land(at, true, "/home/me") == Landing { folder: "$at/home/me" } && land(at, false, "/home/me") == Landing { folder: at.clone() } && land(at, true, "/home/you") == Landing { folder: at.clone() }
+        assert land("$at/file", false, "/") == Landing { folder: at.clone(), select: "file" } && land("$at/gone", false, "/") == Landing { folder: "$at/gone" }
+        let _ = folio.child.run(["rm", "-rf", at])
+    }
+}
