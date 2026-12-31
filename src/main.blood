@@ -1,16 +1,158 @@
+/// The program: its options, and the loop that waits for everything at once.
 namespace folio
+
+const VERSION: str = "0.1.0"
+
+priv const HELP: str = "Usage: folio [options] [path]
+Files for Omarchy
+
+Options:
+  -h, --help      Shows this.
+  -v, --version   Shows the version.
+  --renderer <r>  Who draws: software or gpu.
+
+A folder is opened, a file is shown in its folder. An address that begins with file:// works too.
+"
+
+struct Options { path: str = "", renderer: str = "" }
+
+/// `.None` when there is nothing more to do; `code` says how that went.
+priv fn parse(args: Vec<str>, mut code: u8) -> Option<Options> needs { folio.sys.Sys } {
+    let o = Options {}
+    let i: u64 = 0
+    let plain = false
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if plain || !a.starts_with("-") { o.path = a; continue }
+        if a == "--" { plain = true; continue }
+        if a == "-h" || a == "--help" { let _ = folio.sys.write_all(1, HELP); return .None }
+        if a == "-v" || a == "--version" { let _ = folio.sys.write_all(1, "folio $VERSION\n"); return .None }
+        let renderer = if a.starts_with("--renderer=") { a[11..].clone() } else if a == "--renderer" && i < args.len() { i += 1; args[i - 1].clone() } else { "" }
+        if renderer != "software" && renderer != "gpu" {
+            let _ = folio.sys.write_all(2, "folio: can't make sense of '$a'; see --help\n")
+            code = 1
+            return .None
+        }
+        o.renderer = renderer
+    }
+    .Some(o)
+}
+
+priv fn env(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(name) ?? fallback.clone() }
 
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { folio.sys.Sys, std.sys.SystemEnv } { run(); 0 }
+        provide { folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+            let code: u8 = 0
+            if parse(std.os.args(), mut code) is .Some(o) { run(o) } else { code }
+        }
     }
 }
 
-priv fn run() needs { folio.sys.Sys, std.sys.Env } {
-    let c = folio.child.run(["ls", "-la", "/"], "", 5000)
-    let _ = folio.sys.write_all(1, "${c.code} ${c.out}${c.err} ${folio.sys.user().0} ${folio.sys.host()}\n")
-    if folio.sys.stat("/etc/passwd") is .Some(s) { let _ = folio.sys.write_all(1, "${s.size} ${s.modified} ${s.is_file()} ${s.mount}\n") }
-    if folio.sys.space("/") is .Some(s) { let _ = folio.sys.write_all(1, "${s.0} ${s.1} ${s.2}\n") }
-    let t = folio.sys.local_time(folio.sys.clock() / 1_000_000_000)
-    let _ = folio.sys.write_all(1, "${t.year + 1900}-${t.mon + 1}-${t.mday} ${t.hour}:${t.min}\n")
+/// A small processor is better off when the graphics processor draws. Elsewhere the driver would
+/// take several times the memory of the whole program, to save a fraction of a millisecond.
+priv const PREFERS_GPU: bool = folio.sys.WORD == 4
+
+/// How long after the last change the memory for drawing is given back.
+priv const REST: i64 = 2000
+/// How often the drives are looked at when nothing tells of a change.
+priv const DRIVES: i64 = 15000
+
+priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, std.sys.Threads } {
+    // Whoever pastes from here may be gone before it has read everything.
+    folio.sys.Sys.ignore_pipes()
+    let home = env("HOME", "/")
+    let looks = folio.looks.Looks.new(home)
+    let session = folio.wayland.Session {
+        home: home.clone(), runtime: env("XDG_RUNTIME_DIR", "/run/user/${folio.sys.Sys.geteuid()}"), wayland: env("WAYLAND_DISPLAY", ""), socket: env("WAYLAND_SOCKET", ""),
+        cursor_theme: env("XCURSOR_THEME", "default"), cursor_size: (std.num.parse_f64_bytes(env("XCURSOR_SIZE", "24")) catch { _ => 24.0 }).to_u32(),
+    }
+    let places = folio.places.Places.new(home, env("XDG_CONFIG_HOME", "$home/.config"), env("XDG_DATA_HOME", "$home/.local/share"))
+    let a = folio.app.App.new(session, move looks, move places)
+    a.clock()
+    a.looks.read(mut a.kit)
+    a.desk.language = a.looks.language.clone()
+    let path = if o.path.starts_with("file://") { folio.text.path_of(o.path) } else if o.path.is_empty() || folio.folder.is_view(o.path) { o.path.clone() } else { folio.text.clean(if o.path.starts_with("/") { o.path.clone() } else { folio.text.join(folio.sys.here(), o.path) }) }
+    let jobs = folio.jobs.Jobs.new(folio.mime.data_dirs())
+    if !a.open(path, env("XDG_ACTIVATION_TOKEN", "")) {
+        let _ = folio.sys.write_all(2, "folio: no Wayland display to show a window on\n")
+        jobs.quit(0)
+        return 1
+    }
+    a.serve(mut jobs)
+    a.looks.take_fonts(mut a.kit)
+    let _ = a.looks.ask_hyprland(mut a.kit)
+
+    let gpu_wanted = if o.renderer.is_empty() { PREFERS_GPU } else { o.renderer == "gpu" }
+    let mounts = folio.sys.open("/proc/self/mountinfo", 0)
+    let rest_at: i64 = 0
+    let look_at: i64 = 0
+    let settled = false
+    while a.sweep() {
+        a.clock()
+        let due = a.tend()
+        a.serve(mut jobs)
+        for i in 0..a.wins.len() {
+            a.wins[i].window.show_next()
+            if a.wins[i].draws() { a.draw(i); rest_at = a.desk.now + REST }
+        }
+        // Drawing asks for what is about to be seen.
+        a.serve(mut jobs)
+        a.watch()
+        let drawn = false
+        let busy = false
+        for i in 0..a.wins.len() {
+            a.wins[i].window.flush()
+            if a.wins[i].draws() { busy = true }
+            if a.wins[i].window.waiting { drawn = true }
+        }
+
+        // What the first frame does not wait for.
+        if !settled && rest_at != 0 && !drawn {
+            settled = true
+            if gpu_wanted {
+                gpu_wanted = false
+                for i in 0..a.wins.len() {
+                    let why = a.wins[i].window.use_gpu(mut a.gpu)
+                    if !why.is_empty() { let _ = folio.sys.write_all(2, "folio: drawing in software: $why\n") }
+                }
+            }
+            a.looks.watch_fonts()
+            look_at = a.desk.now + DRIVES
+        }
+
+        // Waits for whatever comes first.
+        let until = due
+        for at in [rest_at, look_at] { until = folio.front.soon(until, at) }
+        let wait: i32 = if busy { 0 } else if until == 0 { -1 } else { std.num.clamp(until - folio.sys.now_ms(), 0, 60000).to_i32() }
+        let fds: Vec<folio.sys.PollFd> = [readable(jobs.bell), readable(a.eye()), folio.sys.PollFd { fd: mounts, events: PRIORITY, revents: 0 }]
+        for fd in a.looks.fds() { fds.push(readable(fd)) }
+        let own = fds.len()
+        for w in a.wins { fds.push(readable(w.window.fd)) }
+        let pipes: Vec<u64> = []
+        for i in 0..a.wins.len() { for (fd, events) in a.wins[i].window.pipes() { fds.push(folio.sys.PollFd { fd, events, revents: 0 }); pipes.push(i) } }
+        let _ = folio.sys.Sys.poll(mut fds.view_of_mut(), wait)
+        a.clock()
+        let now = a.desk.now
+
+        let windows = a.wins.len()
+        for i in 0..windows { if fds[own + i].revents != 0 { a.receive(i) } }
+        for n in 0..pipes.len() { if fds[own + windows + n].revents != 0 { a.wins[pipes[n]].window.pump(); a.receive(pipes[n]) } }
+        if fds[0].revents != 0 { a.deliver(mut jobs) }
+        if fds[1].revents != 0 { a.notice() }
+        if fds[2].revents & (PRIORITY | 8) != 0 || look_at != 0 && now >= look_at { a.drives.refresh(); look_at = now + DRIVES }
+        for n in 0..5u64 { if fds[3 + n].revents != 0 { if a.looks.notice(n, now, mut a.kit) != .Nothing { a.renew() } } }
+        if rest_at != 0 && now >= rest_at {
+            rest_at = 0
+            for i in 0..a.wins.len() { a.wins[i].window.rest(a.gpu) }
+            a.kit.ink.rest()
+            folio.sys.Sys.trim()
+        }
+    }
+    jobs.quit(500)
+    0
 }
+
+priv const PRIORITY: i16 = 2
+priv fn readable(fd: i32) -> folio.sys.PollFd { folio.sys.PollFd { fd, events: folio.sys.POLLIN, revents: 0 } }
