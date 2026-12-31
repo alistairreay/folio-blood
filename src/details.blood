@@ -124,7 +124,7 @@ pub fn Facts.ask(mut f: Facts, types: folio.mime.Types, mut apps: folio.apps.App
 /// What is in it.
 pub fn Facts.look(mut f: Facts, q: Query) needs { folio.sys.Sys } {
     if !f.file { return }
-    if f.kind == .Image { let (w, h) = folio.thumbs.size_of(q.path); f.wide = w; f.high = h }
+    if f.kind == .Image { let (w, h) = folio.thumbs.size_of(q.path, q.mime); f.wide = w; f.high = h }
     else if folio.preview.reads_as_text(f.kind, f.mime) {
         // Enough of the top to know it by, never the whole of it: a log can be gigabytes.
         f.text = folio.preview.read_text(q.path, 6000)

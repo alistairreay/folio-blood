@@ -290,3 +290,75 @@ pub fn Pages.copied(p: Pages) -> str {
 }
 /// Whether there is a page under a point.
 pub fn Pages.is_over(p: Pages, x: f64, y: f64) -> bool { p.spot(x, y).is_some() }
+
+// ---- tests
+
+/// Three pages of 600 by 800 points in a view of 700 by 500 pixels.
+priv fn three() -> Pages {
+    let p = Pages.new()
+    let store = folio.pictures.Pictures.new()
+    p.wanted.clear()
+    p.came(.Opened([(600.0, 800.0), (600.0, 800.0), (600.0, 800.0)]), mut store)
+    p.resize(700.0, 500.0, 2.0)
+    p
+}
+
+test "pages are as wide as fits, and one is turned at a time" {
+    let p = three()
+    assert (p.scale - 652.0 / 600.0).abs() < 0.0001 && p.extent().0 == 700.0
+    let store = folio.pictures.Pictures.new()
+    p.look(0.0, 0.0, mut store)
+    assert p.current() == 0
+    let y = p.turn(1)
+    assert (y - (800.0 * p.scale + GAP)).abs() < 0.001
+    p.look(0.0, y, mut store)
+    assert p.current() == 1
+    let y = p.turn(1)
+    p.look(0.0, y, mut store)
+    // The last one, though the view can't go so far that it is at the top.
+    assert p.current() == 2 && p.turn(1) == y
+    // Scrolled away, what is in the middle counts.
+    p.look(0.0, 0.0, mut store)
+    assert p.current() == 0
+    p.zoom(100.0)
+    assert p.scale == 10.0
+    p.resize(800.0, 500.0, 2.0)
+    assert p.scale == 10.0
+    p.fit()
+    assert (p.scale - 752.0 / 600.0).abs() < 0.0001
+    // Without a page there is nothing to show.
+    let none = Pages.new()
+    none.came(.Opened([]), mut store)
+    none.look(0.0, 0.0, mut store)
+    assert none.problem is .Some(_) && none.extent() == (0.0, 0.0)
+}
+
+test "only what is seen of a page is drawn, and stays until there is better" {
+    let p = three()
+    let store = folio.pictures.Pictures.new()
+    p.look(0.0, 0.0, mut store)
+    let first = p.asked.clone()
+    // 1304 by 1739 pixels in two tiles, of which the second begins below 1000.
+    assert first.len() == 2 && first[0] == Tile { page: 0, scale: p.scale * 2.0, x: 0, y: 0, w: 1304, h: 1024 } && first[1].h == 1739 - 1024 && p.wanted.len() == 2
+    // Asked once.
+    p.look(0.0, 1.0, mut store)
+    assert p.wanted.len() == 2
+    for t in first { p.came(.Drawn(t, Vec.filled((t.w * t.h).to_u64(), 0xffffffff)), mut store) }
+    assert p.held.len() == 2 && p.asked.is_empty()
+    // Zoomed, the old ones stay, stretched, until the new ones are there.
+    p.wanted.clear()
+    p.zoom(0.5)
+    p.look(0.0, 0.0, mut store)
+    let next = p.asked.clone()
+    assert p.held.len() == 2 && !next.is_empty()
+    for t in next { p.came(.Drawn(t, Vec.filled((t.w * t.h).to_u64(), 0xffffffff)), mut store) }
+    assert p.held.len() == next.len() && !p.held.any({ h => first.contains(h.tile) }) && store.total == { let sum: u64 = 0; for t in next { sum += (t.w * t.h).to_u64() }; sum }
+    // Those that are scrolled away from aren't waited for.
+    p.wanted.clear()
+    p.look(0.0, p.top(2), mut store)
+    let asked = p.asked.clone()
+    p.look(0.0, 0.0, mut store)
+    assert !asked.is_empty() && p.wanted.any({ w => w is .Stop(t) && t == asked[0] })
+    p.clear(mut store)
+    assert store.total == 0
+}
