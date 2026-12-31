@@ -229,6 +229,8 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         },
         .Help => a.wins[i].front.pop.show_help(),
         .Split => {
+            // Two halves need the room of the wide layout.
+            if a.wins[i].front.form != .Wide { return }
             if a.wins[i].front.halves.len() < 2 {
                 let path = a.wins[i].front.halves[h].pane.path()
                 a.wins[i].front.split(mut a.desk)

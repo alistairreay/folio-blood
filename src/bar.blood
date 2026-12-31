@@ -172,20 +172,30 @@ priv fn Bar.draw_field(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Ki
 }
 
 /// The way to the folder, of which `shown` are to be seen, and -1 for some that are left out. If
-/// they don't fit, their end is what is in sight. Answers where they end.
+/// they don't fit, their end is what is in sight, or in touch mode the last name is shortened, that
+/// the rest stays in reach. Answers where they end.
 priv fn Bar.draw_crumbs(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Kit, crumbs: Vec<folio.desk.Crumb>, shown: Vec<i64>, box: folio.scene.Box, left: f64, right: f64, s: Look) -> f64 needs { folio.sys.Sys } {
     let t = k.theme.clone()
     let all = 0.0
     let widths: Vec<(f64, bool)> = []
+    let names: Vec<str> = []
     let line = k.style(14.0, 0)
     let slash = k.ink.width("/", line)
     for n in 0..shown.len() {
         let after = n > 0 && !(n == 1 && shown[0] == 0 && crumbs[0].name == "/")
-        let w = k.ink.width(name_of(crumbs, shown[n]), if n + 1 == shown.len() { k.bold(14.0, 0) } else { line })
+        names.push(name_of(crumbs, shown[n]))
+        let w = k.ink.width(names[n], if n + 1 == shown.len() { k.bold(14.0, 0) } else { line })
         all += w + (if n > 0 { 10.0 } else { 0.0 }) + (if after { slash + 10.0 } else { 0.0 })
         widths.push((w, after))
     }
     let room = std.num.max(right - left, 0.0)
+    if k.touch && all > room && shown.len() > 1 {
+        let n = shown.len() - 1
+        let (old, after) = widths[n]
+        names[n] = k.ink.fit(names[n], k.bold(14.0, 0), std.num.max(room - all + old, 0.0), true)
+        widths[n] = (k.ink.width(names[n], k.bold(14.0, 0)), after)
+        all += widths[n].0 - old
+    }
     b.shift = std.num.max(all - room, 0.0)
     let clip = folio.scene.box(left - 4.0, box.y, room + 8.0, box.h)
     let x = left - b.shift
@@ -203,7 +213,7 @@ priv fn Bar.draw_crumbs(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.K
         if lit && own.x >= clip.x { l.round(mut k.ink.masks, l.area(own.inset(-4.0, -4.0)), k.corner(4.0) * l.scale, folio.theme.over(t.ground, t.accent, 0.16), l.hair(), t.accent); l.lift() }
         let hover = if shown[n] < 0 { s.hover.0 == DOTS } else { s.hover.0 == CRUMB && s.hover.1.to_i64() == shown[n] }
         let color = if last || lit { t.bright } else if hover { t.ink } else { t.second }
-        let _ = k.ink.clipped(mut l, k.side(clip, box), own.x, mid, name_of(crumbs, shown[n]), if last { k.bold(14.0, color) } else { k.style(14.0, color) })
+        let _ = k.ink.clipped(mut l, k.side(clip, box), own.x, mid, names[n], if last { k.bold(14.0, color) } else { k.style(14.0, color) })
         let hit = own.inset(0.0 - margin, 0.0 - margin)
         if x + w > clip.x { l.hit(l.area(hit).and(l.area(k.side(clip, box))), if shown[n] < 0 { DOTS } else { CRUMB }, if shown[n] < 0 { 0 } else { shown[n].to_u32() }) }
         x += w
