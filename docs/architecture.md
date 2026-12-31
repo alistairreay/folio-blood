@@ -13,6 +13,7 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `work` | What a thread at work and the window's thread tell each other |
 | `mime` | File types from names and contents, their titles, and the kinds Folio knows |
 | `apps` | Desktop entries, which app opens which type, starting them, and the terminal |
+| `thumbs` | Thumbnails: the shared cache, reading pictures, thumbnailers, text on a page |
 | `bus` | D-Bus over its socket |
 | `scene` | A window as retained layers, and what changed in them |
 | `ink`, `raster`, `shaping`, `ligatures`, `pictures` | Text, icons and pictures, as masks and pixels all windows share |

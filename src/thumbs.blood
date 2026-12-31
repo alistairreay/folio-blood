@@ -1,0 +1,729 @@
+/// Thumbnails, as the freedesktop specification has them: one cache under ~/.cache/thumbnails for
+/// all programs, where a file's picture is named by the MD5 of its URI and is good as long as the
+/// file's modification time is the one noted in it. Pictures are read here; everything else goes
+/// through the thumbnailers in /usr/share/thumbnailers, with Poppler's pdftoppm for PDFs when none
+/// of them does. Nothing is made before a tile asks for it.
+///
+/// All of it blocks. Every thread that makes thumbnails has a `Thumbs` of its own.
+namespace folio.thumbs
+
+/// A picture as the window shows it: alpha, red, green and blue in a word, multiplied by the alpha.
+pub struct Image { pub w: i32 = 0, pub h: i32 = 0, pub pixels: Vec<u32> = [] }
+pub fn Image.is_empty(i: Image) -> bool { i.pixels.is_empty() }
+
+pub struct Thumbs {
+    pub types: folio.mime.Types,
+    /// The shared cache.
+    pub cache: str,
+    /// Where other machines' files are; a thumbnailer gets a link to those.
+    pub remote: str,
+    /// Milliseconds a thumbnailer may take.
+    pub patience: i64 = 15000,
+    /// Where .thumbnailer files are, the user's first.
+    places: Vec<str>,
+    /// The commands for types, once they were asked for.
+    commands: Map<str, str> = Map.new(),
+    looked: bool = false,
+    /// For files that are needed for a moment.
+    temporary: str,
+}
+
+pub fn Thumbs.new() -> Thumbs needs { folio.sys.Sys, std.sys.Env } {
+    let dirs = folio.mime.data_dirs()
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let places: Vec<str> = []
+    for d in dirs { places.push("$d/thumbnailers") }
+    Thumbs {
+        types: folio.mime.Types.load(dirs),
+        cache: "${std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? "$home/.cache"}/thumbnails",
+        remote: "/run/user/${folio.sys.Sys.getuid()}/gvfs",
+        places,
+        temporary: std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp",
+    }
+}
+
+// ---- names and times
+
+/// A file's name in the cache. The URI is written as Qt writes it, which is how the thumbnails
+/// Folio left there are named.
+pub fn key(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.crypto.md5(uri(path)) { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn uri(path: str) -> str { "file://${folio.text.encode(path, "/!$$&'()*+,;=:@[]")}" }
+
+/// The size its bucket of the cache holds.
+priv fn bucket(size: u64) -> u64 { if size <= 128 { 128 } else if size <= 256 { 256 } else if size <= 512 { 512 } else { 1024 } }
+priv fn Thumbs.kept_at(t: Thumbs, key: str, size: u64) -> str {
+    "${t.cache}/${match bucket(size) { 128 => "normal", 256 => "large", 512 => "x-large", _ => "xx-large" }}/$key.png"
+}
+priv fn Thumbs.failed_at(t: Thumbs, key: str) -> str { "${t.cache}/fail/folio/$key.png" }
+/// Pictures as sharp as the details show them are kept apart from the shared thumbnails, whose
+/// sizes stop at 1024: as a JPEG, or a PNG when something shows through, which reads back in a few
+/// milliseconds where a large picture takes half a second.
+priv fn Thumbs.sharp_at(t: Thumbs, key: str, size: u64) -> str { "${folio.text.parent_of(t.cache)}/folio/sharp/$size/$key" }
+
+/// Whole seconds or milliseconds of a time in nanoseconds.
+priv fn whole(time: i64, unit: i64) -> i64 { let rest = time % unit; (time - if rest < 0 { rest + unit } else { rest }) / unit }
+
+/// Markers say which round of thumbnailing failed. Ones from before a fix are tried again once.
+priv const ROUND: str = "3"
+
+// ---- PNG texts
+
+/// A text that a PNG carries.
+priv fn text_in(d: [u8], key: str) -> str {
+    let at: u64 = 8
+    while at + 12 <= d.len() {
+        let len = std.bytes.load_u32_be(d, at).to_u64()
+        if len > d.len() - at - 12 { return "" }
+        let body = d[at + 8..at + 8 + len]
+        let kind = d[at + 4..at + 8]
+        let end = std.bytes.find_byte(body, 0, len, 0)
+        let name: [u8] = key
+        if end < len && body[0..end] == name {
+            if kind == b"tEXt" { return std.text.from_utf8_lossy(body[end + 1..]) }
+            // Qt packs long ones.
+            if kind == b"zTXt" && end + 2 <= len {
+                let plain = std.compress.deflate.inflate_zlib(body[end + 2..], std.compress.deflate.Options { max_out: 65536 }) catch { _ => return "" }
+                return std.text.from_utf8_lossy(plain.view_of())
+            }
+        }
+        if kind == b"IEND" { break }
+        at += 12 + len
+    }
+    ""
+}
+
+/// Whether a thumbnail, or the marker of a failure, was made of a file as it was last changed. The
+/// specification's time is in whole seconds, which a file saved twice within one matches; Folio's
+/// own have the milliseconds too.
+priv fn made_for(d: [u8], modified: i64) -> bool {
+    let exact = text_in(d, "X-Folio::MTime")
+    text_in(d, "Thumb::MTime") == "${whole(modified, 1_000_000_000)}" && (exact.is_empty() || exact == "${whole(modified, 1_000_000)}")
+}
+
+/// Writes a picture into the cache with what the specification wants to be told. Only their owner
+/// may read such copies of private pictures.
+priv fn Thumbs.write(t: Thumbs, target: str, path: str, modified: i64, i: Image, move more: (str, str)) needs { folio.sys.Sys } {
+    let png = image.png_encode(plain(i)) catch { _ => return }
+    let out = std.bytes.Bytes.new()
+    // After the signature and the header, which are always this long.
+    out.push_bytes(png[..33])
+    for (key, value) in [more, ("Thumb::URI", uri(path)), ("Thumb::MTime", "${whole(modified, 1_000_000_000)}"), ("X-Folio::MTime", "${whole(modified, 1_000_000)}")] {
+        out.push_u32_be((key.len() + 1 + value.len()).to_u32())
+        let from = out.len()
+        out.push_str("tEXt$key\0$value")
+        out.push_u32_be(std.hash.crc32(out.view_of()[from..]))
+    }
+    out.push_bytes(png[33..])
+    if folio.sys.make_dirs(folio.text.parent_of(target)) == 0 { let _ = folio.sys.replace_file(target, out.view_of()) }
+}
+
+/// Back to what the encoders take: red, green, blue and alpha, not multiplied.
+priv fn plain(i: Image) -> image.Image {
+    let out: Vec<u8> = Vec.with_capacity(i.pixels.len() * 4)
+    for v in i.pixels {
+        let a = v >> 24
+        for shift in [16u32, 8u32, 0u32] {
+            let c = v >> shift & 255
+            out.push((if a == 255 || a == 0 { c } else { std.num.min((c * 255 + a / 2) / a, 255) }).to_u8())
+        }
+        out.push(a.to_u8())
+    }
+    image.Image { w: i.w.to_u32(), h: i.h.to_u32(), pixels: move out }
+}
+
+// ---- reading pictures
+
+/// The most bytes of a file and the most pixels of a picture that are looked at.
+priv const MOST: u64 = 268435456
+priv const CAPS: image.Caps = image.Caps { max_pixels: 67108864 }
+
+priv fn shown(i: image.Image) -> Image { Image { w: i.w.to_i32(), h: i.h.to_i32(), pixels: folio.pictures.from_rgba(i.pixels.view_of()) } }
+
+/// The size at which a picture fits into a square, its shape kept.
+priv fn fitted(w: u64, h: u64, size: u64) -> (u64, u64) {
+    let wide = size * w / h
+    if wide <= size { (std.num.max(wide, 1), size) } else { (size, std.num.max(size * h / w, 1)) }
+}
+
+/// Whether Folio reads pictures of a type itself.
+priv fn reads(mime: str) -> bool {
+    match mime {
+        "image/png" | "image/apng" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/tiff" | "image/qoi" | "image/x-qoi" | "image/x-tga" | "image/x-portable-pixmap" | "image/x-portable-anymap" | "image/vnd.microsoft.icon" => true,
+        _ => is_drawing(mime),
+    }
+}
+priv fn is_drawing(mime: str) -> bool { mime.starts_with("image/svg") }
+
+/// A drawing, unpacked when it is an .svgz.
+priv fn drawing(d: [u8]) -> Vec<u8> {
+    if d.len() > 2 && d[0] == 0x1f && d[1] == 0x8b { return std.compress.gzip.decompress(d, MOST) catch { _ => [] } }
+    let out: Vec<u8> = []
+    out.push_bytes(d)
+    out
+}
+
+/// A picture no larger than `size` on its longest side, or nothing when this can't be read.
+/// Drawings are drawn at that size when `grow` says so; a small picture of pixels never grows.
+priv fn picture(d: [u8], mime: str, size: u64, grow: bool) -> Option<Image> {
+    if is_drawing(mime) {
+        let doc = drawing(d)
+        let own = svg.probe_svg_viewport(doc, 0, 0) catch { _ => return .None }
+        let (w, h) = if grow || std.num.max(own.width, own.height) > size { fitted(own.width, own.height, size) } else { (own.width, own.height) }
+        let s = svg.render(doc, w, h) catch { _ => return .None }
+        return .Some(Image { w: s.width.to_i32(), h: s.height.to_i32(), pixels: folio.pictures.from_rgba(s.pixels.view_of()) })
+    }
+    if icon(d) is .Some(i) { return .Some(reduced(i, size)) }
+    let head = image.inspect(d, CAPS) catch { _ => return .None }
+    if head.format != .Jpeg {
+        let i = image.decode(d, CAPS) catch { _ => return .None }
+        return .Some(if head.format == .Tiff { turned(reduced(i, size), orientation(d)) } else { reduced(i, size) })
+    }
+    // A JPEG is made of blocks that can be read at an eighth, a quarter or half of their size.
+    let longest = std.num.max(head.w, head.h).to_u64()
+    let eighths: u32 = 1
+    while eighths < 8 && longest * eighths.to_u64() < size * 8 { eighths *= 2 }
+    let i = image.jpeg_decode(d, CAPS, eighths) catch { _ => return .None }
+    .Some(turned(reduced(i, size, .Some((head.w.to_u64(), head.h.to_u64()))), orientation(exif(d))))
+}
+/// `full` is the size of the picture when `i` was read smaller than it is.
+priv fn reduced(i: image.Image, size: u64, full: Option<(u64, u64)> = .None) -> Image {
+    let (w, h) = full ?? (i.w.to_u64(), i.h.to_u64())
+    if w <= size && h <= size { return shown(i) }
+    let (w, h) = fitted(w, h, size)
+    let small = image.resize_with_cap(i, w.to_u32(), h.to_u32(), CAPS.max_pixels) catch { _ => return Image {} }
+    shown(small)
+}
+
+/// The largest picture of a Windows icon: a PNG, or a bitmap with a mask of what shows through.
+priv fn icon(d: [u8]) -> Option<image.Image> {
+    if d.len() < 22 || d[0..4] != b"\0\0\x01\0" { return .None }
+    let best: u64 = 0
+    let part = d[0..0]
+    for i in 0..std.bytes.load_u16_le(d, 4).to_u64() {
+        let at = 6 + i * 16
+        if at + 16 > d.len() { break }
+        let wide = if d[at] == 0 { 256 } else { d[at].to_u64() }
+        let from = std.bytes.load_u32_le(d, at + 12).to_u64()
+        let len = std.bytes.load_u32_le(d, at + 8).to_u64()
+        if wide * 64 + d[at + 6].to_u64() > best && from + len <= d.len() && len > 40 { best = wide * 64 + d[at + 6].to_u64(); part = d[from..from + len] }
+    }
+    if part.is_empty() { return .None }
+    if part[0..4] == b"\x89PNG" { return (try image.decode(part, CAPS)).ok() }
+    // The height of the bitmap counts the mask's rows, which follow its own.
+    let own = std.bytes.Bytes.new()
+    own.push_bytes(part[0..8])
+    own.push_u32_le(std.bytes.load_u32_le(part, 8) / 2)
+    own.push_bytes(part[12..])
+    let i = image.bmp_decode_dib(own.view_of(), CAPS) catch { _ => return .None }
+    let row = (i.w.to_u64() + 31) / 32 * 4
+    let depth = std.bytes.load_u16_le(part, 14)
+    if part.len() < row * i.h.to_u64() { return .Some(move i) }
+    let from = part.len() - row * i.h.to_u64()
+    for y in 0..i.h.to_u64() { for x in 0..i.w.to_u64() {
+        let below = i.h.to_u64() - 1 - y
+        let hidden = (part[from + below * row + x / 8].to_u32() >> (7 - x % 8).to_u32()) & 1 == 1
+        i.pixels[(y * i.w.to_u64() + x) * 4 + 3] = if depth == 32 { part[std.bytes.load_u32_le(part, 0).to_u64() + (below * i.w.to_u64() + x) * 4 + 3] } else if hidden { 0 } else { 255 }
+    } }
+    .Some(move i)
+}
+
+/// The Exif part of a JPEG, which is laid out as a TIFF file.
+priv fn exif(d: [u8]) -> [u8] from { d } {
+    let at: u64 = 2
+    while at + 10 < d.len() && d[at] == 0xff && d[at + 1] != 0xda {
+        let len = std.bytes.load_u16_be(d, at + 2).to_u64()
+        if d[at + 1] == 0xe1 && d[at + 4..at + 8] == b"Exif" { return d[at + 10..std.num.min(at + 2 + len, d.len())] }
+        at += 2 + len
+    }
+    d[0..0]
+}
+/// How a TIFF's first picture is to be turned: 1 to 8.
+priv fn orientation(d: [u8]) -> u8 {
+    if d.len() < 8 { return 1 }
+    let little = d[0] == 'I'
+    let first = (if little { std.bytes.load_u32_le(d, 4) } else { std.bytes.load_u32_be(d, 4) }).to_u64()
+    for i in 0..short(d, first, little) {
+        let at = first + 2 + i * 12
+        if short(d, at, little) == 0x112 { let v = short(d, at + 8, little); return if v >= 1 && v <= 8 { v.to_u8() } else { 1 } }
+    }
+    1
+}
+priv fn short(d: [u8], at: u64, little: bool) -> u64 { if at + 2 > d.len() { 0 } else if little { std.bytes.load_u16_le(d, at).to_u64() } else { std.bytes.load_u16_be(d, at).to_u64() } }
+/// A picture turned and mirrored as its camera noted.
+priv fn turned(move i: Image, how: u8) -> Image {
+    if how < 2 { return i }
+    let across = how > 4
+    let mirrored = how == 2 || how == 3 || how >= 7
+    let flipped = how == 3 || how == 4 || how == 6 || how == 7
+    let (w, h) = (i.w.to_u64(), i.h.to_u64())
+    let (wide, high) = if across { (h, w) } else { (w, h) }
+    let out: Vec<u32> = Vec.with_capacity(i.pixels.len())
+    for y in 0..high { for x in 0..wide {
+        let (u, v) = if across { (y, x) } else { (x, y) }
+        out.push(i.pixels[(if flipped { h - 1 - v } else { v }) * w + if mirrored { w - 1 - u } else { u }])
+    } }
+    Image { w: wide.to_i32(), h: high.to_i32(), pixels: move out }
+}
+
+/// How large a picture is, as it is shown, from its head; zeros when it can't be told.
+pub fn size_of(path: str) -> (i32, i32) needs { folio.sys.Sys } {
+    for most in [262144u64, MOST] {
+        let data = folio.sys.read_file(path, most)
+        let d = data.view_of()
+        if image.probe(d, CAPS) is .Some(head) {
+            let how = if head.format == .Jpeg { orientation(exif(d)) } else if head.format == .Tiff { orientation(d) } else { 1 }
+            return if how > 4 { (head.h.to_i32(), head.w.to_i32()) } else { (head.w.to_i32(), head.h.to_i32()) }
+        }
+        if data.len() < most { break }
+    }
+    (0, 0)
+}
+
+// ---- thumbnailers
+
+/// Reads what is installed. The user's own win over the system's; within a directory, the file that
+/// names a type itself wins over one that names an alias of it.
+priv fn Thumbs.look(mut t: Thumbs) needs { folio.sys.Sys, std.sys.Env } {
+    t.looked = true
+    for n in 0..t.places.len() {
+        let place = t.places[t.places.len() - 1 - n].clone()
+        let named: Vec<(str, str)> = []
+        for file in folio.sys.names(place) {
+            if !file.ends_with(".thumbnailer") { continue }
+            let exec = ""
+            let try_exec = ""
+            let mimes: Vec<str> = []
+            folio.apps.each_key(folio.sys.read_text("$place/$file"), "Thumbnailer Entry") { key, value =>
+                match key {
+                    "Exec" => { exec = value.to_owned() },
+                    "TryExec" => { try_exec = value.to_owned() },
+                    "MimeType" => { mimes = folio.apps.items(value) },
+                    _ => {},
+                }
+            }
+            // One left behind by a program that is gone would mark every file as failed.
+            let argv = folio.apps.words(exec) ?? []
+            if argv.is_empty() || folio.child.find(argv[0]).is_empty() || !try_exec.is_empty() && folio.child.find(try_exec).is_empty() { continue }
+            for m in mimes {
+                let _ = t.commands.insert(t.types.unaliased(m), exec.clone())
+                named.push((m.clone(), exec.clone()))
+            }
+        }
+        for (m, exec) in named { let _ = t.commands.insert(m.clone(), exec.clone()) }
+    }
+}
+
+/// The command that makes thumbnails of a type, or nothing.
+pub fn Thumbs.command_for(mut t: Thumbs, mime: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+    if !t.looked { t.look() }
+    if t.commands.get_view(mime) is .Some(c) { c.to_owned() } else { "" }
+}
+
+/// Fills in a thumbnailer's command. Each code is read once, so a name that holds one arrives as it is.
+priv fn filled(command: str, input: str, output: str, size: u64) -> Vec<str> {
+    let argv: Vec<str> = []
+    for word in folio.apps.words(command) ?? [] {
+        let d: [u8] = word
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0
+        while i < d.len() {
+            let code = if d[i] == '%' && i + 1 < d.len() { d[i + 1] } else { 0 }
+            i += 2
+            match code {
+                'i' => out.push_str(input),
+                'u' => out.push_str(uri(input)),
+                'o' => out.push_str(output),
+                's' => out.push_str("$size"),
+                '%' => out.push_byte('%'),
+                _ => { i -= 1; out.push_byte(d[i - 1]) },
+            }
+        }
+        argv.push(std.text.from_utf8_lossy(out.view_of()))
+    }
+    argv
+}
+
+/// Runs a helper to its end; true when it ended well. Past its time, or when nobody waits for the
+/// picture any more, it is stopped with all that it started.
+priv fn Thumbs.run(t: Thumbs, move argv: Vec<str>, job: folio.work.Job) -> bool needs { folio.sys.Sys } {
+    let p = folio.child.plan(move argv)
+    p.detached = true
+    let .Ok(c) = folio.child.start(p) else { return false }
+    let end = folio.sys.now_ms() + t.patience
+    loop {
+        if c.ended() is .Some(code) { return code == 0 }
+        if job.stopped() || folio.sys.now_ms() >= end { break }
+        let _ = folio.sys.wait(-1, 10)
+    }
+    let _ = folio.sys.Sys.kill(0 - c.pid, 9)
+    let _ = c.ended(true)
+    false
+}
+
+/// A folder of its own for a moment.
+priv fn Thumbs.scratch(t: Thumbs) -> str needs { folio.sys.Sys } {
+    for _ in 0..100 {
+        let d = "${t.temporary}/folio-${folio.sys.Sys.getpid()}-${std.perf.now_ns()}"
+        if folio.sys.mkdir(d, 0o700) == 0 { return d }
+    }
+    ""
+}
+priv fn clear(folder: str) needs { folio.sys.Sys } {
+    for name in folio.sys.names(folder) { if folio.sys.unlink("$folder/$name") != 0 { clear("$folder/$name") } }
+    let _ = folio.sys.rmdir(folder)
+}
+
+/// Lets a thumbnailer make a picture; with no command, pdftoppm draws a PDF's first page.
+priv fn Thumbs.ask(t: Thumbs, command: str, path: str, size: u64, job: folio.work.Job) -> Image needs { folio.sys.Sys } {
+    let dir = t.scratch()
+    if dir.is_empty() { return Image {} }
+    let output = "$dir/page.png"
+    let argv: Vec<str> = if command.is_empty() { ["pdftoppm", "-f", "1", "-l", "1", "-singlefile", "-png", "-scale-to", "$size", path.clone(), "$dir/page"] } else {
+        // One that is given an address asks GIO for the file, and GIO turns one on another machine
+        // back into its address there, which most can't open. A link reads the same and stays a file.
+        let input = path.clone()
+        if path.starts_with("${t.remote}/") {
+            let ending = folio.text.extension(folio.text.name_of(path))
+            let link = if ending.is_empty() { "$dir/input" } else { "$dir/input.$ending" }
+            if folio.sys.symlink(path, link) == 0 { input = link }
+        }
+        filled(command, input, output, size)
+    }
+    // This frames the picture as a strip of film; the tile marks a video with a badge of its own.
+    if folio.text.name_of(argv[0]) == "ffmpegthumbnailer" { argv.retain { a => a != "-f" } }
+    let out = Image {}
+    if t.run(move argv, job) { out = picture(folio.sys.read_file(output, MOST).view_of(), "image/png", MOST, false) ?? Image {} }
+    clear(dir)
+    out
+}
+
+// ---- thumbnails
+
+/// What the cache has of a file.
+pub enum Found { Miss, Failed, Hit(Image) }
+
+/// Whether a file can have a thumbnail: it is one, and not itself in the cache.
+priv fn Thumbs.time_of(t: Thumbs, path: str) -> Option<i64> needs { folio.sys.Sys } {
+    let .Some(s) = folio.sys.stat(path) else { return .None }
+    if s.is_file() && !path.starts_with("${t.cache}/") { .Some(s.modified) } else { .None }
+}
+
+/// The thumbnail the cache has at a size. Looks at the cache before the file, so that a miss never
+/// waits for a slow disk.
+pub fn Thumbs.find(t: Thumbs, path: str, size: u64) -> Found needs { folio.sys.Sys } {
+    let key = key(path)
+    let kept = folio.sys.read_file(t.kept_at(key, size), MOST)
+    let marker = folio.sys.read_file(t.failed_at(key))
+    if kept.is_empty() && marker.is_empty() { return .Miss }
+    let .Some(modified) = t.time_of(path) else { return .Failed }
+    if made_for(kept.view_of(), modified) && picture(kept.view_of(), "image/png", MOST, false) is .Some(i) { return .Hit(i) }
+    if made_for(marker.view_of(), modified) && text_in(marker.view_of(), "X-Folio::Round") == ROUND { .Failed } else { .Miss }
+}
+
+/// A fresh thumbnail of any size the cache has, the smallest first; empty when there is none.
+pub fn Thumbs.any(t: Thumbs, path: str) -> Image needs { folio.sys.Sys } {
+    let .Some(modified) = t.time_of(path) else { return Image {} }
+    let key = key(path)
+    for size in [128u64, 256u64, 512u64, 1024u64] {
+        let kept = folio.sys.read_file(t.kept_at(key, size), MOST)
+        if !made_for(kept.view_of(), modified) || text_in(kept.view_of(), "Thumb::URI") != uri(path) { continue }
+        if picture(kept.view_of(), "image/png", MOST, false) is .Some(i) && std.num.max(i.w, i.h).to_u64() <= size { return i }
+    }
+    Image {}
+}
+
+/// What came of making a picture. `Thumbs.keep` puts it into the cache, after it was shown.
+pub struct Made {
+    pub image: Image,
+    keep: Keep = .Nothing,
+    path: str,
+    size: u64,
+    /// The file's time from before it was read: saved over meanwhile, it is made again.
+    modified: i64 = 0,
+}
+@derive(Copy, Eq)
+enum Keep { Nothing, Thumbnail, Failure, Sharp }
+
+/// Makes a thumbnail, or takes it from the cache. `mime` is the file's type by its name; `image/*`
+/// asks for any picture. Stopped early, it says nothing about the file.
+pub fn Thumbs.make(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job) -> Made needs { folio.sys.Sys, std.sys.Env } {
+    let made = Made { image: Image {}, path: path.clone(), size }
+    if job.stopped() { return made }
+    match t.find(path, size) { .Hit(i) => { made.image = move i; return made }, .Failed => return made, .Miss => {} }
+    let .Some(modified) = t.time_of(path) else { return made }
+    made.modified = modified
+    let named = if mime.ends_with("/*") { t.types.by_name(folio.text.name_of(path)) } else { mime.clone() }
+    let tried = false
+    made.image = t.generate(path, t.types.sniffed(path, named), bucket(size), job, mut tried)
+    if !made.image.is_empty() { made.keep = .Thumbnail } else if tried && !job.stopped() { made.keep = .Failure }
+    made
+}
+
+/// `tried` says whether anything here could take the file.
+priv fn Thumbs.generate(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job, mut tried: bool) -> Image needs { folio.sys.Sys, std.sys.Env } {
+    let none = Image {}
+    if reads(mime) {
+        tried = true
+        let data = folio.sys.read_file(path, MOST)
+        if job.stopped() { return none }
+        if picture(data.view_of(), mime, size, true) is .Some(i) && !i.is_empty() { return i }
+    }
+    let command = t.command_for(mime)
+    if command.is_empty() && (mime != "application/pdf" || folio.child.find("pdftoppm").is_empty()) || job.stopped() { return none }
+    tried = true
+    let i = t.ask(command, path, size, job)
+    if std.num.max(i.w, i.h).to_u64() <= size { return i }
+    reduced(plain(i), size)
+}
+
+/// A picture `size` pixels long on its longest side, as the details show it: read from the file when
+/// it is that small, from Folio's own cache when it has one, and made otherwise. A picture that
+/// can't be read here gets the largest thumbnail instead.
+pub fn Thumbs.sharp(mut t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job) -> Made needs { folio.sys.Sys, std.sys.Env } {
+    let made = Made { image: Image {}, path: path.clone(), size }
+    let .Some(s) = folio.sys.stat(path) else { return made }
+    if !s.is_file() || job.stopped() { return made }
+    made.modified = s.modified
+    made.image = t.sharp_kept(path, size, s.modified)
+    if !made.image.is_empty() { return made }
+    let real = t.types.sniffed(path, mime)
+    if !reads(real) { return t.make(path, mime, 1024, job) }
+    let data = folio.sys.read_file(path, MOST)
+    if job.stopped() { return made }
+    made.image = picture(data.view_of(), real, size, false) ?? Image {}
+    if made.image.is_empty() { return t.make(path, mime, 1024, job) }
+    // One that was small enough is read as quickly the next time.
+    if std.num.max(made.image.w, made.image.h).to_u64() == size { made.keep = .Sharp }
+    made
+}
+/// The sharp picture that is kept, if it has the file's own time.
+priv fn Thumbs.sharp_kept(t: Thumbs, path: str, size: u64, modified: i64) -> Image needs { folio.sys.Sys } {
+    let at = t.sharp_at(key(path), size)
+    for ending in ["jpg", "png"] {
+        let .Some(s) = folio.sys.stat("$at.$ending") else { continue }
+        if whole(s.modified, 1_000_000) != whole(modified, 1_000_000) { continue }
+        if picture(folio.sys.read_file("$at.$ending", MOST).view_of(), "image/png", MOST, false) is .Some(i) { return i }
+    }
+    Image {}
+}
+
+/// Puts what was made into the cache, or notes that it can't be made.
+pub fn Thumbs.keep(t: Thumbs, made: Made) needs { folio.sys.Sys } {
+    let key = key(made.path)
+    match made.keep {
+        .Nothing => {},
+        .Thumbnail => t.write(t.kept_at(key, made.size), made.path, made.modified, made.image, ("Software", "folio")),
+        .Failure => t.write(t.failed_at(key), made.path, made.modified, Image { w: 1, h: 1, pixels: [0] }, ("X-Folio::Round", ROUND)),
+        .Sharp => {
+            let clear = made.image.pixels.any { v => v >> 24 != 255 }
+            let i = plain(made.image)
+            let d = try { if clear { image.png_encode(i)? } else { image.jpeg_encode_420(i, 90)? } } catch { _ => return }
+            let target = "${t.sharp_at(key, made.size)}.${if clear { "png" } else { "jpg" }}"
+            if folio.sys.make_dirs(folio.text.parent_of(target)) == 0 && folio.sys.replace_file(target, d.view_of()) == 0 { let _ = folio.sys.set_times(target, made.modified, made.modified) }
+        },
+    }
+}
+
+// ---- text
+
+/// The first lines of a text file, or nothing when it only claims to be text.
+pub fn text_head(path: str) -> str needs { folio.sys.Sys } {
+    // Only a file: reading a pipe that is named like text would wait for someone to write to it.
+    if !(folio.sys.stat(path) is .Some(s) && s.is_file()) { return "" }
+    let head = folio.sys.read_file(path, 4096)
+    let d = head.view_of()
+    if std.bytes.find_byte(d, 0, d.len(), 0) < d.len() { return "" }
+    // A cut through a character at the very end is fine.
+    if d.len() < 4096 { return std.text.from_utf8_slice(d) catch { _ => "" } }
+    std.text.from_utf8_lossy(d)
+}
+
+/// A text file's first lines on a page in the theme's colours: as many as fit, not wrapped. `ink`
+/// has a font whose letters are all as wide. Never kept, since the colours follow the theme.
+pub fn text_page(path: str, size: u64, paper: u32, color: u32, mut ink: folio.ink.Ink) -> Image needs { folio.sys.Sys } {
+    let text = text_head(path)
+    if text.is_empty() { return Image {} }
+    // A little narrower than tall, so that it still looks like a page.
+    let s = folio.scene.Scene.new(1)
+    s.w = (size.to_f64() * 0.85 + 0.5).floor().to_i32()
+    s.h = size.to_i32()
+    s.page = paper
+    let margin = s.w.to_f64() * 0.08
+    let style = folio.ink.Style { size: std.num.max(6, size / 17).to_f64(), color }
+    let step = ink.line_height(style.size)
+    ink.scale = 1.0
+    s.layers[0].begin(1.0)
+    // Long lines stop at the margin rather than at the edge of the page.
+    s.layers[0].box = folio.scene.Area { x0: margin.to_i32(), y0: 0, x1: (s.w.to_f64() - margin).to_i32(), y1: s.h }
+    let y = margin
+    for line in std.text.split(text, "\n") {
+        if y + step > size.to_f64() - margin { break }
+        let _ = ink.text(mut s.layers[0], margin, y, std.text.replace(folio.text.before(line, "\r"), "\t", "    "), style)
+        y += step
+    }
+    s.layers[0].end()
+    let out = Image { w: s.w, h: s.h }
+    folio.soft.paint(s, ink, s.whole(), mut out.pixels)
+    out
+}
+
+/// A PNG of one colour.
+priv fn sample(w: u32, h: u32, color: u32) -> Vec<u8> { image.png_encode(plain(Image { w: w.to_i32(), h: h.to_i32(), pixels: Vec.filled((w * h).to_u64(), color) })) catch { _ => [] } }
+priv fn put(path: str, d: [u8]) needs { folio.sys.Sys } { let _ = folio.sys.make_dirs(folio.text.parent_of(path)); let _ = folio.sys.replace_file(path, d, 0o755) }
+priv fn empty(d: str) -> Thumbs needs { folio.sys.Sys } {
+    Thumbs { types: folio.mime.Types.load(["/usr/share"]), cache: "$d/cache/thumbnails", remote: "$d/gvfs", patience: 5000, places: ["$d/tools"], temporary: "$d/tmp" }
+}
+/// Makes a thumbnail and keeps it, as a tile does.
+priv fn load(mut t: Thumbs, path: str, mime: str, size: u64) -> Image needs { folio.sys.Sys, std.sys.Env } {
+    let job = folio.work.Job.new()
+    let made = t.make(path, mime, size, job)
+    job.release()
+    t.keep(made)
+    move made.image
+}
+
+test "thumbnails follow the shared cache" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-thumbs")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = empty(d)
+        let file = "$d/a [1] ü.png"
+        put(file, sample(800, 400, 0xffff0000))
+        assert uri("/a [1] ü&%.png") == "file:///a%20[1]%20%C3%BC&%25.png" && key("/a") == "015d15b77423dd0879dafd0916b42aae"
+        assert t.any(file).is_empty() && !folio.sys.exists(t.cache) && t.find(file, 256) is .Miss
+        let i = load(mut t, file, "image/png", 256)
+        assert i.w == 256 && i.h == 128 && i.pixels[0] == 0xffff0000
+        // Under the specification's name, with its texts, for its owner alone.
+        let kept = "${t.cache}/large/${key(file)}.png"
+        let texts = folio.sys.read_file(kept)
+        assert text_in(texts.view_of(), "Thumb::URI") == uri(file) && !text_in(texts.view_of(), "Thumb::MTime").is_empty() && text_in(texts.view_of(), "Software") == "folio"
+        assert (folio.sys.stat(kept) is .Some(s) && s.mode & 0o777 == 0o600) && (folio.sys.stat(t.cache) is .Some(s) && s.mode & 0o777 == 0o700)
+        // One that is fresh is taken as it is, whoever made it.
+        let .Some(s) = folio.sys.stat(file) else { return }
+        t.write(kept, file, s.modified, Image { w: 2, h: 1, pixels: [0xff0000ff, 0x80000080] }, ("Software", "other"))
+        let again = load(mut t, file, "image/png", 256)
+        assert again.w == 2 && again.pixels == [0xff0000ff, 0x80000080] && t.any(file).w == 2 && t.find(file, 200) is .Hit(_)
+        // Saved over within the same second, it is made again.
+        assert folio.sys.set_times(file, 0, s.modified + 2_000_000) == 0 && t.find(file, 256) is .Miss && load(mut t, file, "image/png", 256).w == 256
+        // Small pictures stay as they are, drawings are drawn at the size.
+        put("$d/small.png", sample(32, 16, 0xff00ff00))
+        put("$d/small.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"12\" viewBox=\"0 0 24 12\"><rect width=\"24\" height=\"12\" fill=\"#ff0000\"/></svg>")
+        assert load(mut t, "$d/small.png", "image/png", 256).w == 32
+        let red = load(mut t, "$d/small.svg", "image/svg+xml", 256)
+        assert red.w == 256 && red.h == 128 && red.pixels[2570] == 0xffff0000
+        // The cache's own files have none.
+        assert load(mut t, kept, "image/png", 128).is_empty()
+    } }
+}
+
+test "sharp pictures are kept until the file changes" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-thumbs")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = empty(d)
+        let job = folio.work.Job.new()
+        put("$d/big.png", sample(1500, 1000, 0xff008080))
+        put("$d/clear.png", sample(600, 300, 0x80004040))
+        put("$d/small.png", sample(400, 300, 0xff008080))
+        let made = t.sharp("$d/big.png", "image/png", 512, job)
+        assert made.image.w == 512 && made.image.h == 341 && made.keep == .Sharp
+        t.keep(made)
+        let kept = "$d/cache/folio/sharp/512/${key("$d/big.png")}.jpg"
+        let (.Some(file), .Some(copy)) = (folio.sys.stat("$d/big.png"), folio.sys.stat(kept)) else { job.release(); assert false; return }
+        assert copy.modified == file.modified && copy.mode & 0o777 == 0o600
+        let again = t.sharp("$d/big.png", "image/png", 512, job)
+        assert again.keep == .Nothing && again.image.w == 512 && again.image.h == 341
+        assert folio.sys.set_times("$d/big.png", 0, file.modified + 60_000_000_000) == 0 && t.sharp("$d/big.png", "image/png", 512, job).keep == .Sharp
+        let clear = t.sharp("$d/clear.png", "image/png", 256, job)
+        t.keep(clear)
+        assert folio.sys.exists("$d/cache/folio/sharp/256/${key("$d/clear.png")}.png") && t.sharp("$d/clear.png", "image/png", 256, job).image.pixels[0] == 0x80004040
+        let small = t.sharp("$d/small.png", "image/png", 1024, job)
+        assert small.keep == .Nothing && small.image.w == 400
+        job.stop()
+        assert t.sharp("$d/big.png", "image/png", 512, job).image.is_empty() && t.make("$d/big.png", "image/png", 128, job).keep == .Nothing
+        job.release()
+    } }
+}
+
+test "thumbnailers are asked, stopped and remembered when they fail" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-thumbs")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = empty(d)
+        let _ = folio.sys.make_dirs("$d/tmp")
+        put("$d/frame.png", sample(64, 32, 0xff00ff00))
+        put("$d/tools/copy.sh", "#!/bin/sh\ncp \"$$1\" \"$$2\" && printf %s \"$$3\" > \"$$0.said\"\n")
+        put("$d/tools/hang.sh", "#!/bin/sh\nsleep 300 &\necho $$! > \"$$0.helper\"\nwait\n")
+        for (name, exec, mimes) in [("copy", "\"$d/tools/copy.sh\" %i %o \"--size=%s,%s 100%% %u\"", "video/mp4"), ("frame", "/bin/cp \"$d/frame.png\" %o", "image/heif;image/x-dds;"), ("bad", "/bin/false %o", "image/x-broken;"),
+            ("hang", "\"$d/tools/hang.sh\" %i %o", "video/webm;"), ("gone", "$d/no-such-program %i %o", "video/ogg;"), ("link", "\"$d/tools/copy.sh\" $d/frame.png %o %u", "application/x-far")] {
+            put("$d/tools/$name.thumbnailer", "[Thumbnailer Entry]\nTryExec=/bin/sh\nExec=$exec\nMimeType=$mimes\n")
+        }
+        assert t.command_for("video/mp4").starts_with("\"$d") && t.command_for("video/ogg") == "" && t.command_for(t.types.unaliased("image/x-dds")) != ""
+        // A name with every code in it is still one file, by path and by address.
+        let clip = "$d/50%off %sale %up %in 100%%.mp4"
+        put(clip, sample(10, 20, 0xff0000ff))
+        assert load(mut t, clip, "video/mp4", 128).h == 20 && folio.sys.read_text("$d/tools/copy.sh.said") == "--size=128,128 100% ${uri(clip)}"
+        // Any picture goes to the thumbnailer for the one it names.
+        put("$d/photo.heic", "not one")
+        assert load(mut t, "$d/photo.heic", "image/*", 128).w == 64
+        // What nothing could make has not failed; what failed is remembered, with the round.
+        put("$d/bundle.zip", "not one")
+        put("$d/never.broken", "x")
+        assert load(mut t, "$d/bundle.zip", "application/zip", 128).is_empty() && !folio.sys.exists(t.failed_at(key("$d/bundle.zip")))
+        assert load(mut t, "$d/never.broken", "image/x-broken", 128).is_empty() && t.find("$d/never.broken", 128) is .Failed
+        let .Some(s) = folio.sys.stat("$d/frame.png") else { return }
+        t.write(t.failed_at(key("$d/frame.png")), "$d/frame.png", s.modified, Image { w: 1, h: 1, pixels: [0] }, ("X-Folio::Round", "2"))
+        assert load(mut t, "$d/frame.png", "image/png", 128).w == 64
+        // Past its time it is stopped with what it started.
+        t.patience = 300
+        put("$d/slow.webm", "not one")
+        assert load(mut t, "$d/slow.webm", "video/webm", 128).is_empty() && t.find("$d/slow.webm", 128) is .Failed
+        let helper = folio.text.before(folio.sys.read_text("$d/tools/hang.sh.helper"), "\n")
+        let state = folio.sys.read_text("/proc/$helper/stat")
+        assert !helper.is_empty() && (state.is_empty() || state.contains(") Z"))
+        // A file on another machine is handed over by a link, and kept under its own name.
+        t.patience = 5000
+        let far = "$d/gvfs/sftp:host=far/Order 42.PDF"
+        put(far, "%PDF")
+        assert load(mut t, far, "application/x-far", 128).w == 64 && !t.any(far).is_empty()
+        let given = folio.sys.read_text("$d/tools/copy.sh.said")
+        assert given.starts_with("file://$d/tmp/") && given.ends_with("/input.pdf") && folio.sys.names("$d/tmp").is_empty()
+    } }
+}
+
+test "pictures are turned as the camera noted, and icons and text have pages" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        // A 2 by 3 picture whose pixels are numbered; the first of each turned one, and its shape.
+        for (how, first, w) in [(1u8, 0u32, 2i32), (2, 1, 2), (3, 5, 2), (4, 4, 2), (5, 0, 3), (6, 4, 3), (7, 5, 3), (8, 1, 3)] {
+            let i = turned(Image { w: 2, h: 3, pixels: [0, 1, 2, 3, 4, 5] }, how)
+            assert i.w == w && i.pixels[0] == first && i.pixels.len() == 6
+        }
+        assert orientation(b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0") == 6 && orientation(b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x03\0\0\0") == 3 && orientation(b"nothing at all") == 1
+        // A JPEG that says it lies on its side, read at a quarter of its size and turned.
+        let jpeg = image.jpeg_encode(plain(Image { w: 800, h: 400, pixels: Vec.filled(320000, 0xffffffff) }), 80)?
+        let d = std.bytes.Bytes.new()
+        d.push_bytes(jpeg[0..2])
+        d.push_bytes(b"\xff\xe1\0\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0")
+        d.push_bytes(jpeg[2..])
+        assert picture(d.view_of(), "image/jpeg", 128, true) is .Some(i) && i.w == 64 && i.h == 128 && i.pixels[0] == 0xffffffff
+        // An icon with a bitmap of two pixels, the second of which is hidden.
+        let ico = b"\0\0\x01\0\x01\0\x02\x01\0\0\x01\0\x18\0\x34\0\0\0\x16\0\0\0\x28\0\0\0\x02\0\0\0\x02\0\0\0\x01\0\x18\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xff\0\0\xff\0\0\x40\0\0\0"
+        assert picture(ico, "image/vnd.microsoft.icon", 64, true) is .Some(i) && i.w == 2 && i.h == 1 && i.pixels == [0xffff0000, 0]
+        let dir = std.test.TempDir.new_in("/tmp", "folio-thumbs")?
+        let at = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        put("$at/blob.txt", b"abc\0def")
+        put("$at/bad.txt", b"abc\xffdef")
+        put("$at/notes.md", "# Packing\n\n- passport\n")
+        assert text_head("$at/blob.txt") == "" && text_head("$at/bad.txt") == "" && text_head(at) == "" && text_head("$at/notes.md") == "# Packing\n\n- passport\n"
+        put("$at/turned.jpg", d.view_of())
+        assert size_of("$at/turned.jpg") == (400, 800) && size_of("$at/notes.md") == (0, 0)
+    } }
+}
