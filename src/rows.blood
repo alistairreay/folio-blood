@@ -139,7 +139,7 @@ priv fn thing(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fo
 /// its length, or 0 without need for one.
 pub fn bar_height(view: f64, most: f64) -> f64 { if most <= 0.5 || view <= 0.0 { 0.0 } else { (view - 4.0) * std.num.max(view / (view + most), 8.0 / view) } }
 /// `across` is one that lies below what it scrolls.
-priv fn draw_bar(mut l: folio.scene.Layer, mut k: folio.kit.Kit, long: f64, across: bool, held: bool) {
+pub fn draw_bar(mut l: folio.scene.Layer, mut k: folio.kit.Kit, long: f64, across: bool, held: bool) {
     let color = folio.theme.over(k.theme.ground, k.theme.ink, if held { 0.5 } else { 0.28 })
     l.round(mut k.ink.masks, l.area(if across { folio.scene.box(0.0, 2.0, long, 4.0) } else { folio.scene.box(2.0, 0.0, 4.0, long) }), k.corner(2.0) * l.scale, color)
     l.end()
