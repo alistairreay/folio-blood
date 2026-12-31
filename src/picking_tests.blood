@@ -1,0 +1,307 @@
+/// What fingers do to files, after the tests of touch mode in the Folio this one follows.
+namespace folio.ui_tests
+
+/// A window in touch mode, as large as that.
+fn tablet(at: str, mode: folio.pane.Mode, wide: f64, high: f64, path: str = "") -> Win needs { folio.sys.Sys } {
+    let w = shows(at, mode, path)
+    w.kit.touch = true
+    w.wide = wide
+    w.high = high
+    // It is shown anew, for how a folder arrives there.
+    w.front.halves[0].pane = folio.pane.Pane.new(mut w.desk)
+    w.front.halves[0].pane.mode = mode
+    w.front.halves[0].pane.navigate(mut w.desk, if path.is_empty() { at.clone() } else { "$at/$path" })
+    w.settle()
+    w
+}
+/// A finger touches a place for a moment.
+fn Win.tap(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } { w.swipe([p]) }
+/// A finger goes along these places.
+fn Win.swipe(mut w: Win, way: [(f64, f64)]) needs { folio.sys.Sys } {
+    w.desk.now += 1000
+    folio.hand.press(mut w.front, mut w.hand, mut w.kit, mut w.desk, way[0].0, way[0].1, 0)
+    w.settle()
+    let at: u32 = 0
+    for p in way { at += 100; folio.hand.touch_move(mut w.front, mut w.hand, mut w.kit, mut w.desk, 0, p.0, p.1, at); w.settle() }
+    folio.hand.touch_up(mut w.front, mut w.hand, mut w.kit, mut w.desk, 0, at + 100, 0.0)
+    w.settle()
+}
+/// The middle of a tile's picture.
+fn Win.tile(w: Win, name: str) -> (f64, f64) {
+    let p = w.pane()
+    let row = p.here.folder.row_named(name)
+    let b = folio.tiles.art(p.grid, folio.scene.box((row % p.grid.columns).to_f64() * p.grid.wide, p.place_of(row).0, p.grid.wide, p.grid.high))
+    (p.here.box.x + b.x + b.w / 2.0, p.here.box.y + b.y + b.h / 2.0 - p.here.scroll.at)
+}
+/// A button of the bar at the foot, or nowhere.
+fn Win.act(w: Win, what: u32) -> (f64, f64) { w.on(.Act(0, what)) }
+/// Select mode with the first `n` files selected.
+fn Win.picks(mut w: Win, n: u64) needs { folio.sys.Sys } { folio.picking.pick(mut w.front, 0, true); w.settle(); for r in 0..n { w.tap(w.at_row(.Here, r)) } }
+/// How often something was drawn until now.
+fn Win.drawn(w: Win) -> u64 { let n: u64 = 0; for l in w.front.scene.layers { n += l.version.to_u64() }; n }
+fn Win.bar_high(w: Win) -> f64 { let p = w.pane(); w.high - p.view.bottom() }
+
+test "touch mode lays the files out by the window's width" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = tablet(made(["a", "b", "c", "d", "e", "f", "sub/deep/x"]), .Grid, 1024.0, 768.0)
+        // Beside the sidebar. The details take two of five columns, and those that are left stay.
+        let v = w.pane().view
+        assert v.x == 191.0 + 24.0 && w.pane().details.right() == 1024.0 && w.pane().details.bottom() == 768.0
+        assert w.pane().grid.columns == 3 && w.pane().details.w >= 300.0 && w.pane().details.w < 340.0 && v.right() == w.pane().details.x
+        let wide = w.pane().grid.wide
+        w.front.detailed = false
+        w.settle()
+        assert w.pane().grid.columns == 5 && w.pane().grid.wide == wide && w.pane().details.w == 0.0 && w.pane().view.right() == 1024.0
+        w.front.detailed = true
+        w.front.halves[0].pane.set_mode(mut w.desk, .List)
+        w.settle()
+        assert w.pane().grid.high == 48.0 && w.pane().details.w == 300.0 && w.pane().view.x == 191.0 + 20.0
+        // Upright, the files have all of the width.
+        w.wide = 768.0
+        w.settle()
+        assert w.pane().view.x == 20.0 && w.pane().view.right() == 768.0 && w.pane().details.w == 0.0
+        // A phone has two tiles beside each other, however narrow it is.
+        w.front.halves[0].pane.set_mode(mut w.desk, .Grid)
+        for wide in [560.0f64, 400.0, 320.0] {
+            w.wide = wide
+            w.settle()
+            let g = w.pane().grid
+            assert g.columns >= 2 && w.pane().view.x == 4.0 && w.pane().view.right() == wide && g.columns.to_f64() * g.wide <= wide - 8.0
+        }
+        w.gone()
+    }
+}
+test "the columns divide what there is, and a phone has a list for them" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = tablet(made(["a", "sub/deep/x", "sub/deep/y", "sub/z"]), .Columns, 1024.0, 768.0, "sub/deep")
+        w.tap(w.at_row(.Here, 0))
+        // Two columns and the details, with a line after each, and what is left over at the start.
+        let p = w.pane()
+        assert p.grid.high == 44.0 && p.step == 277.0 && p.view.x == 191.0 + 2.0 && p.view.right() == 1024.0
+        assert p.trail[1].box.x == p.view.x && p.here.box.x == p.view.x + p.step && p.details.x == p.view.x + 2.0 * p.step && p.details.right() == p.view.right()
+        w.wide = 400.0
+        w.settle()
+        assert w.pane().mode == .List && w.seen() == "|x* y"
+        w.wide = 1024.0
+        w.settle()
+        assert w.pane().mode == .Columns && w.seen() == "|x* y"
+        // What is chosen on the phone stays, and there it goes back and forth between two views.
+        w.wide = 400.0
+        w.settle()
+        folio.hand.set_mode(mut w.front, mut w.desk, .List)
+        w.wide = 1024.0
+        w.settle()
+        assert w.pane().mode == .List
+        w.gone()
+    }
+}
+test "a tap opens a folder and selects a file, and beside them it lets go" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = tablet(made(["a", "b", "sub/x", "sub/y"]), .Grid, 1024.0, 768.0)
+        assert w.seen() == "a b sub"
+        w.tap(w.tile("sub"))
+        assert w.here() == "sub" && w.seen() == "x y"
+        // Back, the folder that was left is selected.
+        w.front.halves[0].pane.back(mut w.desk)
+        w.settle()
+        assert w.here() == "~" && w.seen() == "a b |sub*"
+        w.tap(w.tile("b"))
+        assert w.seen() == "a |b* sub" && w.opened.is_empty()
+        w.tap(w.tile("b"))
+        assert w.opened.is_empty()
+        // Between two pictures, where the mouse would still hit one.
+        let (x, y) = w.tile("a")
+        w.tap((x + w.pane().grid.wide / 2.0, y))
+        assert w.seen() == "a b sub"
+        // Below the picture is the name, which is no wider than its text.
+        w.tap((x + 7.0, y + 70.0))
+        assert w.seen() == "|a* b sub"
+        w.tap((x + 75.0, y + 70.0))
+        assert w.seen() == "a b sub"
+        // Neither does a finger draw a frame around files.
+        w.swipe([(x + w.pane().grid.wide / 2.0, y), (x + 200.0, y + 100.0), (x - 40.0, y + 180.0)])
+        assert w.seen() == "a b sub" && w.front.halves[0].band.is_none()
+        // The keyboard begins at the first one.
+        w.keys("Down")
+        assert w.seen() == "|a* b sub"
+        w.gone()
+    }
+}
+test "taps in the columns before and after go there" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = tablet(made(["one/a", "one/b/x", "two/c"]), .Columns, 1024.0, 768.0, "one")
+        w.tap(w.at_row(.Here, 1))
+        assert w.here() == "one/b" && w.seen() == "x"
+        w.tap(w.at_row(.Trail(1), 0))
+        assert w.here() == "one" && w.seen() == "|a* b"
+        w.tap(w.at_row(.Trail(0), 1))
+        assert w.here() == "two" && w.seen() == "c"
+        w.gone()
+    }
+}
+test "what is read again keeps what was tapped, and selects nothing by itself" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = tablet(made(["a", "b", "c"]), .List, 768.0, 1024.0)
+        fill(w.at, ["aa"])
+        w.reload()
+        assert w.seen() == "a aa b c"
+        w.tap(w.at_row(.Here, 2))
+        fill(w.at, ["ab"])
+        w.reload()
+        assert w.seen() == "a aa ab |b* c"
+        w.keys("b")
+        w.front.halves[0].pane.here.folder.set_query("a", w.desk.now, mut w.desk.cache)
+        w.settle()
+        assert w.folder().selected == 0 && w.folder().cursor == -1
+        w.gone()
+    }
+}
+
+test "in select mode taps and clicks add files, and nothing else does" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = tablet(made(["a", "b", "c", "d", "sub/x"]), .List, 768.0, 1024.0)
+        w.tap(w.at_row(.Here, 0))
+        folio.picking.pick(mut w.front, 0, true)
+        w.settle()
+        assert w.seen() == "a b c d sub" && w.bar_high() == 64.0
+        for n in [0u64, 2, 4] { w.tap(w.at_row(.Here, n)) }
+        assert w.seen() == "a* b c* d |sub*" && w.here() == "~"
+        w.tap(w.at_row(.Here, 0))
+        w.click(w.at_row(.Here, 1))
+        assert w.seen() == "a |b* c* d sub*"
+        // Nothing is lost beside the files, or when the folder is read again.
+        w.tap(w.at_row(.Here, 9))
+        fill(w.at, ["bb"])
+        w.reload()
+        assert w.folder().selection() == ["${w.at}/b", "${w.at}/c", "${w.at}/sub"]
+        for n in [1u64, 3, 5] { w.tap(w.at_row(.Here, n)) }
+        w.reload()
+        assert w.folder().selected == 0
+        w.keys("Escape")
+        assert !w.front.halves[0].picking && w.bar_high() == 0.0 && w.seen() == "a b bb c d sub"
+        // It ends where it began.
+        folio.picking.pick(mut w.front, 0, true)
+        w.front.halves[0].pane.navigate(mut w.desk, "${w.at}/sub")
+        w.settle()
+        assert !w.front.halves[0].picking && w.seen() == "x"
+        w.gone()
+    }
+}
+test "a finger that begins at a box goes over the others" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = tablet(made(["a", "b", "c", "d", "e", "f", "g"]), .List, 768.0, 1024.0)
+        w.tap(w.at_row(.Here, 0))
+        w.swipe([w.at_row(.Here, 1, 25.0), w.at_row(.Here, 3, 25.0)])
+        assert w.folder().selected == 1
+        folio.picking.pick(mut w.front, 0, true)
+        w.settle()
+        w.tap(w.at_row(.Here, 0))
+        // As far as it is now, not as far as it once was, on top of what there was.
+        w.swipe([w.at_row(.Here, 2, 25.0), w.at_row(.Here, 5, 200.0), w.at_row(.Here, 3, 30.0)])
+        assert w.seen() == "a* b c* |d* e f g"
+        w.swipe([w.at_row(.Here, 6, 25.0), w.at_row(.Here, 5, 25.0), w.at_row(.Here, 9, 25.0)])
+        assert w.seen() == "a* b c* d* e |f* g*"
+        // A tap on a box is a tap, and from elsewhere in the row the list is scrolled.
+        w.tap(w.at_row(.Here, 1, 25.0))
+        w.swipe([w.at_row(.Here, 4, 300.0), w.at_row(.Here, 2, 300.0)])
+        assert w.seen() == "a* |b* c* d* e f* g*"
+        w.front.halves[0].pane.set_mode(mut w.desk, .Grid)
+        w.settle()
+        for n in 0..7u64 { if w.folder().is_selected(n.to_i64()) { w.tap(w.tile(w.folder().name(n))) } }
+        assert w.folder().selected == 0
+        // The box is at the corner of the picture.
+        let (x, y) = w.tile("b")
+        w.swipe([(x - 62.0, y - 44.0), w.tile("d")])
+        assert w.seen() == "a b* c* |d* e f g"
+        w.gone()
+    }
+}
+test "the buttons of select mode do their work and end it" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = tablet(made(["a", "b", "c"]), .List, 768.0, 1024.0)
+        // With nothing selected they do nothing; nor can two files be duplicated at once.
+        w.picks(0)
+        w.tap(w.act(folio.picking.COPY))
+        assert w.deeds.is_empty() && w.front.halves[0].picking
+        w.tap(w.at_row(.Here, 0))
+        w.tap(w.at_row(.Here, 1))
+        w.tap(w.act(folio.picking.DUPLICATE))
+        w.tap(w.act(folio.picking.SHARE))
+        assert w.deeds.is_empty() && w.front.halves[0].picking
+        w.front.halves[0].shares = true
+        w.settle()
+        w.tap(w.act(folio.picking.SHARE))
+        assert w.deeds.len() == 1 && w.deeds[0] is .ShareMenu { .. } && w.front.halves[0].picking
+        w.tap(w.act(folio.picking.CUT))
+        assert w.deeds[1] is .Cut(all) && all.len() == 2 && !w.front.halves[0].picking && w.folder().selected == 0
+        w.picks(1)
+        w.tap(w.act(folio.picking.DUPLICATE))
+        assert w.deeds[2] is .Duplicate(p) && p == "${w.at}/a"
+        w.picks(3)
+        w.tap(w.act(folio.picking.COMPRESS))
+        w.picks(1)
+        w.tap(w.act(folio.picking.TRASH))
+        assert w.deeds[3] is .Compress(all) && all.len() == 3 && w.deeds[4] is .Trash(one) && one.len() == 1
+        // In the trash it is for good, and what is there can go back.
+        w.front.halves[0].pane.trashed = true
+        w.picks(1)
+        assert w.act(folio.picking.CUT) == (0.0, 0.0)
+        w.tap(w.act(folio.picking.RESTORE))
+        w.picks(1)
+        w.tap(w.act(folio.picking.TRASH))
+        assert w.deeds[5] is .Restore(_) && w.deeds[6] is .AskDelete(_) && w.deeds.len() == 7
+        w.gone()
+    }
+}
+test "what was copied can be pasted where files go" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = tablet(made(["a", "sub/x"]), .List, 768.0, 1024.0)
+        w.desk.clip = folio.desk.Clipped { count: 2, from: "~/Pictures", turn: 1 }
+        w.front.halves[0].pasting = true
+        w.settle()
+        // On a tablet the buttons are beside the words, on a phone below them.
+        let high = w.bar_high()
+        assert high >= 68.0
+        w.wide = 400.0
+        w.settle()
+        assert w.bar_high() == high + 54.0 && w.act(folio.picking.CANCEL).0 < 200.0 && w.act(folio.picking.PASTE).0 > 200.0
+        // It goes along into other folders, but not over the bar of select mode, nor into the trash.
+        w.tap(w.at_row(.Here, 1))
+        assert w.here() == "sub" && w.bar_high() == high + 54.0
+        folio.picking.pick(mut w.front, 0, true)
+        w.settle()
+        assert w.bar_high() == 64.0
+        folio.picking.pick(mut w.front, 0, false)
+        w.front.halves[0].pane.trashed = true
+        w.settle()
+        assert w.bar_high() == 0.0
+        w.front.halves[0].pane.trashed = false
+        w.settle()
+        w.tap(w.act(folio.picking.PASTE))
+        assert w.deeds.len() == 1 && w.deeds[0] is .Paste(to) && to == "${w.at}/sub" && w.bar_high() == 0.0
+        w.front.halves[0].pasting = true
+        w.settle()
+        w.tap(w.act(folio.picking.CANCEL))
+        assert w.deeds[1] is .ClearClipboard && w.bar_high() == 0.0
+        w.gone()
+    }
+}
+test "the bar and the boxes are only drawn when they change" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let names: Vec<str> = []
+        for i in 0..200 { names.push("file $i") }
+        let w = tablet(made(names), .Grid, 768.0, 1024.0)
+        folio.picking.pick(mut w.front, 0, true)
+        w.settle()
+        w.settle()
+        let bar = w.front.scene.layers[folio.front.acts(0)].version
+        let before = w.drawn()
+        // By less than a tile, no new ones come into reach.
+        w.front.halves[0].pane.here.scroll.jump(20.0)
+        w.settle()
+        w.front.halves[0].pane.here.scroll.jump(40.0)
+        w.settle()
+        assert w.drawn() <= before + 1 && w.front.scene.layers[folio.front.acts(0)].version == bar
+        w.gone()
+    }
+}
