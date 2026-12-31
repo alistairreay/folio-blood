@@ -1,25 +1,220 @@
 /// Touch mode: what taps on files do, select mode, and the bars at the foot of a pane.
 namespace folio.picking
 
-/// A finger tapped a file.
-pub fn tap(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, w: folio.front.Which, row: i64) needs { folio.sys.Sys } { let _ = (i, w, row); let _ = f.active; let _ = d.now }
-/// A finger tapped beside the files.
-pub fn tap_beside(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, w: folio.front.Which) needs { folio.sys.Sys } { let _ = (i, w); let _ = f.active; let _ = d.now }
+// ---- taps
 
-/// Select mode begins or ends.
+/// A finger tapped a file. A folder opens, as with Return. Something else is selected, and its details
+/// come, which say what it is and offer to open it. In select mode a tap only selects, or takes back.
+pub fn tap(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, w: folio.front.Which, row: i64) needs { folio.sys.Sys } {
+    let folder = f.column(i, w).folder
+    if row.to_u64() >= folder.count() { return }
+    let path = folder.path_of(row.to_u64())
+    let opens = folder.is_dir(row.to_u64()) || folder.item(row.to_u64()).is_some()
+    match w {
+        .Here => {
+            f.halves[i].pane.click(row, false, f.halves[i].picking)
+            if f.halves[i].picking { return }
+            if opens { f.halves[i].pane.open(mut d, path) } else if !f.chooser { folio.sheet.show(mut f) }
+        },
+        .Trail(_) if opens => f.halves[i].pane.navigate(mut d, path),
+        _ => f.halves[i].pane.show(mut d, path),
+    }
+}
+/// A finger tapped beside the files: nothing is selected any more, but in select mode.
+pub fn tap_beside(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, w: folio.front.Which) needs { folio.sys.Sys } {
+    if w != .Here {
+        let folder = f.column(i, w).folder.path.clone()
+        if !folder.is_empty() { f.halves[i].pane.show_folder(mut d, folder) }
+    } else if !f.halves[i].picking {
+        f.halves[i].pane.here.folder.select_none()
+        f.halves[i].pane.release()
+    }
+}
+
+// ---- select mode
+
+/// Select mode begins or ends. Either way with nothing selected.
 pub fn pick(mut f: folio.front.Front, i: u64, on: bool) {
     if f.halves[i].picking == on { return }
+    leave(mut f, i)
     f.halves[i].picking = on
+    f.halves[i].pane.picks = on
     f.halves[i].pane.here.folder.select_none()
-    f.halves[i].pane.version += 1
+    f.halves[i].pane.release()
+}
+/// It ends because another folder is shown, which has a selection of its own.
+pub fn leave(mut f: folio.front.Front, i: u64) {
+    if !f.halves[i].picking { return }
+    f.halves[i].picking = false
+    f.halves[i].pane.picks = false
     f.touch()
 }
 
-/// Whether a finger there would sweep over the check boxes, and what it does as it moves.
-pub fn sweeps(f: folio.front.Front, x: f64, y: f64) -> bool { let _ = (f.active, x, y); false }
-pub fn sweep(mut f: folio.front.Front, x: f64, y: f64) { let _ = (x, y); f.touch() }
+/// Whether a finger there is on the box of a file, or close by it: moving on from there it goes over
+/// the boxes, rather than scroll.
+pub fn sweeps(f: folio.front.Front, over: folio.front.Over, x: f64, y: f64) -> bool {
+    let .File(i, .Here, row, _) = over else { return false }
+    if !f.halves[i].picking { return false }
+    let p = f.halves[i].pane
+    let c = p.here.box
+    let x = if f.is_mirrored() { c.right() - x } else { x - c.x }
+    if p.mode != .Grid { return x < folio.rows.TICKS + folio.rows.TICK_NEAR }
+    let (at, _) = p.place_of(row)
+    let art = folio.tiles.art(p.grid, folio.scene.box((row % p.grid.columns).to_f64() * p.grid.wide, c.y + at - p.here.scroll.at, p.grid.wide, p.grid.high))
+    let near = 0.0 - folio.rows.TICK_NEAR
+    // The box is at the left of the picture, whichever way is read.
+    let x = if f.is_mirrored() { 2.0 * art.x + art.w - x } else { x }
+    folio.tiles.tick_at(art).inset(near, near).has(x, y)
+}
+/// The rows that are selected, but for the one a finger begins at.
+pub fn others(f: folio.front.Front, i: u64, from: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let folder = f.halves[i].pane.here.folder
+    for r in 0..folder.count().to_i64() { if r != from && folder.is_selected(r) { out.push(r) } }
+    out
+}
+/// Selects all from the file a finger began at to the one it is on, with what was selected `before`.
+pub fn sweep(mut f: folio.front.Front, i: u64, from: i64, before: Vec<i64>, x: f64, y: f64) {
+    let c = f.halves[i].pane.here.box
+    let y = std.num.clamp(y, c.y, c.bottom() - 1.0)
+    let row = f.row_at(i, .Here, x - c.x, y - c.y + f.halves[i].pane.here.scroll.at, true)
+    let folder = f.halves[i].pane.here.folder
+    if row < 0 || row == folder.cursor && folder.is_selected(row) { return }
+    let rows = before.clone()
+    for r in std.num.min(from, row)..=std.num.max(from, row) { rows.push(r) }
+    f.halves[i].pane.here.folder.select_rows(rows)
+    f.halves[i].pane.here.folder.cursor = row
+    f.halves[i].pane.version += 1
+}
 
-/// How high the bar at the foot of a pane is, with select mode's actions or Paste Here; 0 without.
-pub fn bar_height(f: folio.front.Front, k: folio.kit.Kit, i: u64) -> f64 { let _ = (f.active, k.touch, i); 0.0 }
-pub fn draw_bar(mut f: folio.front.Front, mut k: folio.kit.Kit, d: folio.desk.Desk, i: u64, scale: f64) needs { folio.sys.Sys } { let _ = (d.now, scale, k.touch); f.scene.layers[folio.front.acts(i)].shown = false }
-pub fn press_bar(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, what: u32) needs { folio.sys.Sys } { let _ = (f.active, d.now, i, what) }
+// ---- the bar at the foot
+
+pub const RESTORE: u32 = 1
+pub const COPY: u32 = 2
+pub const CUT: u32 = 3
+pub const DUPLICATE: u32 = 4
+pub const COMPRESS: u32 = 5
+pub const SHARE: u32 = 6
+pub const TRASH: u32 = 7
+pub const CANCEL: u32 = 8
+pub const PASTE: u32 = 9
+priv const IN_TRASH: [u32; 3] = [1, 2, 7]
+priv const ELSEWHERE: [u32; 6] = [2, 3, 4, 5, 6, 7]
+
+@derive(Copy, Eq)
+enum Bar { Nothing, Actions, Paste }
+/// What is offered to be done: with what is selected, or, in a folder that files can be put into, with
+/// what was copied. A file dialog has other business.
+fn bar(f: folio.front.Front, k: folio.kit.Kit, i: u64) -> Bar {
+    let h = f.halves[i]
+    if !k.touch || f.chooser { .Nothing }
+    else if h.picking { .Actions }
+    else if h.pasting && !h.pane.trashed && !folio.folder.is_view(h.pane.path()) { .Paste }
+    else { .Nothing }
+}
+/// What a button says.
+pub fn word(f: folio.front.Front, i: u64, what: u32) -> str {
+    match what {
+        RESTORE => "Restore", COPY => "Copy", CUT => "Cut", DUPLICATE => "Duplicate", COMPRESS => "Compress", SHARE => "Share",
+        // As in the menu: in the trash it is for good, and asks first.
+        TRASH => if f.halves[i].pane.trashed { "Delete…" } else { "Trash" },
+        CANCEL => "Cancel", PASTE => "Paste Here", _ => "",
+    }
+}
+priv fn icon(what: u32) -> folio.icon.Icon { match what { RESTORE => .Back, COPY => .Copy, CUT => .Cut, DUPLICATE => .Duplicate, COMPRESS => .Compress, SHARE => .Share, _ => .Trash } }
+/// Whether a button does nothing with what is selected now.
+pub fn is_off(f: folio.front.Front, i: u64, what: u32) -> bool {
+    let n = f.halves[i].pane.here.folder.selected
+    if what >= CANCEL { return false }
+    n == 0 || folio.folder.is_plugin_view(f.halves[i].pane.path()) || what == DUPLICATE && n != 1 || what == SHARE && !f.halves[i].shares
+}
+
+/// How high the bar at the foot of a pane is when it is `wide`, or 0 without one.
+pub fn bar_height(f: folio.front.Front, k: folio.kit.Kit, i: u64, wide: f64) -> f64 {
+    match bar(f, k, i) { .Nothing => 0.0, .Actions => k.at(64.0), .Paste => if wide >= SIDE_BY_SIDE { words_height(k) + 24.0 } else { words_height(k) + 10.0 + k.at(44.0) + 24.0 } }
+}
+/// From here on what Paste Here says has its buttons beside it, not below.
+priv const SIDE_BY_SIDE: f64 = 560.0
+priv fn words_height(k: folio.kit.Kit) -> f64 { std.num.max(k.ink.line_height(k.style(13.0, 0).size) + 2.0 + k.ink.line_height(k.style(12.0, 0).size), k.at(44.0)) }
+
+/// The bar is only drawn anew when something else is to be read in it.
+pub fn draw_bar(mut f: folio.front.Front, mut k: folio.kit.Kit, d: folio.desk.Desk, i: u64, scale: f64) needs { folio.sys.Sys } {
+    let n = folio.front.acts(i)
+    let kind = bar(f, k, i)
+    if kind == .Nothing { f.scene.layers[n].shown = false; f.halves[i].said_below = 0; return }
+    let b = f.halves[i].box
+    // Details beside the tiles or the list go down to the window's edge; the columns have theirs among them.
+    let wide = b.w - (if f.halves[i].pane.mode == .Columns { 0.0 } else { f.halves[i].pane.details.w })
+    let high = bar_height(f, k, i, wide)
+    let own = k.side(folio.scene.box(b.x, b.bottom() - high, wide, high), b)
+    let over: u32 = match f.over { .Act(h, what) if h == i && !f.keyboard => what, _ => 0 }
+    let picked = std.num.min(f.halves[i].pane.here.folder.selected, 2)
+    let state = folio.front.stir(folio.front.stir(f.epoch, (wide * 8.0).to_u64() * 16 + over.to_u64()), (if kind == .Paste { d.clip.turn * 16 + 8 } else { picked * 4 + (if f.halves[i].shares { 1u64 } else { 0u64 }) + (if f.halves[i].pane.trashed { 2u64 } else { 0u64 }) })) | 1
+    if state != f.halves[i].said_below {
+        f.halves[i].said_below = state
+        let l = std.mem.replace(mut f.scene.layers[n], folio.scene.Layer {})
+        l.begin(scale)
+        l.ground = k.theme.ground
+        let whole = folio.scene.box(0.0, 0.0, wide, high)
+        l.fill(l.area(folio.scene.box(0.0, 0.0, wide, 1.0)), folio.theme.over(k.theme.ground, k.theme.ink, 0.12))
+        if kind == .Paste { draw_paste(mut l, mut k, d.clip, whole, over) }
+        else { let trash = f.halves[i].pane.trashed; let all: [u32] = if trash { IN_TRASH } else { ELSEWHERE }; draw_actions(mut l, mut k, f, i, all, whole, over) }
+        l.end()
+        f.scene.layers[n] = move l
+    }
+    f.scene.layers[n].shown = true
+    f.scene.layers[n].box = f.scene.layers[n].area(own)
+    f.scene.layers[n].at = folio.scene.Spot { x: f.scene.layers[n].px(own.x), y: f.scene.layers[n].px(own.y) }
+}
+priv fn draw_actions(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.front.Front, i: u64, all: [u32], whole: folio.scene.Box, over: u32) needs { folio.sys.Sys } {
+    let each = (whole.w - 16.0) / all.len().to_f64()
+    for n in 0..all.len() {
+        let b = k.side(folio.scene.box(8.0 + n.to_f64() * each, ((whole.h - k.at(56.0)) / 2.0).floor(), each, k.at(56.0)), whole)
+        let off = is_off(f, i, all[n])
+        folio.controls.bar_button(mut l, mut k, b, icon(all[n]), k.tr(word(f, i, all[n])), over == all[n] && !off, off)
+        l.hit(l.area(b), all[n])
+    }
+}
+/// What is on the clipboard and where it is from, with the buttons beside or below.
+priv fn draw_paste(mut l: folio.scene.Layer, mut k: folio.kit.Kit, c: folio.desk.Clipped, whole: folio.scene.Box, over: u32) needs { folio.sys.Sys } {
+    let row = folio.scene.box(16.0, 12.0, whole.w - 32.0, words_height(k))
+    let (no, yes) = (k.tr("Cancel"), k.tr("Paste Here"))
+    let (a, b) = (folio.controls.button_width(mut k, no, .Plain), folio.controls.button_width(mut k, yes, .Primary))
+    let tall = k.at(44.0)
+    let y = row.y + ((row.h - tall) / 2.0).floor()
+    let words = folio.scene.box(row.x, row.y, row.w - a - b - 20.0, row.h)
+    if whole.w < SIDE_BY_SIDE { words = row; a = ((row.w - 10.0) / 2.0).floor(); b = a; y = row.bottom() + 10.0 }
+    let first = k.bold(13.0, k.theme.bright)
+    let second = k.style(12.0, k.theme.second)
+    let (up, down) = (k.ink.line_height(first.size), k.ink.line_height(second.size))
+    let top = words.y + ((words.h - (if c.from.is_empty() { up } else { up + 2.0 + down })) / 2.0).floor()
+    let said = k.words.many(if c.cut { "%Ln items cut" } else { "%Ln items copied" }, c.count.to_i64())
+    let _ = k.ink.label(mut l, k.side(folio.scene.box(words.x, top, words.w, up), whole), said, first, k.near())
+    if !c.from.is_empty() { let _ = k.ink.label(mut l, k.side(folio.scene.box(words.x, top + up + 2.0, words.w, down), whole), k.words.fill(k.tr("from %1"), [c.from.clone()]), second, k.near(), true) }
+    for (what, x, w) in [(CANCEL, row.right() - b - 10.0 - a, a), (PASTE, row.right() - b, b)] {
+        let own = k.side(folio.scene.box(x, y, w, tall), whole)
+        folio.controls.button(mut l, mut k, own, k.tr(if what == PASTE { "Paste Here" } else { "Cancel" }), if what == PASTE { .Primary } else { .Plain }, folio.controls.State { hover: over == what })
+        l.hit(l.area(own), what)
+    }
+}
+
+/// A button does its work with everything that is selected, and ends select mode.
+pub fn press_bar(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, what: u32) needs { folio.sys.Sys } {
+    let me = f.halves[i].pane.id
+    if what == PASTE || what == CANCEL {
+        f.halves[i].pasting = false
+        f.touch()
+        d.wants.push(.Do(me, if what == PASTE { .Paste(f.halves[i].pane.path()) } else { .ClearClipboard }))
+        return
+    }
+    if what == 0 || is_off(f, i, what) { return }
+    if what == SHARE { let b = f.box_of(.Act(i, what)); d.wants.push(.Do(me, .ShareMenu { x: b.x, y: b.y })); return }
+    let some = f.halves[i].pane.here.folder.selection()
+    let trash = f.halves[i].pane.trashed
+    let deed: folio.desk.Deed = match what {
+        RESTORE => .Restore(some), COPY => .Copy(some), CUT => .Cut(some), DUPLICATE => .Duplicate(some[0].clone()), COMPRESS => .Compress(some),
+        _ => if trash { .AskDelete(some) } else { .Trash(some) },
+    }
+    d.wants.push(.Do(me, move deed))
+    pick(mut f, i, false)
+}

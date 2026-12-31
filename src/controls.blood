@@ -32,6 +32,18 @@ pub fn button(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box
     let _ = k.ink.label(mut l, b.inset(8.0, 0.0), text, st, .Center)
 }
 
+/// Touch mode: a glyph with its name under it, for bars and on top of a phone's menu.
+pub fn bar_button(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, icon: folio.icon.Icon, text: str, down: bool, off: bool) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    if down { l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * l.scale, folio.theme.fade(t.ink, 0.10)); l.lift() }
+    let color = if off { folio.theme.over(t.ground, t.ink, 0.35) } else { t.ink }
+    let size = k.at(18.0)
+    k.icon(mut l, icon, folio.scene.box(b.x, b.y + k.at(8.0), b.w, size), size, color)
+    let st = k.style(11.0, color)
+    let line = k.ink.line_height(st.size)
+    let _ = k.ink.label(mut l, folio.scene.box(b.x + 2.0, b.bottom() - 6.0 - line, b.w - 4.0, line), text, st, .Center)
+}
+
 /// The box of a text field. What is in it is drawn with `folio.field`.
 pub fn field_box(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, on: bool) {
     let t = k.theme.clone()

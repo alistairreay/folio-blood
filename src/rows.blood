@@ -24,9 +24,15 @@ pub struct Look {
     pub drop: i64 = -1,
     /// Now, in milliseconds since 1970.
     pub now: i64 = 0,
+    /// Select mode: with a box to tick before each file.
+    pub picks: bool = false,
 }
 
-pub fn row_height(k: folio.kit.Kit, zoom: f64) -> f64 { (32.0 * zoom * k.theme.text + 0.5).floor() }
+/// How high a row is, in the list or in the columns. In touch mode a finger can hit it.
+pub fn row_height(k: folio.kit.Kit, zoom: f64, list: bool) -> f64 {
+    let plain = (32.0 * zoom * k.theme.text + 0.5).floor()
+    if k.touch { std.num.max(plain, k.at(if list { 48.0 } else { 44.0 })) } else { plain }
+}
 priv fn round(v: f64) -> f64 { (v + 0.5).floor() }
 
 /// Where the arrow of a row in a tree is, from the row's beginning.
@@ -36,6 +42,24 @@ pub fn arrow_at(text: f64, zoom: f64, depth: u32) -> (f64, f64) {
     (x, x + round(18.0 * text))
 }
 
+/// Select mode's boxes: how large they are, how far from the row's beginning, and how much of the
+/// row one takes with the gap after it.
+pub const TICK: f64 = 22.0
+priv const TICK_AT: f64 = 14.0
+pub const TICKS: f64 = TICK + 12.0
+/// How far around a box a finger still sweeps from it.
+pub const TICK_NEAR: f64 = 14.0
+/// A box to tick. `ground` fills one that isn't, over a picture; 0 lets show what is under it.
+pub fn tick(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, on: bool, ground: u32) {
+    let corner = k.corner(4.0) * l.scale
+    if on {
+        l.round(mut k.ink.masks, l.area(b), corner, k.theme.accent)
+        k.icon(mut l, .Check, b, 14.0, k.theme.accent_ink, 2.0)
+    } else {
+        l.round(mut k.ink.masks, l.area(b), corner, ground, std.num.max((1.5 * l.scale + 0.5).floor().to_i32(), 1), folio.theme.over(k.theme.ground, k.theme.ink, 0.5))
+    }
+}
+
 /// Where a row goes in a layer that begins with the row `from`. Each keeps its place on the screen's
 /// pixels, whichever is the first.
 pub fn top(l: folio.scene.Layer, high: f64, i: u64, from: u64) -> f64 { (l.px(i.to_f64() * high) - l.px(from.to_f64() * high)).to_f64() / l.scale }
@@ -43,7 +67,7 @@ pub fn top(l: folio.scene.Layer, high: f64, i: u64, from: u64) -> f64 { (l.px(i.
 /// Draws the rows `from` to `end` of a folder, `wide` across. The first one is at the top.
 pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, look: Look, wide: f64, from: u64, end: u64) needs { folio.sys.Sys } {
     let t = k.theme.clone()
-    let high = row_height(k, look.zoom)
+    let high = row_height(k, look.zoom, look.detailed)
     let picture = round(20.0 * look.zoom * t.text)
     let corner = k.corner(4.0)
     let whole = folio.scene.box(0.0, 0.0, wide, high)
@@ -51,6 +75,9 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
     let small = k.at(12.0)
     let on = folio.theme.over(t.ground, t.accent, 0.18)
     let arrow = round(18.0 * t.text)
+    let pressed = if k.touch { 0.10 } else { 0.05 }
+    // What was found says where it is under its name, for want of room beside it.
+    let stacked = k.touch && look.detailed && !f.query.is_empty() && wide < 600.0
     for i in from..std.num.min(end, f.count()) {
         let r = f.row(i)
         let y = top(l, high, i, from)
@@ -62,7 +89,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
         let trail = !look.trail.is_empty() && dir && name == look.trail
         let ring = look.cursor && f.cursor == at && !r.selected
         l.part()
-        let ground = if r.selected || lit { on } else if trail { folio.theme.over(t.ground, t.ink, 0.08) } else if look.hover == at { folio.theme.over(t.ground, t.ink, 0.05) } else { 0 }
+        let ground = if r.selected || lit { on } else if trail { folio.theme.over(t.ground, t.ink, 0.08) } else if look.hover == at { folio.theme.over(t.ground, t.ink, pressed) } else { 0 }
         let bar = l.area(folio.scene.box(4.0, y, wide - 8.0, high))
         if lit { l.round(mut k.ink.masks, bar, corner * l.scale, ground, 2 * l.hair(), t.accent) }
         else if ring { l.round(mut k.ink.masks, bar, corner * l.scale, if ground == 0 { t.ground } else { ground }, l.hair(), t.accent) }
@@ -71,6 +98,10 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
         let cut = !k.cut.is_empty() && k.cut.contains(f.path_of(i))
         let depth = f.shown[i].depth
         let x = if look.tree { 4.0 + depth.to_f64() * (round(picture / 2.0) + 10.0) } else { 14.0 }
+        if look.picks {
+            tick(mut l, mut k, k.side(folio.scene.box(TICK_AT, y + ((high - TICK) / 2.0).floor(), TICK, TICK), own), r.selected, 0)
+            x += TICKS
+        }
         if look.tree {
             if dir {
                 let open = f.is_open(i)
@@ -101,7 +132,13 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
             }
         }
         let color = if cut { t.second } else if r.selected { t.accent } else { t.ink }
-        let _ = k.ink.label(mut l, k.side(folio.scene.box(x, y, right - x, high), own), name, k.style(13.0, color), k.near(), true)
+        let slash: Option<u64> = if stacked { folio.text.last(name, "/") } else { .None }
+        let .Some(slash) = slash else { let _ = k.ink.label(mut l, k.side(folio.scene.box(x, y, right - x, high), own), name, k.style(13.0, color), k.near(), true); continue }
+        let (st, small) = (k.style(13.0, color), k.style(11.0, t.second))
+        let (first, second) = (k.ink.line_height(st.size), k.ink.line_height(small.size))
+        let top = y + ((high - first - second - 1.0) / 2.0).floor()
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(x, top, right - x, first), own), name[slash + 1..].clone(), st, k.near(), true)
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(x, top + first + 1.0, right - x, second), own), name[0..slash].clone(), small, k.near(), true)
     }
     l.end()
 }

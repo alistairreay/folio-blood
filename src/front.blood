@@ -120,6 +120,11 @@ pub struct Half {
     /// The column that each group of layers shows, by its number.
     slots: [u64; 12] = [0; 12],
     drawn: u64 = 0,
+    /// What the bar at the foot said when it was drawn, whether something can share what is selected,
+    /// and which selection that was found out for.
+    pub said_below: u64 = 0,
+    pub shares: bool = false,
+    pub weighed: u64 = 0,
     /// What is told of the selected file beside it, where the cursor was when that was looked at last,
     /// and how much room the drive has whose top folder is shown or selected, or -1.
     pub details: folio.details.Details = folio.details.Details.new(),
@@ -248,9 +253,15 @@ pub fn Front.arrange(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk,
         let head = top + f.halves[i].banner(k) + 16.0
         f.halves[i].head = head
         f.halves[i].bar_high = top
+        f.halves[i].pane.fold(mut d, k.touch, form == .Narrow)
         let (l, r): (f64, f64) = match f.halves[i].pane.mode { .Columns => (0.0, 0.0), .List => (20.0, 24.0), .Grid => (24.0, 24.0) }
-        let (l, r) = if k.words.mirrored { (r, l) } else { (l, r) }
-        f.halves[i].pane.arrange(mut d, k, folio.scene.box(b.x + l, head, std.num.max(b.w - l - r, 0.0), std.num.max(b.h - head - folio.picking.bar_height(f, k, i), 0.0)))
+        // The scroll bar is at the edge then, where the tiles leave room for it.
+        if k.touch { r = 0.0; if form == .Narrow { l = 4.0 } }
+        let aside: f64 = if k.touch && form == .Wide && n == 1.0 && f.detailed { f.halves[i].pane.aside(k, b.w) } else { 0.0 }
+        let own = k.side(folio.scene.box(b.x + l, head, std.num.max(b.w - aside - l - r, 0.0), std.num.max(b.h - head - folio.picking.bar_height(f, k, i, b.w - aside), 0.0)), b)
+        // They go from the bar down to the window's edge.
+        let details = if aside > 0.0 { k.side(folio.scene.box(b.right() - aside, head - 16.0, aside, std.num.max(b.h - head + 16.0, 0.0)), b) } else { nowhere() }
+        f.halves[i].pane.arrange(mut d, k, own, details)
     }
 }
 
@@ -278,8 +289,8 @@ priv fn Half.banner(h: Half, k: folio.kit.Kit) -> f64 {
 
 // ---- drawing
 
-priv fn low(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
-priv fn stir(h: u64, v: u64) -> u64 { let a = folio.scene.stir(low(h), low(v)); let b = folio.scene.stir(low(h >> 32) ^ a, low(v >> 32)); b.to_u64() << 32 | a.to_u64() }
+fn low(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
+fn stir(h: u64, v: u64) -> u64 { let a = folio.scene.stir(low(h), low(v)); let b = folio.scene.stir(low(h >> 32) ^ a, low(v >> 32)); b.to_u64() << 32 | a.to_u64() }
 
 /// Draws what changed. `now` is when it will be seen.
 pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
@@ -459,10 +470,12 @@ priv fn Front.draw_half(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.De
         let mode = f.halves[i].pane.mode
         let epoch = f.epoch
         let line = mode == .Columns
+        // Touch mode's columns are all alike, so that those before the last end at the edge.
+        let last = line && k.touch
         match w {
             .Trail(t) => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.trail[t], grid, mode, view, own, epoch, fresh, line, scale),
             .Here => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.here, grid, mode, view, own, epoch, fresh, line, scale),
-            .Inside => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.inside, grid, mode, view, own, epoch, fresh, false, scale),
+            .Inside => list(mut f.scene.layers, at, mut k, mut f.halves[i].pane.inside, grid, mode, view, own, epoch, fresh, last, scale),
         }
     }
     for s in 0..LISTS { if !used[s] { f.halves[i].slots[s] = 0; leave(mut f.scene.layers, slot(i, s)) } }
@@ -488,13 +501,13 @@ priv fn Front.draw_below(mut f: Front, mut k: folio.kit.Kit, i: u64, scale: f64)
 }
 
 /// What the lists of a half have in common.
-struct Common { now: i64, zoom: f64, cursor: bool, mode: folio.pane.Mode }
+struct Common { now: i64, zoom: f64, cursor: bool, mode: folio.pane.Mode, picks: bool }
 priv fn Front.look(f: Front, k: folio.kit.Kit, d: folio.desk.Desk, i: u64) -> Common {
-    Common { now: d.today, zoom: f.halves[i].pane.zoom, cursor: f.keyboard && f.active == i && f.focus == .Files, mode: f.halves[i].pane.mode }
+    Common { now: d.today, zoom: f.halves[i].pane.zoom, cursor: f.keyboard && f.active == i && f.focus == .Files, mode: f.halves[i].pane.mode, picks: f.halves[i].picking }
 }
 priv fn Common.of(c: Common, w: Which, over: Over, half: u64, next: str, keyboard: bool) -> folio.rows.Look {
     let (hover, arrow): (i64, bool) = match over { .File(h, x, row, arrow) if h == half && x == w && !keyboard => (row, arrow), _ => (0 - 1, false) }
-    folio.rows.Look { zoom: c.zoom, detailed: c.mode == .List, tree: false, chevron: c.mode == .Columns, trail: next.clone(), cursor: c.cursor && w == .Here, hover, hover_arrow: arrow, now: c.now }
+    folio.rows.Look { zoom: c.zoom, detailed: c.mode == .List, tree: false, chevron: c.mode == .Columns, trail: next.clone(), cursor: c.cursor && w == .Here, hover, hover_arrow: arrow, now: c.now, picks: c.picks && w == .Here }
 }
 
 /// How a list is drawn with the pointer on one of its rows.
@@ -825,19 +838,34 @@ fn Front.bar_height(f: Front) -> f64 { if f.halves.is_empty() { 0.0 } else { f.h
 
 priv fn Front.in_list(f: Front, i: u64, w: Which, x: f64, y: f64) -> Over {
     let c = f.column(i, w).box
-    let row = f.row_at(i, w, x - c.x, y - c.y + f.column(i, w).scroll.at)
-    if row < 0 { return .Empty(i, w) }
+    let tiles = f.halves[i].pane.touch && f.halves[i].pane.mode == .Grid
+    let row = f.row_at(i, w, x - c.x, y - c.y + f.column(i, w).scroll.at, tiles)
+    if row < 0 || tiles && !f.touches(i, row, x, y) { return .Empty(i, w) }
     let arrow = false
     if f.halves[i].pane.mode == .List && f.halves[i].pane.here.folder.expandable() && f.halves[i].pane.here.folder.is_dir(row.to_u64()) {
         let (a, b) = folio.rows.arrow_at(f.text, f.halves[i].pane.zoom, f.halves[i].pane.here.folder.shown[row.to_u64()].depth)
         let x = if f.mirrored { c.x + c.w - x } else { x - c.x }
-        arrow = x >= a && x < b
+        if f.halves[i].picking { x -= folio.rows.TICKS }
+        // A finger has the room around it too.
+        let near: f64 = if f.halves[i].pane.touch { 4.0 } else { 0.0 }
+        arrow = x >= a - near && x < b + near
     }
     .File(i, w, row, arrow)
 }
+/// Touch mode: whether a place in the window is on a tile's picture or its name, as they were drawn.
+priv fn Front.touches(f: Front, i: u64, row: i64, x: f64, y: f64) -> bool {
+    let s = f.scene.scale
+    let (px, py) = ((x * s).floor().to_i32(), (y * s).floor().to_i32())
+    // The tiles are the only list of their half, and so have its first layers.
+    for n in slot(i, 0) + 1..slot(i, 0) + 1 + BLOCKS {
+        let l = f.scene.layers[n]
+        if l.shown { for h in l.hits { if h.which.to_i64() == row && h.area.has(px - l.at.x, py - l.at.y) { return true } } }
+    }
+    false
+}
 /// Where in the window a button is that `under` answered.
 pub fn Front.box_of(f: Front, over: Over) -> folio.scene.Box {
-    let (n, what, which): (u64, u32, u32) = match over { .Side(a, b) => (SIDE, a, b), .Foot(a) => (FOOT, a, 0), .Bar(i, a, b) => (layer(i, FRAME), a, b), .Banner(i, a, b) => (layer(i, FRAME), a, b), _ => return nowhere() }
+    let (n, what, which): (u64, u32, u32) = match over { .Side(a, b) => (SIDE, a, b), .Foot(a) => (FOOT, a, 0), .Bar(i, a, b) => (layer(i, FRAME), a, b), .Banner(i, a, b) => (layer(i, FRAME), a, b), .Act(i, a) => (acts(i), a, 0), _ => return nowhere() }
     let l = f.scene.layers[n]
     for h in l.hits {
         if h.what != what || h.which != which { continue }

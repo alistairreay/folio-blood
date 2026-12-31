@@ -250,7 +250,7 @@ pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
         // A finger on something that moves stops it, and means nothing else.
         if stop(mut f, h.rolls) { h.over = .Nothing }
         // It shows where it is by pressing, as the pointer does by being there.
-        if k.touch { f.over = h.over; f.touch(); if folio.picking.sweeps(f, x, y) { h.doing = .Sweeping } }
+        if k.touch { f.over = h.over; f.touch() }
         return
     }
     match h.over {
@@ -373,7 +373,7 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
                 f.halves[i].pane.version += 1
                 return
             }
-            if w == .Here { f.halves[i].pane.click(row, h.shift, h.ctrl || h.alt) }
+            if w == .Here { f.halves[i].pane.click(row, h.shift, h.ctrl || h.alt || f.halves[i].picking && !h.shift) }
             else { f.halves[i].pane.show(mut d, path) }
             h.path = if plain(h) { path } else { "" }
             h.clicked = d.now
@@ -440,7 +440,7 @@ pub fn set_mode(mut f: folio.front.Front, mut d: folio.desk.Desk, mode: folio.pa
     if f.active == 0 { d.settings.set("General", "viewMode", mode.name()) }
     f.touch()
 }
-priv fn cycle(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } { let m = f.halves[f.active].pane.mode; set_mode(mut f, mut d, match m { .Columns => .List, .List => .Grid, .Grid => .Columns }) }
+priv fn cycle(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } { let m = f.halves[f.active].pane.mode; set_mode(mut f, mut d, match m { .Columns => .List, .List => .Grid, .Grid => if f.form == .Narrow { .List } else { .Columns } }) }
 
 priv const STEPS: [f64; 5] = [0.75, 1.0, 1.25, 1.5, 2.0]
 pub fn zoom(mut f: folio.front.Front, mut d: folio.desk.Desk, half: u64, by: i64) needs { folio.sys.Sys } {
@@ -626,7 +626,7 @@ pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, m
         .Lifting => { h.x = x; h.y = y; folio.lifted.follow(mut f, mut d, x, y); return },
         .Drawer => { h.x = x; folio.drawer.pull(mut f, h.x0, x); return },
         .Sheet => { folio.sheet.pull(mut f, h.x0, h.y0, x, y); return },
-        .Sweeping => { folio.picking.sweep(mut f, x, y); return },
+        .Sweeping => { if h.over is .File(i, _, row, _) { folio.picking.sweep(mut f, i, row, h.before, x, y) }; return },
         _ => {},
     }
     if h.doing == .Resting {
@@ -639,6 +639,11 @@ pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, m
         if k.touch {
             f.over = .Nothing
             f.touch()
+            if folio.picking.sweeps(f, h.over, h.x0, h.y0) {
+                if h.over is .File(i, _, row, _) { h.before = folio.picking.others(f, i, row); f.halves[i].pane.here.folder.cursor = -1; folio.picking.sweep(mut f, i, row, h.before, x, y) }
+                h.doing = .Sweeping
+                return
+            }
             if sideways && folio.drawer.pulls(f, h.x0, h.y0, x - h.x0) { h.x = x; h.doing = .Drawer; folio.drawer.pull(mut f, h.x0, x); return }
             if folio.sheet.pulls(f, h.x0, h.y0, x - h.x0, y - h.y0) { h.doing = .Sheet; folio.sheet.pull(mut f, h.x0, h.y0, x, y); return }
         }
@@ -750,6 +755,7 @@ pub fn moved_on(mut f: folio.front.Front, i: u64) {
     let pending = f.halves[i].bar.due != 0
     f.halves[i].bar.due = 0
     f.halves[i].band = .None
+    folio.picking.leave(mut f, i)
     if f.halves[i].bar.narrowing || pending { if f.halves[i].bar.on == .Search { f.halves[i].bar.on = .Nothing } }
     f.halves[i].bar.narrowing = false
     if f.halves[i].bar.on != .Search { f.halves[i].bar.search.put("") }
@@ -1035,6 +1041,7 @@ priv fn files_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.key
     if sym == folio.keys.UP && s.other && !s.ctrl { f.halves[i].pane.up(mut d); return }
     if sym == folio.keys.ESCAPE {
         if s.shift { d.wants.push(.Do(me, .ClearQueue)); return }
+        if f.halves[i].picking { folio.picking.pick(mut f, i, false); return }
         if f.halves[i].busy.files { d.wants.push(.Do(me, .Cancel)) }
         else if !f.halves[i].pane.message.is_empty() { f.halves[i].pane.say(folio.words.nothing()) }
         else if folder.selected > 1 { f.halves[i].pane.here.folder.select_only(folder.cursor); f.halves[i].pane.version += 1 }

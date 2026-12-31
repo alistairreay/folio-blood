@@ -41,6 +41,11 @@ pub fn reads_as_text(kind: folio.mime.Kind, mime: str) -> bool { kind == .Text |
 /// Where the picture is in the cell of a tile.
 pub fn art(g: folio.pane.Grid, cell: folio.scene.Box) -> folio.scene.Box { folio.scene.box(cell.x + ((g.wide - 128.0 * g.zoom) / 2.0).floor(), cell.y + 18.0, 128.0 * g.zoom, 92.0 * g.zoom) }
 
+/// Where select mode's box is for a tile with its picture there.
+pub fn tick_at(art: folio.scene.Box) -> folio.scene.Box { folio.scene.box(art.x - 6.0, art.y - 6.0, folio.rows.TICK, folio.rows.TICK) }
+/// How far beside its picture or its name a finger still means a file.
+priv const NEAR: f64 = 8.0
+
 /// Draws the lines `from` to `end` of a grid of tiles.
 pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, look: folio.rows.Look, g: folio.pane.Grid, wide: f64, from: u64, end: u64) needs { folio.sys.Sys } {
     let t = k.theme.clone()
@@ -74,7 +79,8 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
         let st = folio.ink.Style { size: small.size, color: if mood.cut { t.second } else if mood.on { t.accent } else { t.ink } }
         let name = f.name(i)
         let used: f64 = 1.0
-        if k.ink.width(name, st) <= w { let _ = k.ink.label(mut l, folio.scene.box(x, y, w, line), name, st, .Center) }
+        let broad = k.ink.width(name, st)
+        if broad <= w { let _ = k.ink.label(mut l, folio.scene.box(x, y, w, line), name, st, .Center) }
         else {
             let parts = k.ink.wrap(name, st, w)
             let (a, first) = parts[0]
@@ -84,6 +90,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
                 let rest: (u64, u64) = parts[1]
                 let _ = k.ink.label(mut l, folio.scene.box(x, y + round(line * 1.15), w, line), name[rest.0..].clone(), st, .Center)
             }
+            broad = w
         }
         let tiny = k.style(10.0, t.second)
         let said = if r.kind == folio.listing.ITEM { f.extension(i) } else if r.kind == folio.listing.FOLDER { k.words.contents(r.count.to_i64()) } else {
@@ -91,8 +98,16 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
             let date = k.when(r.modified, look.now)
             if size.is_empty() || date.is_empty() { "$size$date" } else { k.words.say(folio.words.said("%1 · %2", [size, date])) }
         }
-        let _ = k.ink.label(mut l, folio.scene.box(x, y + round(line * 1.15 * used) + 3.0, w, k.ink.line_height(tiny.size)), said, tiny, .Center)
+        let foot = folio.scene.box(x, y + round(line * 1.15 * used) + 3.0, w, k.ink.line_height(tiny.size))
+        let _ = k.ink.label(mut l, foot, said, tiny, .Center)
         l.lift()
+        if look.picks { folio.rows.tick(mut l, mut k, tick_at(b), mood.on, t.ground); l.lift() }
+        if k.touch {
+            // A file is its picture and its name. What is between two of them belongs to the folder.
+            broad = std.num.min(std.num.max(broad, k.ink.width(said, tiny)), w)
+            l.hit(l.area(b.inset(-NEAR, -NEAR)), 1, i.to_u32())
+            l.hit(l.area(folio.scene.box(x + (w - broad) / 2.0, y, broad, foot.bottom() - y).inset(-NEAR, -NEAR)), 1, i.to_u32())
+        }
     }
     l.end()
 }

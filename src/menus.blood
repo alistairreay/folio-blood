@@ -86,8 +86,7 @@ fn App.file_menu(mut a: App, i: u64, h: u64, path: str, folder: str) -> Vec<foli
         let share = item(a.kit.tr("Share"), .Nothing)
         let more: Vec<folio.plugins.Entry> = if a.plugins is .Some(p) { p.entries(paths, kinds) } else { [] }
         for e in more {
-            let one = item(e.label, if e.targets.is_empty() { .Plugin { plugin: e.plugin.clone(), action: e.id.clone(), paths: paths.clone(), target: "" } } else { .Nothing })
-            for (id, name) in e.targets { one.below.push(item(name, .Plugin { plugin: e.plugin.clone(), action: e.id.clone(), paths: paths.clone(), target: id.clone() })) }
+            let one = of_plugin(e, paths)
             if e.share { share.below.push(one) } else { out.push(one) }
         }
         put(mut out, !share.below.is_empty(), share)
@@ -103,6 +102,33 @@ fn App.file_menu(mut a: App, i: u64, h: u64, path: str, folder: str) -> Vec<foli
         out.push(e)
     }
     out
+}
+
+/// What a plugin can do with files.
+priv fn of_plugin(e: folio.plugins.Entry, paths: Vec<str>) -> folio.popup.Entry {
+    let one = item(e.label, if e.targets.is_empty() { .Plugin { plugin: e.plugin.clone(), action: e.id.clone(), paths: paths.clone(), target: "" } } else { .Nothing })
+    for (id, name) in e.targets { one.below.push(item(name, .Plugin { plugin: e.plugin.clone(), action: e.id.clone(), paths: paths.clone(), target: id.clone() })) }
+    one
+}
+/// Select mode: what can share the files that are selected.
+fn App.share_menu(mut a: App, i: u64, h: u64) -> Vec<folio.popup.Entry> needs { folio.sys.Sys, std.sys.Env } {
+    let out: Vec<folio.popup.Entry> = []
+    if !(a.plugins is .Some(p) && p.shares()) { return out }
+    a.know()
+    let folder = a.wins[i].front.halves[h].pane.here.folder
+    let paths = folder.selection()
+    let kinds: Vec<Vec<str>> = []
+    for n in 0..folder.count() { if folder.is_selected(n.to_i64()) { kinds.push(a.kinds(folder.path_of(n), folder.is_dir(n))) } }
+    if a.plugins is .Some(p) { for e in p.entries(paths, kinds) { if e.share { out.push(of_plugin(e, paths)) } } }
+    out
+}
+/// Finds out whether there is any such thing, once for each selection.
+fn App.weigh(mut a: App, i: u64, h: u64) needs { folio.sys.Sys, std.sys.Env } {
+    let now = a.wins[i].front.halves[h].pane.here.folder.version
+    if !a.wins[i].front.halves[h].picking || a.wins[i].front.halves[h].weighed == now { return }
+    a.wins[i].front.halves[h].weighed = now
+    let shares = !a.share_menu(i, h).is_empty()
+    if shares != a.wins[i].front.halves[h].shares { a.wins[i].front.halves[h].shares = shares; a.wins[i].dirty = true }
 }
 
 /// The menu for a row of the sidebar; nothing for most plugins' rows.

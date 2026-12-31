@@ -461,6 +461,8 @@ priv fn Plugins.fits(s: Plugins, to: folio.manifest.Scope, path: str, kinds: [st
     false
 }
 
+/// Whether any can share files at all.
+pub fn Plugins.shares(s: Plugins) -> bool { s.manifests.any { m => m.actions.any { a => a.share } } }
 /// The entries for these files. `kinds` has for each its type, by its name alone, and what this is a
 /// kind of; a folder is `inode/directory`. Plain entries come first, then menus.
 pub fn Plugins.entries(s: Plugins, paths: [str], kinds: [Vec<str>]) -> Vec<Entry> {

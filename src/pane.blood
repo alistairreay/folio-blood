@@ -87,6 +87,13 @@ pub struct Pane {
     pub answers: bool = false,
     /// It is in a file dialog, where two columns should be in sight.
     pub small: bool = false,
+    /// Touch mode: whether it is on, and in a window as wide as a phone. That shows a list where there
+    /// would be columns, and `folded` says so.
+    pub touch: bool = false,
+    pub thin: bool = false,
+    folded: bool = false,
+    /// Select mode: only taps change what is selected.
+    pub picks: bool = false,
 }
 pub fn Pane.new(mut d: folio.desk.Desk) -> Pane { Pane { id: d.number(), here: Column.new(mut d), inside: Column.new(mut d) } }
 
@@ -287,12 +294,15 @@ pub fn Pane.arrived(mut p: Pane) {
     let arrived = if pending.is_empty() { !same } else { how == .LeftBehind }
     if !pending.is_empty() || !same { p.let_go = false }
     let f = p.here.folder.count().to_i64()
-    if (p.answers || how == .Unselected) && arrived { p.here.folder.select_none(); p.release() }
-    else if !pending.is_empty() { p.here.folder.select(p.here.folder.row_named(pending), false) }
+    let named = if pending.is_empty() { -1i64 } else { p.here.folder.row_named(pending) }
+    // A finger needs no cursor to begin with, and a first file lit up would look chosen.
+    let bare = p.touch && named < 0 && (!same || search || !pending.is_empty())
+    if (p.answers || how == .Unselected) && arrived || bare { p.here.folder.select_none(); p.release() }
+    else if !pending.is_empty() { p.here.folder.select(named, false) }
     else if !same || search { p.here.folder.select(-1, false) }
     else if made >= 0 { p.made = ""; p.let_go = false; p.here.folder.select(made, false) }
     else if p.answers && !p.last.is_empty() && row < 0 && p.here.folder.selected == 0 { p.release() }
-    else if !p.let_go { p.here.folder.select(if row >= 0 { row } else { std.num.min(p.here.folder.cursor, f - 1) }, true) }
+    else if !p.let_go && !p.picks { p.here.folder.select(if row >= 0 { row } else { std.num.min(p.here.folder.cursor, f - 1) }, true) }
     p.pick()
     p.last = p.here.folder.current()
     p.version += 1
@@ -342,12 +352,22 @@ pub fn Pane.shallower(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys
     else { p.up(mut d) }
 }
 pub fn Pane.set_mode(mut p: Pane, mut d: folio.desk.Desk, mode: Mode) {
+    p.folded = false
     if mode == p.mode { return }
     if p.mode == .List { p.here.folder.close_all() }
     p.mode = mode
     p.here.scroll.stop()
     p.lead(mut d)
     p.version += 1
+}
+
+/// Says how the window is laid out. A phone's has no room for columns: it shows the list instead,
+/// and the columns again once it is wider.
+pub fn Pane.fold(mut p: Pane, mut d: folio.desk.Desk, touch: bool, thin: bool) {
+    p.touch = touch
+    p.thin = thin
+    if thin && p.mode == .Columns { p.set_mode(mut d, .List); p.folded = true }
+    else if !thin && p.folded { p.set_mode(mut d, .Columns) }
 }
 
 // ---- columns
@@ -397,18 +417,49 @@ priv fn Pane.show_inside(mut p: Pane, mut d: folio.desk.Desk, path: str) {
 @derive(Copy)
 pub struct Grid { pub columns: i64 = 1, pub wide: f64 = 0.0, pub high: f64 = 32.0, pub zoom: f64 = 1.0 }
 
+/// The least room between the pictures of two tiles, and what a grid in touch mode keeps clear of
+/// tiles beside its scroll bar.
+priv fn Pane.gap(p: Pane) -> f64 { if p.touch { 22.0 } else { 40.0 } }
+priv fn Pane.edge(p: Pane) -> f64 { if !p.touch { 0.0 } else if p.thin { 4.0 } else { 24.0 } }
+/// Touch mode's details beside the tiles come and go at a tap, so they take whole columns: how wide
+/// one is in `room` without them, and how many go. None where that would leave no tiles.
+priv fn Pane.whole(p: Pane, k: folio.kit.Kit, room: f64) -> (f64, f64) {
+    let columns = std.num.max((room / (p.gap() + 128.0 * std.num.max(p.zoom * k.theme.text, 0.5))).floor(), 1.0)
+    let cell = (room / columns).floor()
+    let taken = (k.at(300.0) / cell).ceil()
+    (cell, if columns > taken { taken } else { 0.0 })
+}
+/// How much of a room as wide as this the details take beside the grid or the list, with the pixels
+/// that the tiles don't divide; 0 when that would leave too little. The columns have their own.
+pub fn Pane.aside(p: Pane, k: folio.kit.Kit, wide: f64) -> f64 {
+    let least = k.at(300.0)
+    if p.mode == .Columns || wide < 2.0 * least { return 0.0 }
+    if p.mode == .List { return least }
+    let room = wide - 2.0 * p.edge()
+    let (cell, taken) = p.whole(k, room)
+    if taken > 0.0 { taken * cell + room - (room / cell).floor() * cell } else { least }
+}
+
 /// How wide a column is. In a file dialog that is half of what there is, or else all of it, as long
-/// as names can be read.
+/// as names can be read. In touch mode they divide all there is, so that none is cut at the edge.
 priv fn Pane.column(p: Pane, k: folio.kit.Kit, wide: f64) -> f64 {
     let most = k.at(260.0)
+    if p.touch { return (wide / std.num.max((wide / (most + 1.0) + 0.5).floor(), 2.0)).floor() - 1.0 }
     if !p.small || wide <= 1.0 { return most }
     let least = 172.0 + k.at(20.0 * p.zoom) + k.at(14.0)
     let half = ((wide - 1.0) / 2.0).floor()
     std.num.min(most, if half >= least { half } else { std.num.max(least, wide.floor()) })
 }
 /// Works out where everything is, in a box of the window. Call it before drawing whenever something
-/// may have changed.
-pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view: folio.scene.Box) {
+/// may have changed. `details` is where touch mode has them beside the grid and the list.
+pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view: folio.scene.Box, details: folio.scene.Box) {
+    let across = p.column(k, view.w)
+    let view = view
+    if p.mode == .Columns && p.touch {
+        // What is left of a width that doesn't divide stays empty at the start.
+        let rest = view.w - (view.w / (across + 1.0)).floor() * (across + 1.0)
+        view = k.side(folio.scene.box(view.x + rest, view.y, view.w - rest, view.h), view)
+    }
     let resized = view != p.view
     p.view = view
     let folder = p.here.folder.current()
@@ -416,22 +467,26 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
     if p.here.folder.path == p.loaded || p.here.folder.path.is_empty() { p.show_inside(mut d, into) }
     let old = p.grid
     if p.mode == .Grid {
-        let zoom = std.num.clamp(p.zoom * k.theme.text, 0.5, std.num.max((view.w - 40.0) / 128.0, 0.5))
-        let n = std.num.max((view.w / (40.0 + 128.0 * zoom)).floor(), 1.0)
-        p.grid = Grid { columns: n.to_i64(), wide: (view.w / n).floor(), high: (48.0 + 52.0 * k.theme.text + 0.5).floor() + (92.0 * zoom + 0.5).floor(), zoom }
-    } else { p.grid = Grid { high: folio.rows.row_height(k, p.zoom), wide: view.w, zoom: p.zoom } }
+        let room = view.w - p.edge()
+        // Two tiles at least go beside each other on a phone.
+        let zoom = std.num.clamp(p.zoom * k.theme.text, 0.5, std.num.max(((if p.thin { room / 2.0 } else { room }) - p.gap()) / 128.0, 0.5))
+        let n = std.num.max((room / (p.gap() + 128.0 * zoom)).floor(), 1.0)
+        if details.w > 0.0 { let (cell, taken) = p.whole(k, room + details.w); if taken > 0.0 { n = (room / cell + 0.5).floor() } }
+        p.grid = Grid { columns: n.to_i64(), wide: (room / n).floor(), high: (48.0 + 52.0 * k.theme.text + 0.5).floor() + (92.0 * zoom + 0.5).floor(), zoom }
+    } else { p.grid = Grid { high: folio.rows.row_height(k, p.zoom, p.mode == .List), wide: view.w, zoom: p.zoom } }
     if p.mode != .Columns {
         p.here.box = view
         p.inside.box = folio.scene.box(0.0, 0.0, 0.0, 0.0)
-        p.details = p.inside.box
+        p.details = details
         fit(mut p.here, p.grid)
         if old.high != p.grid.high || old.columns != p.grid.columns || resized { p.reveal_cursor() }
         return
     }
 
-    let across = p.column(k, view.w)
     if p.step != across + 1.0 { p.step = across + 1.0; p.follow = "snap" }
     let least = k.at(300.0)
+    // As wide as a column, as long as that is enough for them, the details leave the others in place.
+    if p.touch && p.step >= k.at(250.0) { least = std.num.min(least, p.step) }
     let n = p.trail.len().to_f64()
     let room = view.w >= p.step + least
     let fits = std.num.max(((view.w - least) / p.step).floor(), 1.0)

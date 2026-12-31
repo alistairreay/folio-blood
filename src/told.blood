@@ -43,6 +43,8 @@ pub fn front(f: folio.front.Front, k: folio.kit.Kit) -> Vec<folio.access.Thing> 
             if h.what == folio.details.MAIN { out.push(button("open_$i", f.halves[i].details.button(w), place(l, h), shut, keyed)) }
             else if h.what == folio.details.OPENS { out.push(button("opens_$i", f.halves[i].details.opener(w), place(l, h), shut)) }
         } }
+        let l = f.scene.layers[folio.front.acts(i)]
+        if l.shown { for h in l.hits { out.push(button("act_${i}_${h.what}", w.tr(folio.picking.word(f, i, h.what)), place(l, h), shut || folio.picking.is_off(f, i, h.what))) } }
     }
     let l = f.scene.layers[folio.front.ASK]
     if f.chooser && l.shown { for h in l.hits {

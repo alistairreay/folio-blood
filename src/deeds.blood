@@ -166,7 +166,7 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
             a.wins[i].reads.push((kind.clone(), .Paste { pane, folder }))
             a.wins[i].window.paste(kind)
         },
-        .CopyPaths(paths) => if !paths.is_empty() { a.wins[i].window.put_text(folio.ops.plain_paths(paths)); a.clip = Clip {}; a.show_cut() },
+        .CopyPaths(paths) => if !paths.is_empty() { a.wins[i].window.put_text(folio.ops.plain_paths(paths)); a.holds(Clip {}) },
         .Trash(paths) => a.works[w].ops.trash(mut a.history, paths),
         .Delete(paths) => a.works[w].ops.delete_forever(mut a.history, paths),
         .Restore(paths) => a.works[w].ops.restore(mut a.history, paths),
@@ -226,6 +226,12 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
             for n in 0..a.wins[i].front.filters.len() { let e = item(a.wins[i].front.filters[n], .Filter(n)); e.on = n == a.wins[i].front.filter; out.push(e) }
             a.show_above(i, pane, folio.front.FILTER, move out, x, y)
         },
+        .ClearClipboard => { a.wins[i].window.clear_clipboard(); a.holds(Clip {}) },
+        .ShareMenu { x, y } => {
+            let all = a.share_menu(i, h)
+            let tall = folio.popup.tall(mut a.kit, all)
+            a.show_menu(i, pane, move all, x, y - tall - 6.0, false, false)
+        },
         .Help => a.wins[i].front.pop.show_help(),
         .Split => {
             if a.wins[i].front.halves.len() < 2 {
@@ -265,15 +271,34 @@ fn App.put_files(mut a: App, i: u64, paths: Vec<str>, cut: bool) {
     let folio.wayland.Parcel { forms } = folio.wayland.Parcel.of_text(folio.ops.plain_paths(paths))
     what.forms.append_move(move forms)
     a.wins[i].window.put_on_clipboard(move what)
-    a.clip = Clip { window: a.wins[i].id, paths: paths.clone(), cut }
-    a.show_cut()
+    // Copied once more, they are offered once more.
+    a.offered = 0
+    a.holds(Clip { window: a.wins[i].id, paths: paths.clone(), cut })
 }
+/// These files are on the clipboard now, or nothing that is known of.
+fn App.holds(mut a: App, move c: Clip) { a.clip = move c; a.show_cut(); a.offer_paste() }
 /// Files that were cut look like it everywhere.
 fn App.show_cut(mut a: App) {
     if !a.clip.cut && a.kit.cut.is_empty() { return }
     a.kit.cut = Set.new()
     if a.clip.cut { for p in a.clip.paths { let _ = a.kit.cut.insert(folio.text.clean(p)) } }
     a.renew()
+}
+/// Touch mode: every pane offers to paste the files that came onto the clipboard, until that is done
+/// or declined. A window that gets the keyboard hears of the same ones again; that is no new offer.
+fn App.offer_paste(mut a: App) {
+    if !a.kit.touch { return }
+    let mark: u32 = if a.clip.cut { 1 } else { 0 }
+    let from = if a.clip.paths.is_empty() { "" } else { folio.text.parent_of(a.clip.paths[0]) }
+    for p in a.clip.paths { for n in 0..p.len() { mark = folio.scene.stir(mark, p.byte(n).to_u32()) }; if folio.text.parent_of(p) != from { from = "" } }
+    if mark == a.offered { return }
+    a.offered = mark
+    let turn = a.desk.clip.turn + 1
+    a.desk.clip = folio.desk.Clipped { count: a.clip.paths.len(), cut: a.clip.cut, from: folio.text.shorten(from, a.desk.home), turn }
+    for i in 0..a.wins.len() {
+        for h in 0..a.wins[i].front.halves.len() { a.wins[i].front.halves[h].pasting = !a.clip.paths.is_empty() }
+        a.wins[i].dirty = true
+    }
 }
 /// Offers what a closed window had on the clipboard, unless something else is on it by now.
 fn App.inherit(mut a: App, i: u64) {
@@ -288,8 +313,11 @@ fn App.clipboard(mut a: App, i: u64) needs { folio.sys.Sys } {
     if a.legacy.is_some() { if !a.wins[i].window.has_clipboard() { return }; a.legacy = .None }
     a.clip = Clip {}
     a.show_cut()
-    // Whether another program cut files is only said in this form.
-    if !a.wins[i].window.owns_clipboard() && !a.wins[i].window.clipboard_as([GNOME]).is_empty() { a.wins[i].reads.push((GNOME.clone(), .Look)); a.wins[i].window.paste(GNOME) }
+    // Whether another program cut files is only said in one form. Touch mode offers to paste any.
+    let kind = if a.wins[i].window.owns_clipboard() { "" } else if a.kit.touch { a.wins[i].window.clipboard_as(FILES) } else { a.wins[i].window.clipboard_as([GNOME]) }
+    if kind.is_empty() { a.offer_paste(); return }
+    a.wins[i].reads.push((kind.clone(), .Look))
+    a.wins[i].window.paste(kind)
 }
 /// What was asked of the clipboard came.
 fn App.pasted(mut a: App, i: u64, kind: str, text: str) needs { folio.sys.Sys } {
@@ -301,7 +329,7 @@ fn App.pasted(mut a: App, i: u64, kind: str, text: str) needs { folio.sys.Sys } 
     match why {
         .Type => { if !a.wins[i].front.pop.is_open() || !a.wins[i].front.pop.type_text(text) { folio.hand.type_text(mut a.wins[i].front, mut a.desk, text) } },
         .Paste { pane, folder } => { let w = a.work(pane); a.works[w].ops.paste(mut a.history, paths, cut, folder) },
-        .Look => { a.clip = Clip { window: a.wins[i].id, paths, cut }; a.show_cut() },
+        .Look => a.holds(Clip { window: a.wins[i].id, paths, cut }),
     }
 }
 
@@ -510,8 +538,7 @@ fn App.event_of(mut a: App, n: u64, e: folio.ops.Event) needs { folio.sys.Sys } 
         .LetGo { paths } => {
             if !a.clip.cut || a.clip.paths != paths { return }
             for i in 0..a.wins.len() { if a.wins[i].id == a.clip.window { a.wins[i].window.clear_clipboard() } }
-            a.clip = Clip {}
-            a.show_cut()
+            a.holds(Clip {})
         },
     }
 }
@@ -601,7 +628,7 @@ fn App.programs(mut a: App) needs { folio.sys.Sys } {
             while at < a.works[n].plugins.len() && a.works[n].plugins[at].0 != number { at += 1 }
             if a.works[n].plugins.try_remove(at).is_none() { continue }
             let pane = a.works[n].pane
-            if !o.copy.is_empty() { if a.half_of(pane) is .Some((i, _)) { a.wins[i].window.put_text(o.copy); a.clip = Clip {}; a.show_cut() } }
+            if !o.copy.is_empty() { if a.half_of(pane) is .Some((i, _)) { a.wins[i].window.put_text(o.copy); a.holds(Clip {}) } }
             if !o.notice.is_empty() { a.tell(pane, folio.words.verbatim(o.notice)) }
             if !o.path.is_empty() { a.go(pane, o.path) }
             if !o.error.is_empty() { a.say(pane, o.error) }

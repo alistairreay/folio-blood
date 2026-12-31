@@ -7,11 +7,12 @@ namespace folio.app
 struct Reading { ticket: u64, pane: u64, turn: u64 }
 
 /// Tells every pane's details and preview what is selected in it, and has done what they want.
-fn App.look_closely(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.sys.Threads } {
+fn App.look_closely(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.sys.Env, std.sys.Threads } {
     for i in 0..a.wins.len() {
         for h in 0..a.wins[i].front.halves.len() {
             if a.previews.tend(mut a.wins[i].front.halves[h].pane) { a.wins[i].dirty = true }
             a.look_beside(i, h)
+            a.weigh(i, h)
             let pane = a.wins[i].front.halves[h].pane.id
             let wanted = std.mem.replace(mut a.wins[i].front.halves[h].details.wanted, [])
             for w in move wanted {

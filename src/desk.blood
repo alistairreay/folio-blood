@@ -44,7 +44,13 @@ pub enum Deed {
     /// The programs that open the selected file.
     ProgramsMenu,
     Help, Split, Unsplit,
+    /// Touch mode: leaves nothing on the clipboard, and what can share the selected files, above a
+    /// button at this place.
+    ClearClipboard, ShareMenu { x: f64, y: f64 },
 }
+/// The files on the clipboard, as Paste Here tells of them: how many, whether they were cut, and the
+/// folder they are all from, if there is one. `turn` is another number for others.
+pub struct Clipped { pub count: u64 = 0, pub cut: bool = false, pub from: str = "", pub turn: u64 = 0 }
 
 pub struct Desk {
     pub home: str = "/",
@@ -64,6 +70,7 @@ pub struct Desk {
     pub mounts: Vec<(str, str)> = [],
     /// Where GVfs keeps the machines it mounts.
     pub machines: str = "",
+    pub clip: Clipped = Clipped {},
     /// Plugins' views: their paths, titles, and what is said when they are empty.
     pub views: Vec<View> = [],
     priv next: u64 = 0,
