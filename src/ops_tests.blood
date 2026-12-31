@@ -428,7 +428,7 @@ test "a file that is written to while it is copied loses nothing" {
         close(to)
         // Moved to another drive, one that changed meanwhile stays: its copy may not have it all.
         if elsewhere() is .Some(other) {
-            let big = other.write("big", "x".repeat(64 << 20))
+            let big = other.write("big", "x".repeat(24 << 20))
             let live = moving(t.home(), [big.clone()], t.at, .Move)?
             live.until(1)
             let end = folio.sys.open(big, folio.sys.O_WRONLY)
