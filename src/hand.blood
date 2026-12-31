@@ -75,7 +75,7 @@ priv fn look(mut f: folio.front.Front, x: f64, y: f64) {
     if !is_list(over) || !is_list(f.over) { f.touch() }
     f.over = over
 }
-priv fn is_list(o: folio.front.Over) -> bool { match o { .File(_, _, _, _) => true, .Empty(_, _) => true, .Slider(_, _) => true, .Nothing => true, _ => false } }
+priv fn is_list(o: folio.front.Over) -> bool { match o { .File(_, _, _, _) => true, .Empty(_, _) => true, .Slider(_, _) => true, .Blank(_) => true, .Nothing => true, _ => false } }
 
 /// How the pointer looks where it is.
 pub fn shape(f: folio.front.Front, h: Hand) -> folio.wayland.Shape {
@@ -110,9 +110,11 @@ priv fn drag(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
     match h.doing {
         .Waiting => match h.over {
             .Empty(i, w) if far >= 6.0 && begins_band(f, i, w) => { h.doing = .Band; band(mut f, h, i, w) },
+            .Empty(_, _) | .Blank(_) if far >= FAR => h.doing = .Nothing,
             .File(i, w, row, _) if far >= FAR => {
                 let folder = f.column(i, w).folder
-                if row.to_u64() >= folder.count() || folder.item(row.to_u64()).is_some() { return }
+                // What a plugin lists can't be dragged, but it isn't a click any more either.
+                if row.to_u64() >= folder.count() || folder.item(row.to_u64()).is_some() { h.doing = .Nothing; return }
                 h.carries = if folder.is_selected(row) && folder.selected > 1 { folder.selection() } else { [folder.path_of(row.to_u64())] }
                 h.doing = .Carrying
             },
@@ -123,7 +125,8 @@ priv fn drag(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
             },
             _ => {},
         },
-        .Band => if h.over is .Empty(i, w) { band(mut f, h, i, w) },
+        // It goes with the folder it was drawn in.
+        .Band => if h.over is .Empty(i, w) { if f.halves[i].band.is_some() { band(mut f, h, i, w) } else { h.doing = .Nothing } },
         .Slider => if h.over is .Slider(i, w) { slide(mut f, h, i, w) },
         .Marking => mark(mut f, mut k, h.x),
         .Pin => {
@@ -191,6 +194,10 @@ priv fn mark(mut f: folio.front.Front, mut k: folio.kit.Kit, x: f64) needs { fol
     f.touch()
 }
 
+/// The pointer is used now, rather than the keyboard. Called once it is known what is under it: the
+/// buttons that only show under a pointer aren't what was aimed at.
+priv fn points(mut f: folio.front.Front, mut h: Hand) { h.anchor = .None; if f.keyboard { f.keyboard = false; f.touch() } }
+
 pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk, x: f64, y: f64, finger: i32 = -1) needs { folio.sys.Sys } {
     if h.doing != .Nothing { return }
     h.x = x
@@ -200,6 +207,7 @@ pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
     h.finger = finger
     h.since = d.now
     h.over = f.under(x, y)
+    points(mut f, mut h)
     h.doing = .Waiting
     h.rolls = under_finger(f, h.over)
     h.adds = h.ctrl || h.alt
@@ -258,7 +266,7 @@ pub fn release(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut 
         .Waiting => click(mut f, mut h, mut k, mut d),
         .Slider => if h.over is .Slider(i, w) { hold(mut f, i, w, false) },
         .Band => if h.over is .Empty(i, w) {
-            f.halves[i].band = .None
+            if std.mem.replace(mut f.halves[i].band, .None).is_none() { return }
             if w == .Inside {
                 // What was chosen in the next column is shown where it is.
                 let folder = f.halves[i].pane.inside.folder.path.clone()
@@ -356,10 +364,14 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
             _ => {},
         },
         .Foot(what) if now == h.over => foot(mut f, mut d, what),
-        .Side(what, n) if now == h.over => side_click(mut f, mut d, what, n.to_u64()),
+        .Side(what, n) if now == h.over || what == folio.side.ROW && row_under(now) == n.to_i64() => side_click(mut f, mut d, what, n.to_u64()),
+        .Blank(i) => if twice && !h.path.is_empty() { let path = std.mem.replace(mut h.path, ""); to_files(mut f, mut d); f.halves[i].pane.open(mut d, path) },
         _ => {},
     }
 }
+
+/// The sidebar's row that something under the pointer is part of, or -1.
+priv fn row_under(o: folio.front.Over) -> i64 { match o { .Side(what, n) if what != 0 && what <= folio.side.EJECT => n.to_i64(), _ => -1 } }
 
 /// A button under the sidebar.
 priv fn foot(mut f: folio.front.Front, mut d: folio.desk.Desk, what: u32) needs { folio.sys.Sys } {
@@ -420,7 +432,9 @@ pub fn go(mut f: folio.front.Front, mut d: folio.desk.Desk, path: str) needs { f
 
 /// The right button, or a finger that rests: the menu for what is there.
 pub fn menu(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f64, y: f64) needs { folio.sys.Sys } {
-    match f.under(x, y) {
+    let over = f.under(x, y)
+    points(mut f, mut h)
+    match over {
         .File(i, w, row, _) => {
             activate(mut f, i)
             to_files(mut f, mut d)
@@ -441,7 +455,7 @@ pub fn menu(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f6
 // ---- scrolling
 
 priv fn under_finger(f: folio.front.Front, o: folio.front.Over) -> Rolls {
-    match o { .File(i, w, _, _) => .List(i, w), .Empty(i, w) => .List(i, w), .Slider(i, w) => .List(i, w), .Side(_, _) => .Side, _ => .Nothing }
+    match o { .File(i, w, _, _) => .List(i, w), .Empty(i, w) => .List(i, w), .Slider(i, w) => .List(i, w), .Blank(i) => .Across(i), .Side(_, _) => .Side, _ => .Nothing }
 }
 /// Stops what moves. Answers whether it did.
 priv fn stop(mut f: folio.front.Front, r: Rolls) -> bool {
@@ -495,7 +509,8 @@ pub fn scroll(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: 
         return
     }
     let down = under_finger(f, over)
-    let across: Rolls = if down is .List(i, _) { if f.halves[i].pane.mode == .Columns { .Across(i) } else { .Nothing } } else { .Nothing }
+    let across: Rolls = match down { .List(i, _) if f.halves[i].pane.mode == .Columns => .Across(i), .Across(i) => .Across(i), _ => .Nothing }
+    if down is .Across(_) { down = .Nothing }
     h.path = ""
     if clicks_x != 0 || clicks_y != 0 {
         if clicks_y != 0 {
@@ -637,6 +652,7 @@ pub fn looked(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64) {
 pub fn moved_on(mut f: folio.front.Front, i: u64) {
     let pending = f.halves[i].bar.due != 0
     f.halves[i].bar.due = 0
+    f.halves[i].band = .None
     if f.halves[i].bar.narrowing || pending { if f.halves[i].bar.on == .Search { f.halves[i].bar.on = .Nothing } }
     f.halves[i].bar.narrowing = false
     if f.halves[i].bar.on != .Search { f.halves[i].bar.search.put("") }
@@ -739,6 +755,7 @@ pub fn chosen(f: folio.front.Front) -> Vec<str> {
 
 /// Works a key.
 pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, repeated: bool) needs { folio.sys.Sys } {
+    if folio.keys.is_modifier(s.sym) { return }
     if h.doing == .Nothing {
         if !f.keyboard { f.keyboard = true; h.anchor = .Some((h.x, h.y)); f.touch() }
     }
@@ -917,7 +934,7 @@ priv fn is_letter(c: u32) -> bool {
 /// Moves the cursor among the files, and what is selected with it.
 priv fn move_cursor(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, sym: u32) -> bool needs { folio.sys.Sys } {
     let i = f.active
-    if s.other || s.logo { return false }
+    if s.other || s.logo || s.ctrl && s.shift { return false }
     let g = f.halves[i].pane.grid
     let grid = f.halves[i].pane.mode == .Grid
     let n = f.halves[i].pane.here.folder.count().to_i64()
@@ -945,8 +962,7 @@ priv fn move_cursor(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.k
         _ => return false,
     }
     if n == 0 { return true }
-    if grid && at < 0 && sym == folio.keys.DOWN { f.halves[i].pane.select(0, false); return true }
-    // Down from the last full line goes to the last file, as it does in the original.
+    if grid && at < 0 && sym == folio.keys.DOWN && !s.ctrl { f.halves[i].pane.select(0, false); return true }
     if f.halves[i].pane.here.folder.step(step, if s.ctrl { .Alone } else if s.shift { .Extend } else { .Select }) { f.halves[i].pane.moved() }
     true
 }

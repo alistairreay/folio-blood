@@ -20,6 +20,8 @@ pub enum Over {
     /// A file's row, and whether it is on the arrow that opens a folder in place.
     File(u64, Which, i64, bool),
     Empty(u64, Which),
+    /// Beside the last column.
+    Blank(u64),
     Slider(u64, Which),
     Details(u64, u32, u32),
     Top(u32, u32),
@@ -140,7 +142,7 @@ pub fn Front.cursor_spot(f: Front) -> (f64, f64) {
     let c = p.here.box
     if p.here.folder.cursor < 0 { return (c.x + std.num.min(c.w / 2.0, 120.0), c.y + 16.0) }
     let (y, h) = p.place_of(p.here.folder.cursor)
-    let x = if p.mode == .Grid { (p.here.folder.cursor % p.grid.columns).to_f64() * p.grid.wide + p.grid.wide / 2.0 } else { std.num.min(c.w / 2.0, 120.0) }
+    let x = if p.mode == .Grid { (p.here.folder.cursor % p.grid.columns).to_f64() * p.grid.wide + std.num.min(p.grid.wide / 2.0, 120.0) } else { std.num.min(c.w / 2.0, 120.0) }
     (c.x + (if f.mirrored { c.w - x } else { x }), c.y + y + h / 2.0 - p.here.scroll.at)
 }
 
@@ -705,7 +707,7 @@ pub fn Front.under(f: Front, x: f64, y: f64) -> Over {
             for c in 0..f.halves[i].pane.trail.len() { if f.halves[i].pane.trail[c].box.has(x, y) { return f.in_list(i, .Trail(c), x, y) } }
             if f.halves[i].pane.inside.box.has(x, y) { return f.in_list(i, .Inside, x, y) }
         }
-        return if f.halves[i].pane.here.box.has(x, y) { f.in_list(i, .Here, x, y) } else { .Empty(i, .Here) }
+        return if f.halves[i].pane.here.box.has(x, y) { f.in_list(i, .Here, x, y) } else { .Blank(i) }
     }
     .Nothing
 }

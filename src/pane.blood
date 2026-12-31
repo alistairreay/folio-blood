@@ -291,8 +291,10 @@ pub fn Pane.deeper(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } 
     if at < 0 || !p.here.folder.is_dir(at.to_u64()) { return }
     let i = at.to_u64()
     if p.mode == .Columns {
-        // Only once its column shows something, so that the keyboard isn't ahead of the eyes.
-        if !p.inside.folder.loading || p.inside.folder.count() > 0 { p.navigate(mut d, p.here.folder.path_of(i)) }
+        // There is nothing to go to in a folder that is known to be empty.
+        let path = p.here.folder.path_of(i)
+        let next = p.inside.folder
+        if next.path != path || next.loading || next.count() > 0 || !next.error.is_empty() { p.navigate(mut d, path) }
         return
     }
     if !p.here.folder.expandable() { p.navigate(mut d, p.here.folder.path_of(i)) }
@@ -318,7 +320,9 @@ pub fn Pane.set_mode(mut p: Pane, mut d: folio.desk.Desk, mode: Mode) {
 // ---- columns
 
 /// Opened at a folder, the columns begin with it. Those above it are a scroll away.
-pub fn Pane.begin_at(mut p: Pane, path: str) { p.start_at = path.clone() }
+pub fn Pane.begin_at(mut p: Pane, path: str) {
+    if path == p.path() { p.start_at = ""; p.first = p.trail.len(); p.follow = "snap"; p.version += 1 } else { p.start_at = path.clone() }
+}
 
 /// Brings the columns that lead here in line with the path.
 priv fn Pane.lead(mut p: Pane, mut d: folio.desk.Desk) {

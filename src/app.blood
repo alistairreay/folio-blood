@@ -290,6 +290,7 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
     true
 }
 priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { folio.sys.Sys } {
+    if folio.keys.is_modifier(stroke.sym) { return }
     let whole = a.whole(i)
     a.wins[i].front.keyboard = true
     a.wins[i].front.pop.key(mut a.kit, mut a.desk, stroke, whole, a.wins[i].window.mouse)

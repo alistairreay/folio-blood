@@ -24,6 +24,9 @@ pub const XF_BACK: u32 = 0x1008ff26
 pub const XF_FORWARD: u32 = 0x1008ff27
 pub const XF_REFRESH: u32 = 0x1008ff29
 
+/// Shift, Control and the like, which mean nothing by themselves, and keys without a name.
+pub fn is_modifier(sym: u32) -> bool { sym == 0 || sym >= 0xffe1 && sym <= 0xffee || sym >= 0xfe01 && sym <= 0xfe13 || sym == 0xff7f || sym == 0xff14 || sym == 0xff7e }
+
 /// The same key on the number pad, and letters without Shift or Caps Lock.
 pub fn plain(sym: u32) -> u32 {
     if sym == 0xff8d { return RETURN }
