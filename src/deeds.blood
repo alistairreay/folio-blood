@@ -221,6 +221,7 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         .Menu { path, folder, x, y, shift } => { let all = a.file_menu(i, h, path, folder); a.show_menu(i, pane, move all, x, y, false, shift) },
         .SideMenu { row, x, y, shift } => if row < a.wins[i].front.side.rows.len() { let r = a.wins[i].front.side.rows[row].clone(); a.show_menu(i, pane, a.side_menu(r), x, y, true, shift) },
         .EditMenu { x, y } => a.show_menu(i, pane, a.edit_menu(i), x, y, false, false),
+        .BarMenu(button) => a.show_below(i, h, pane, button),
         .SortMenu { x, y } => a.show_above(i, pane, folio.front.SORT, a.sort_menu(i, h), x, y),
         .FilterMenu { x, y } => {
             let out: Vec<folio.popup.Entry> = []
@@ -229,6 +230,8 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         },
         .Help => a.wins[i].front.pop.show_help(),
         .Split => {
+            // Two halves need the room of the wide layout.
+            if a.wins[i].front.form != .Wide { return }
             if a.wins[i].front.halves.len() < 2 {
                 let path = a.wins[i].front.halves[h].pane.path()
                 a.wins[i].front.split(mut a.desk)
@@ -320,12 +323,26 @@ fn App.show_menu(mut a: App, i: u64, pane: u64, move all: Vec<folio.popup.Entry>
 }
 /// The menu of a button under the sidebar opens above that, with nothing marked yet.
 fn App.show_above(mut a: App, i: u64, pane: u64, button: u32, move all: Vec<folio.popup.Entry>, x: f64, y: f64) needs { folio.sys.Sys } {
-    let size = a.kit.at(26.0)
+    let size = a.kit.tall(26.0)
     let tall = folio.popup.tall(mut a.kit, all)
     a.wins[i].front.about = pane
     a.wins[i].front.opened = button
     a.wins[i].front.pop.open(mut a.kit, move all, if a.kit.words.mirrored { x + size } else { x }, y - tall - 4.0, a.whole(i), false, false)
     a.wins[i].front.pop.from = folio.scene.box(x, y, size, size)
+}
+/// The menu of a button in the bar, below it. It reaches toward the middle of the window.
+fn App.show_below(mut a: App, i: u64, h: u64, pane: u64, button: u32) needs { folio.sys.Sys } {
+    let all = match button {
+        folio.bar.SORT => a.sort_menu(i, h),
+        folio.bar.DOTS => a.crumbs_menu(i, h),
+        _ => a.more_menu(i, h),
+    }
+    let b = a.wins[i].front.box_of(.Bar(h, button, 0))
+    let wide = folio.popup.wide(mut a.kit, all)
+    let x = if button == folio.bar.MORE { b.right() - wide } else { b.x }
+    a.show_menu(i, pane, move all, if a.kit.words.mirrored { b.x + b.right() - x } else { x }, b.bottom() + 4.0, false, false)
+    a.wins[i].front.opened = button
+    a.wins[i].front.pop.from = b
 }
 /// Puts a question, unless there is one already.
 pub fn App.ask(mut a: App, i: u64, pane: u64, move d: folio.popup.Dialog) {
@@ -343,8 +360,11 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
         .Nothing => {},
         .Do(deed) => {
             // Going to a drive from its menu takes the keyboard to the files.
-            if deed is .Go(_) || deed is .MountDrive { .. } { folio.hand.to_files(mut a.wins[i].front, mut a.desk) }
+            let goes = deed is .Go(_) || deed is .MountDrive { .. }
+            let waits = deed is .MountDrive { .. }
+            if goes { folio.hand.to_files(mut a.wins[i].front, mut a.desk) }
             a.act(pane, move deed)
+            if goes { folio.drawer.chosen(mut a.wins[i].front, waits) }
         },
         .Open(path) => a.open_path(pane, path),
         .OpenWith { path, app } => { a.know(); let why = a.apps.open_with(path, app); a.opened(pane, path, why) },
@@ -360,6 +380,8 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
             if a.drives.disk_at(root) is .Some(d) { a.ask(i, pane, a.ask_format(h, d)) }
         },
         .Plugin { plugin, action, paths, target } => if std.mem.take(mut a.plugins) is .Some(p) { let p = p; let run = p.act(plugin, action, paths, target); a.plugins = .Some(p); a.started(pane, run) },
+        .View(mode) => folio.hand.set_mode(mut a.wins[i].front, mut a.desk, mode),
+        .Pick => folio.picking.pick(mut a.wins[i].front, h, true),
         .Hidden => { let on = !a.wins[i].front.halves[h].pane.here.folder.hidden; a.wins[i].front.halves[h].pane.set_hidden(mut a.desk, on) },
         .Sort(sort) => { a.wins[i].front.halves[h].pane.set_sort(mut a.desk, sort); a.same_order() },
         .FoldersFirst => {

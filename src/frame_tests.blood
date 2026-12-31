@@ -71,14 +71,18 @@ priv fn differ(g: folio.gpu.Gpu, t: folio.gpu.Target, s: folio.scene.Scene, soft
     (worst, off)
 }
 
-/// Has both painters draw what the window shows, and compares. The pictures' pixels are kept for the
-/// next time, though the driver has them.
-priv fn Rig.compare(mut r: Rig, mut g: folio.gpu.Gpu, t: folio.gpu.Target, quarters: i32, what: str) needs { folio.sys.Sys, folio.gpu.Gl } {
-    let soft: Vec<u32> = []
-    folio.soft.paint(r.front.scene, r.kit.ink, r.front.scene.whole(), mut soft)
+/// Has the driver draw what the window shows. The pictures' pixels are kept for the next time, though
+/// it has them.
+priv fn Rig.show(mut r: Rig, mut g: folio.gpu.Gpu, t: folio.gpu.Target, quarters: i32) needs { folio.sys.Sys, folio.gpu.Gl } {
     let pictures = r.kit.ink.pictures.clone()
     for _ in 0..20 { g.paint(r.front.scene, mut r.kit.ink, 1, t, quarters); if !g.is_late(1) { break } }
     r.kit.ink.pictures = move pictures
+}
+/// Has both painters draw what the window shows, and compares.
+priv fn Rig.compare(mut r: Rig, mut g: folio.gpu.Gpu, t: folio.gpu.Target, quarters: i32, what: str) needs { folio.sys.Sys, folio.gpu.Gl } {
+    let soft: Vec<u32> = []
+    folio.soft.paint(r.front.scene, r.kit.ink, r.front.scene.whole(), mut soft)
+    r.show(mut g, t, quarters)
     let (worst, off) = differ(g, t, r.front.scene, soft, quarters)
     // The software rounds products of 8 bits; the other keeps more of them until the end.
     if worst > 2 || off > 0 { assert what == "off by $worst, and by more than 4 in $off pixels" }
@@ -169,6 +173,38 @@ test "scrolling sends nothing but what comes into reach, a few rows at a time" {
             g.close()
             r.clean()
         }
+    }
+}
+
+test "the sidebar slides over the files without sending anything" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let .Some(g) = driver() else { return }
+        let g = g
+        // The size of an iPad 3 held upright.
+        let r = rig(120, .Grid, 768.0, 1024.0, 2.0)
+        r.kit.touch = true
+        let .Some(t) = g.target(r.front.scene.w, r.front.scene.h) else { assert false; return }
+        // The pictures arrive in the first few frames.
+        for _ in 0..6 { r.draw(); r.show(mut g, t, 0) }
+        let (sent, most): (u64, u64) = (0, 0)
+        for step in 0..=20 {
+            r.front.drawer.pull(step.to_f64() / 20.0)
+            r.draw()
+            let draws = g.draws
+            if step % 5 == 0 { r.compare(mut g, t, 0, "the sidebar, step $step") } else { r.show(mut g, t, 0) }
+            // It is drawn as it comes into sight, and from then on it is only moved.
+            if step == 1 { sent = g.sent }
+            if step > 1 { most = std.num.max(most, g.draws - draws) }
+        }
+        if g.sent != sent || most > 40 { assert "${g.sent - sent} bytes sent, $most draws" == "" }
+        r.front.halves[0].bar.path.put("${r.at}/few/fold")
+        r.front.halves[0].bar.on = .Path
+        r.front.touch()
+        r.draw()
+        r.compare(mut g, t, 0, "completions")
+        g.drop(t)
+        g.close()
+        r.clean()
     }
 }
 

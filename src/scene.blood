@@ -317,10 +317,12 @@ pub fn Scene.is_covered(s: Scene, list: u64) -> bool {
 pub fn Scene.hold(s: Scene, mut held: Map<u32, bool>) { for l in s.layers { for t in l.shots { let _ = held.insert(t.picture, true) } } }
 
 /// What is at a place of the window, in the screen's pixels: the layer, and what was marked there.
-/// A layer that is hit hides those under it, even where nothing is marked.
-pub fn Scene.find(s: Scene, x: i32, y: i32) -> Option<(u64, Option<Hit>)> {
-    for back in 0..s.layers.len() {
-        let n = s.layers.len() - 1 - back
+/// A layer that is hit hides those under it, even where nothing is marked. Only layers under
+/// `below` are looked at.
+pub fn Scene.find(s: Scene, x: i32, y: i32, below: u64 = 0xffff_ffff) -> Option<(u64, Option<Hit>)> {
+    let count = std.num.min(s.layers.len(), below)
+    for back in 0..count {
+        let n = count - 1 - back
         if !s.layers[n].shown || !s.layers[n].box.has(x, y) { continue }
         let at = s.layers[n].at
         for k in 0..s.layers[n].hits.len() {

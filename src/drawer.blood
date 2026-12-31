@@ -2,18 +2,58 @@
 /// it slides in over them, on a phone it is the first screen.
 namespace folio.drawer
 
+/// How near to the window's side a finger takes hold of it while it is away.
+priv const EDGE: f64 = 24.0
+
 /// The window is laid out in another way than before.
 pub fn formed(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
     f.drawer.away()
     f.sheet.away()
-    f.places = false
+    f.placed = ""
+    f.placing = false
     if f.form != .Wide && f.halves.len() > 1 { d.wants.push(.Do(f.halves[0].pane.id, .Unsplit)) }
+    // A phone begins with its places, unless it is somewhere already.
+    let p = f.halves[0].pane
+    f.places = f.form == .Narrow && !p.can_back() && p.path() == d.home
+    if f.places { f.focus = .Side } else if f.focus == .Side { f.focus = .Files }
 }
-/// Whether a finger that went sideways from there pulls the sidebar, and where it has it.
-pub fn pulls(f: folio.front.Front, x: f64, y: f64, dx: f64) -> bool { let _ = (f.active, x, y, dx); false }
-pub fn pull(mut f: folio.front.Front, x0: f64, x: f64) { let _ = (x0, x); f.touch() }
-pub fn let_go(mut f: folio.front.Front) { f.touch() }
-/// A place was opened, so the sidebar goes where it lies over the files.
-pub fn chosen(mut f: folio.front.Front) { f.touch() }
+/// Brings the sidebar, or takes it away. The keyboard doesn't stay in what is gone.
+pub fn show(mut f: folio.front.Front, on: bool) {
+    match f.form {
+        .Wide => return,
+        .Medium => if f.drawer.open == on { return } else { f.drawer.go(on) },
+        .Narrow => if f.places == on { return } else { f.places = on },
+    }
+    if on { if f.form == .Narrow { f.focus = .Side } } else if f.focus == .Side { f.focus = .Files }
+    f.touch()
+}
+/// Whether the sidebar lies over the files.
+pub fn covers(f: folio.front.Front) -> bool { f.drawer.open || f.places }
+
+/// How far to the side the drawer reaches with what a finger did: all of it is 1.
+priv fn part(f: folio.front.Front, dx: f64) -> f64 { (if f.is_mirrored() { 0.0 - dx } else { dx }) / std.num.max(f.drawer_wide, 1.0) }
+/// Whether a finger that went sideways from there pulls the sidebar.
+pub fn pulls(f: folio.front.Front, x: f64, y: f64, dx: f64) -> bool {
+    if f.form != .Medium || f.sheet.open || y < f.bar_height() || y >= f.high - f.foot { return false }
+    f.drawer.open || part(f, dx) > 0.0 && (if f.is_mirrored() { x >= f.wide - EDGE } else { x < EDGE })
+}
+/// The sidebar follows it. That only moves what is drawn already.
+pub fn pull(mut f: folio.front.Front, x0: f64, x: f64) { let by = part(f, x - x0); f.drawer.pull(if f.drawer.open { 1.0 + by } else { by }) }
+pub fn let_go(mut f: folio.front.Front) {
+    let stays = if f.drawer.open { f.drawer.at >= 0.7 } else { f.drawer.at > 0.3 }
+    if stays == f.drawer.open { f.drawer.go(stays) } else { show(mut f, stays) }
+}
+/// A place was opened, so the sidebar goes where it lies over the files. A drive that has yet to be
+/// mounted is shown later: `waits`.
+pub fn chosen(mut f: folio.front.Front, waits: bool = false) {
+    f.placed = f.halves[f.active].pane.path()
+    f.placing = waits
+    show(mut f, false)
+}
+/// Another folder is shown.
+pub fn moved_on(mut f: folio.front.Front) { if f.placing { f.placed = f.halves[f.active].pane.path(); f.placing = false } }
 /// The Back button. From a phone's first folder it leads to the places.
-pub fn back(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64) needs { folio.sys.Sys } { f.halves[i].pane.back(mut d) }
+pub fn back(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64) needs { folio.sys.Sys } {
+    if f.places { return }
+    if f.form == .Narrow && (!f.halves[i].pane.can_back() || f.halves[i].pane.path() == f.placed) { show(mut f, true) } else { f.halves[i].pane.back(mut d) }
+}

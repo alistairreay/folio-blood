@@ -15,11 +15,19 @@ fn words(f: folio.front.Front, w: folio.words.Words, over: folio.front.Over) -> 
         .Foot(folio.front.HELP) => w.tr("Keyboard shortcuts"),
         .Foot(folio.front.FILTER) if f.filter < f.filters.len() => f.filters[f.filter].clone(),
         // What a click does, not what there is.
-        .Foot(folio.front.VIEW) => w.tr(match pane.mode { .Columns => "Show as list", .List => "Show as grid", .Grid => "Show as columns" }),
+        .Foot(folio.front.VIEW) => w.tr(next_view(pane.mode)),
         .Foot(folio.front.SORT) => w.tr(folio.hand.order_tip(pane.here.folder.sort)),
-        .Bar(i, folio.bar.BACK, _) if f.halves[i].pane.can_back() => w.tr("Back"),
+        .Bar(i, folio.bar.BACK, _) if f.halves[i].pane.can_back() || f.form == .Narrow => w.tr("Back"),
         .Bar(i, folio.bar.FORWARD, _) if f.halves[i].pane.can_forward() => w.tr("Forward"),
         .Bar(_, folio.bar.CLOSE, _) => w.tr("Close this pane"),
+        .Bar(_, folio.bar.UP, _) => w.tr("Up"),
+        .Bar(_, folio.bar.SIDEBAR, _) => w.tr("Sidebar"),
+        .Bar(_, folio.bar.LOOK_FOR, _) => w.tr("Search"),
+        .Bar(i, folio.bar.VIEW, _) => w.tr(next_view(f.halves[i].pane.mode)),
+        .Bar(i, folio.bar.SORT, _) => w.tr(folio.hand.order_tip(f.halves[i].pane.here.folder.sort)),
+        .Bar(i, folio.bar.HIDDEN, _) => w.tr(if f.halves[i].pane.here.folder.hidden { "Hide Hidden Files" } else { "Show Hidden Files" }),
+        .Bar(_, folio.bar.DETAILS, _) => w.tr("Details"),
+        .Bar(_, folio.bar.MORE, _) => w.tr("More"),
         .Banner(_, folio.front.DISMISS, _) => w.tr("Dismiss"),
         .Banner(_, folio.front.DEQUEUE, _) => w.tr("Take out of the queue"),
         .Side(folio.side.DISMISS, n) if n.to_u64() < f.side.rows.len() => w.tr(if f.side.rows[n.to_u64()].sort == .Pin { "Unpin" } else { "Remove from the sidebar" }),
@@ -27,6 +35,8 @@ fn words(f: folio.front.Front, w: folio.words.Words, over: folio.front.Over) -> 
         _ => "",
     }
 }
+
+priv fn next_view(now: folio.pane.Mode) -> str { match now { .Columns => "Show as list", .List => "Show as grid", .Grid => "Show as columns" } }
 
 /// Shows the words when it is time, and takes them away when the pointer is elsewhere or keys are
 /// used. Answers when to come back, or 0; and whether something is to be drawn.

@@ -59,11 +59,12 @@ priv const ACTS: u64 = FRAME + 6
 priv const EACH: u64 = FRAME + 7
 /// The bar at the foot of a file dialog.
 const ASK: u64 = HALF + 2 * EACH
-// Touch mode: what completes a path, what dims the files, the sidebar over them, and the details.
-pub const COMPLETE: u64 = ASK + 1
-pub const SHADE: u64 = ASK + 2
-pub const DRAWER: u64 = ASK + 3
-pub const DRAWER_SLIDER: u64 = ASK + 4
+// Touch mode: what completes a path and its frame, what dims the files, the sidebar over them, and
+// the details.
+pub const COMPLETE_FRAME: u64 = ASK + 1
+pub const COMPLETE: u64 = ASK + 2
+pub const SHADE: u64 = ASK + 3
+pub const DRAWER: u64 = ASK + 4
 pub const DRAWER_FOOT: u64 = ASK + 5
 pub const DRAWER_FRAME: u64 = ASK + 6
 pub const SHEET: u64 = ASK + 7
@@ -164,6 +165,8 @@ pub struct Front {
     /// The pane that a menu is about, or a question; its half is covered by the latter.
     pub about: u64 = 0,
     drawn: [u64; 2] = [0; 2],
+    /// The same for the sidebar, which isn't drawn while it is away.
+    side_drawn: [u64; 2] = [0; 2],
     /// What the sidebar's `moves` said when it was drawn.
     side_moved: i64 = 0,
     /// The size of text and the direction of reading, for finding what is under the pointer.
@@ -175,8 +178,11 @@ pub struct Front {
     // wanted beside them, and what a finger has lifted.
     pub form: folio.touch.Form = .Wide,
     pub drawer: folio.touch.Slide = folio.touch.Slide.new(),
+    pub drawer_wide: f64 = 0.0,
     pub places: bool = false,
     pub placed: str = "",
+    /// The place that was opened last is still to come.
+    pub placing: bool = false,
     pub sheet: folio.touch.Slide = folio.touch.Slide.new(),
     pub detailed: bool = true,
     pub lift: folio.lifted.Lift = folio.lifted.Lift.new(),
@@ -188,9 +194,9 @@ pub fn Front.foot_spot(f: Front, what: u32) -> (f64, f64) { for (w, x, y) in f.s
 /// Where a menu opens for a row of the sidebar, and for the file with the cursor.
 pub fn Front.side_spot(f: Front, n: u64) -> (f64, f64) {
     if n >= f.side.spots.len() { return (0.0, 0.0) }
-    let s = f.scene.layers[SIDE].scale
+    let l = f.scene.layers[f.side_layer()]
     let (y, h) = f.side.spots[n]
-    (f.scene.layers[SIDE].at.x.to_f64() / s + 107.0, f.scene.layers[SIDE].at.y.to_f64() / s + y + h / 2.0)
+    (l.at.x.to_f64() / l.scale + 107.0, l.at.y.to_f64() / l.scale + y + h / 2.0)
 }
 pub fn Front.cursor_spot(f: Front) -> (f64, f64) {
     let p = f.halves[f.active].pane
@@ -293,13 +299,14 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
     f.drawn = state
     let whole = folio.scene.box(0.0, 0.0, f.wide, f.high)
     let top = k.at(60.0)
-    let left = k.at(190.0)
     let turn = f.side.moves(d.now)
-    if again || turn != f.side_moved { f.side_moved = turn; f.draw_side(mut k, d, whole, top, left, scale) }
+    if f.shows_side() && (state != f.side_drawn || turn != f.side_moved) { f.side_drawn = state; f.side_moved = turn; f.draw_side(mut k, d, scale) }
     if again && f.chooser { f.draw_ask(mut k, whole, scale) }
-    f.place_side(k, whole, top, left)
+    f.place_side(k)
     for i in 0..f.halves.len() { f.draw_half(mut k, mut d, i, again, top, scale) }
     if f.halves.len() < 2 { for n in 0..EACH { f.scene.layers[layer(1, n)].empty() } }
+    f.draw_completions(mut k, d, again, scale)
+    f.draw_shade(k, scale)
     folio.sheet.draw(mut f, mut k, scale)
     folio.lifted.draw(mut f, mut k, d, scale)
     let own = whole
@@ -365,45 +372,72 @@ priv fn Front.draw_ask(mut f: Front, mut k: folio.kit.Kit, whole: folio.scene.Bo
 /// The half that shows a pane, or -1.
 pub fn Front.half_of(f: Front, pane: u64) -> i64 { for i in 0..f.halves.len() { if f.halves[i].pane.id == pane { return i.to_i64() } }; -1 }
 
+/// Where the sidebar is while all of it is there: beside the files or over them, or on a phone
+/// instead of them.
 priv fn Front.side_box(f: Front, k: folio.kit.Kit) -> folio.scene.Box {
     let whole = folio.scene.box(0.0, 0.0, f.wide, f.high)
     let top = k.at(60.0)
-    k.side(folio.scene.box(0.0, top, k.at(190.0), std.num.max(f.high - f.foot - top, 0.0)), whole)
+    let wide = match f.form { .Wide => k.at(190.0), .Medium => std.num.min(k.at(260.0), f.wide - 44.0), .Narrow => f.wide }
+    k.side(folio.scene.box(0.0, top, wide, std.num.max(f.high - f.foot - top, 0.0)), whole)
 }
-/// How high the part of the sidebar is that scrolls.
-pub fn Front.side_view(f: Front, k: folio.kit.Kit) -> f64 { std.num.max(f.side_box(k).h - k.at(26.0) - 24.0, 0.0) }
-
-priv fn Front.draw_side(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, whole: folio.scene.Box, top: f64, left: f64, scale: f64) needs { folio.sys.Sys } {
-    let hover: (u32, u32) = match f.over { .Side(what, which) if !f.keyboard => (what, which), _ => (0, 0) }
-    let look = folio.side.Look { path: f.halves[f.active].pane.path(), home: d.home.clone(), hover, keyed: f.keyboard && f.focus == .Side, now: d.now }
-    f.scene.layers[SIDE].begin(scale)
-    f.scene.layers[SIDE].ground = k.theme.ground
-    f.side.draw(mut f.scene.layers[SIDE], mut k, left, look)
-    f.view_of_side = f.side_view(k)
-    f.side.scroll.fit(f.side.tall, f.view_of_side)
-    f.spots = []
-
-    // Over the rows' lower end, which fades out: the buttons.
-    let b = f.side_box(k)
-    let view = f.side_view(k)
-    f.scene.layers[FOOT].begin(scale)
-    f.scene.layers[FOOT].ground = 0
-    f.scene.layers[FOOT].at = folio.scene.Spot { x: f.scene.layers[FOOT].px(b.x), y: f.scene.layers[FOOT].px(b.y + view - 28.0) }
-    let whole = folio.scene.box(0.0, 0.0, left, b.h - view + 28.0)
-    f.scene.layers[FOOT].box = f.scene.layers[FOOT].area(folio.scene.box(b.x, b.y + view - 28.0, left, whole.h))
-    let steps = f.scene.layers[FOOT].px(28.0)
-    let area = f.scene.layers[FOOT].area(whole)
-    for y in 0..steps { f.scene.layers[FOOT].fill(folio.scene.Area { x0: 0, y0: y, x1: area.x1, y1: y + 1 }, folio.theme.fade(k.theme.ground, (y + 1).to_f64() / steps.to_f64())) }
-    f.scene.layers[FOOT].fill(folio.scene.Area { x0: 0, y0: steps, x1: area.x1, y1: area.y1 }, k.theme.ground)
-    f.scene.layers[FOOT].part()
-    let size = k.at(26.0)
+fn Front.side_layer(f: Front) -> u64 { if f.form == .Wide { SIDE } else { DRAWER } }
+fn Front.foot_layer(f: Front) -> u64 { if f.form == .Wide { FOOT } else { DRAWER_FOOT } }
+/// Whether anything of the sidebar is to be seen.
+pub fn Front.shows_side(f: Front) -> bool { match f.form { .Wide => true, .Medium => f.drawer.shows(), .Narrow => f.places } }
+/// The buttons under the sidebar. Where it isn't beside the files, those for them are in the bar;
+/// and a phone has no keys to help with.
+priv fn Front.foot_tools(f: Front) -> Vec<(u32, folio.icon.Icon, bool)> {
     let some: Vec<(u32, folio.icon.Icon, bool)> = []
-    let pane = f.halves[f.active].pane.here.folder.sort
-    if !f.chooser { some.push((HELP, .File, false)) }
+    if !f.chooser && f.form != .Narrow { some.push((HELP, .File, false)) }
     let open = if f.pop.menu.is_some() { f.opened } else { 0 }
     if f.filters.len() > 1 { some.push((FILTER, .Filter, open == FILTER)) }
-    some.push((VIEW, match f.halves[f.active].pane.mode { .Columns => .Columns, .List => .List, .Grid => .Grid }, false))
-    some.push((SORT, sort_icon(pane), open == SORT))
+    if f.form == .Wide {
+        some.push((VIEW, match f.halves[f.active].pane.mode { .Columns => .Columns, .List => .List, .Grid => .Grid }, false))
+        some.push((SORT, sort_icon(f.halves[f.active].pane.here.folder.sort), open == SORT))
+    }
+    some
+}
+/// How high the part of the sidebar is that scrolls.
+pub fn Front.side_view(f: Front, k: folio.kit.Kit) -> f64 { std.num.max(f.side_box(k).h - (if f.foot_tools().is_empty() { 0.0 } else { k.tall(26.0) + 24.0 }), 0.0) }
+/// Where that part is seen, if it is.
+pub fn Front.side_area(f: Front) -> folio.scene.Box {
+    let l = f.scene.layers[f.side_layer()]
+    if !l.shown { return nowhere() }
+    folio.scene.box(l.box.x0.to_f64() / l.scale, l.box.y0.to_f64() / l.scale, l.box.wide().to_f64() / l.scale, l.box.high().to_f64() / l.scale)
+}
+
+priv fn Front.draw_side(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, scale: f64) needs { folio.sys.Sys } {
+    let hover: (u32, u32) = match f.over { .Side(what, which) if !f.keyboard => (what, which), _ => (0, 0) }
+    let look = folio.side.Look { path: f.halves[f.active].pane.path(), home: d.home.clone(), hover, keyed: f.keyboard && f.focus == .Side, now: d.now, full: f.form == .Narrow }
+    let b = f.side_box(k)
+    let left = b.w
+    let layer = f.side_layer()
+    f.scene.layers[layer].begin(scale)
+    f.scene.layers[layer].ground = k.theme.ground
+    let fresh = f.side.spots.is_empty()
+    f.side.draw(mut f.scene.layers[layer], mut k, left, look)
+    f.view_of_side = f.side_view(k)
+    f.side.scroll.fit(f.side.tall, f.view_of_side)
+    if fresh && look.keyed { let at = f.side.cursor; f.side.go(at, f.view_of_side) }
+    f.spots = []
+    if f.form != .Wide { f.drawer_wide = b.w; f.draw_drawer_frame(mut k, b, scale) }
+
+    // Over the rows' lower end, which fades out: the buttons.
+    let foot = f.foot_layer()
+    let some = f.foot_tools()
+    if some.is_empty() { f.scene.layers[foot].empty(); return }
+    let view = f.side_view(k)
+    f.scene.layers[foot].begin(scale)
+    f.scene.layers[foot].ground = 0
+    let whole = folio.scene.box(0.0, 0.0, left, b.h - view + 28.0)
+    let steps = f.scene.layers[foot].px(28.0)
+    let area = f.scene.layers[foot].area(whole)
+    for y in 0..steps { f.scene.layers[foot].fill(folio.scene.Area { x0: 0, y0: y, x1: area.x1, y1: y + 1 }, folio.theme.fade(k.theme.ground, (y + 1).to_f64() / steps.to_f64())) }
+    f.scene.layers[foot].fill(folio.scene.Area { x0: 0, y0: steps, x1: area.x1, y1: area.y1 }, k.theme.ground)
+    // Between its buttons the drawer is still in the way of what is under it.
+    if f.form != .Wide { f.scene.layers[foot].hit(folio.scene.Area { x0: 0, y0: steps, x1: area.x1, y1: area.y1 }, 0) }
+    f.scene.layers[foot].part()
+    let size = k.tall(26.0)
     let n = some.len().to_f64()
     let x = ((left - n * size - (n - 1.0) * 4.0) / 2.0).floor()
     let y = 28.0 + 12.0
@@ -413,24 +447,115 @@ priv fn Front.draw_side(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
         let hover = !f.keyboard && f.over == Over.Foot(what)
         if what == HELP {
             let t = k.theme.clone()
-            let ring = own.middle(k.at(15.0), k.at(15.0))
+            let ring = own.middle(k.tall(15.0, 24.0), k.tall(15.0, 24.0))
             ring.x = ring.x.floor()
             ring.y = ring.y.floor()
-            f.scene.layers[FOOT].round(mut k.ink.masks, f.scene.layers[FOOT].area(ring), ring.w / 2.0 * scale, 0, f.scene.layers[FOOT].hair(), if hover { t.ink } else { folio.theme.over(t.ground, t.second, 0.4) })
-            let _ = k.ink.label(mut f.scene.layers[FOOT], ring, "?", k.style(9.0, if hover { t.ink } else { folio.theme.over(t.ground, t.second, 0.6) }), .Center)
-        } else { folio.controls.icon_button(mut f.scene.layers[FOOT], mut k, own, icon, 13.0, folio.controls.State { hover, quiet: true, on }) }
-        f.scene.layers[FOOT].hit(f.scene.layers[FOOT].area(own), what)
+            f.scene.layers[foot].round(mut k.ink.masks, f.scene.layers[foot].area(ring), ring.w / 2.0 * scale, 0, f.scene.layers[foot].hair(), if hover { t.ink } else { folio.theme.over(t.ground, t.second, 0.4) })
+            let _ = k.ink.label(mut f.scene.layers[foot], ring, "?", k.style(if k.touch { 13.0 } else { 9.0 }, if hover { t.ink } else { folio.theme.over(t.ground, t.second, 0.6) }), .Center)
+        } else { folio.controls.icon_button(mut f.scene.layers[foot], mut k, own, icon, if k.touch { 18.0 } else { 13.0 }, folio.controls.State { hover, quiet: true, on }) }
+        f.scene.layers[foot].hit(f.scene.layers[foot].area(own), what)
         f.spots.push((what, b.x + own.x, b.y + view - 28.0 + own.y))
     }
-    f.scene.layers[FOOT].end()
+    f.scene.layers[foot].end()
+}
+/// What the sidebar has around it where it lies over the files: a line at its side, or on a phone a
+/// bar like that over the files.
+priv fn Front.draw_drawer_frame(mut f: Front, mut k: folio.kit.Kit, b: folio.scene.Box, scale: f64) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let line = folio.theme.over(t.ground, t.ink, 0.12)
+    f.scene.layers[DRAWER_FRAME].begin(scale)
+    f.scene.layers[DRAWER_FRAME].ground = 0
+    if f.form == .Narrow {
+        let bar = folio.scene.box(0.0, 0.0, b.w, b.y)
+        f.scene.layers[DRAWER_FRAME].ground = t.ground
+        f.scene.layers[DRAWER_FRAME].fill(f.scene.layers[DRAWER_FRAME].area(folio.scene.box(0.0, b.y - 1.0, b.w, 1.0)), line)
+        let _ = k.ink.label(mut f.scene.layers[DRAWER_FRAME], bar.inset(24.0, 0.0), k.tr("Files"), k.bold(18.0, t.bright), k.near())
+    } else { f.scene.layers[DRAWER_FRAME].fill(f.scene.layers[DRAWER_FRAME].area(k.side(folio.scene.box(b.w - 1.0, 0.0, 1.0, b.h), folio.scene.box(0.0, 0.0, b.w, b.h))), line) }
+    f.scene.layers[DRAWER_FRAME].end()
 }
 pub fn sort_icon(s: folio.listing.Sort) -> folio.icon.Icon { match s { .Name => .SortName, .Kind => .SortKind, .Newest => .SortNewest, .Oldest => .SortOldest, .Size => .SortSize } }
 
-priv fn Front.place_side(mut f: Front, k: folio.kit.Kit, whole: folio.scene.Box, top: f64, left: f64) {
+/// Puts what was drawn of the sidebar where it is now. It slides in and out, and scrolls, without
+/// being drawn again.
+priv fn Front.place_side(mut f: Front, k: folio.kit.Kit) {
+    let shows = f.shows_side()
+    if f.form == .Wide { for n in [DRAWER, DRAWER_FOOT, DRAWER_FRAME] { f.scene.layers[n].shown = false } }
+    else { for n in [SIDE, FOOT] { f.scene.layers[n].shown = false }; for n in [DRAWER, DRAWER_FOOT, DRAWER_FRAME] { f.scene.layers[n].shown = shows } }
+    if !shows { return }
     let b = f.side_box(k)
-    let l = f.scene.layers[SIDE].area(folio.scene.box(b.x, b.y, b.w, f.side_view(k)))
-    f.scene.layers[SIDE].box = l
-    f.scene.layers[SIDE].at = folio.scene.Spot { x: l.x0, y: l.y0 - f.scene.layers[SIDE].px(f.side.scroll.at) }
+    if f.form == .Medium { let away = b.w * (1.0 - f.drawer.at); b.x += if f.mirrored { away } else { 0.0 - away } }
+    let view = f.side_view(k)
+    let (side, foot) = (f.side_layer(), f.foot_layer())
+    let l = f.scene.layers[side].area(folio.scene.box(b.x, b.y, b.w, view))
+    f.scene.layers[side].box = l
+    f.scene.layers[side].at = folio.scene.Spot { x: l.x0, y: l.y0 - f.scene.layers[side].px(f.side.scroll.at) }
+    let l = f.scene.layers[foot].area(folio.scene.box(b.x, b.y + view - 28.0, b.w, b.h - view + 28.0))
+    f.scene.layers[foot].box = l
+    f.scene.layers[foot].at = folio.scene.Spot { x: l.x0, y: l.y0 }
+    if f.form == .Wide { return }
+    let l = f.scene.layers[DRAWER_FRAME].area(if f.form == .Narrow { folio.scene.box(0.0, 0.0, b.w, b.y) } else { b })
+    f.scene.layers[DRAWER_FRAME].box = l
+    f.scene.layers[DRAWER_FRAME].at = folio.scene.Spot { x: l.x0, y: l.y0 }
+}
+/// Dims the files as far as something has slid over them. On a phone that covers the bar, too.
+priv fn Front.draw_shade(mut f: Front, k: folio.kit.Kit, scale: f64) {
+    let at = std.num.max(f.drawer.at, f.sheet.at)
+    if at <= 0.0 { f.scene.layers[SHADE].shown = false; return }
+    if !f.scene.layers[SHADE].shown { f.scene.layers[SHADE].begin(scale); f.scene.layers[SHADE].ground = folio.theme.fade(0xff00_0000, 0.55); f.scene.layers[SHADE].end() }
+    let top = if f.form == .Narrow { 0.0 } else { k.at(60.0) }
+    f.scene.layers[SHADE].scale = scale
+    f.scene.layers[SHADE].box = f.scene.layers[SHADE].area(folio.scene.box(0.0, top, f.wide, std.num.max(f.high - f.foot - top, 0.0)))
+    f.scene.layers[SHADE].fade = (at * 256.0).to_u32()
+}
+
+/// How many completions are seen at once, and drawn beyond those on either side.
+priv const SEEN: u64 = 5
+priv const AHEAD: u64 = 10
+/// Touch mode: the folders that would complete the path being written, under it, to tap.
+priv fn Front.draw_completions(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, again: bool, scale: f64) needs { folio.sys.Sys } {
+    let i = f.active
+    let on = k.touch && f.halves[i].bar.on == .Path
+    if on { let here = f.halves[i].pane.path(); f.halves[i].bar.look_up(d, here) }
+    let count = if on { f.halves[i].bar.fits.len() } else { 0 }
+    if count == 0 { f.scene.layers[COMPLETE].shown = false; f.scene.layers[COMPLETE_FRAME].shown = false; return }
+    let row = k.at(44.0)
+    let inner = f.halves[i].bar.fields.0
+    let view = std.num.min(count, SEEN).to_f64() * row
+    let b = folio.scene.box(inner.x - 12.0, f.halves[i].bar_high - 8.0, inner.w + 24.0, view + 2.0)
+    let t = k.theme.clone()
+    f.halves[i].bar.list.fit(count.to_f64() * row, view)
+    let at = f.halves[i].bar.list.at
+    let first = (at / row).floor().to_u64()
+    if again || !f.scene.layers[COMPLETE_FRAME].shown {
+        f.scene.layers[COMPLETE_FRAME].begin(scale)
+        f.scene.layers[COMPLETE_FRAME].ground = 0
+        f.scene.layers[COMPLETE_FRAME].at = folio.scene.ORIGIN
+        let area = f.scene.layers[COMPLETE_FRAME].area(b)
+        f.scene.layers[COMPLETE_FRAME].box = area
+        f.scene.layers[COMPLETE_FRAME].round(mut k.ink.masks, area, k.corner(6.0) * scale, t.ground, f.scene.layers[COMPLETE_FRAME].hair(), folio.theme.over(t.ground, t.ink, 0.16))
+        f.scene.layers[COMPLETE_FRAME].end()
+    }
+    let from = f.halves[i].bar.fits_from
+    if again || !f.scene.layers[COMPLETE].shown || first < from || first + SEEN + 1 > from + SEEN + 2 * AHEAD && from + SEEN + 2 * AHEAD < count {
+        let from = if first > AHEAD { first - AHEAD } else { 0 }
+        f.halves[i].bar.fits_from = from
+        let over: i64 = if f.over is .Complete(n) { if f.keyboard { -1 } else { n.to_i64() } } else { -1 }
+        f.scene.layers[COMPLETE].begin(scale)
+        f.scene.layers[COMPLETE].ground = 0
+        for n in from..std.num.min(from + SEEN + 2 * AHEAD, count) {
+            let own = folio.scene.box(0.0, n.to_f64() * row, b.w - 2.0, row)
+            f.scene.layers[COMPLETE].part()
+            if over == n.to_i64() { f.scene.layers[COMPLETE].round(mut k.ink.masks, f.scene.layers[COMPLETE].area(own.inset(3.0, 3.0)), k.corner(4.0) * scale, folio.theme.over(t.ground, t.ink, 0.10)); f.scene.layers[COMPLETE].lift() }
+            let st = k.style(13.0, t.ink)
+            let text = folio.bar.tail(mut k, f.halves[i].bar.fits[n], st, own.w - 28.0)
+            let _ = k.ink.label(mut f.scene.layers[COMPLETE], own.inset(14.0, 0.0), text, st, k.near())
+            f.scene.layers[COMPLETE].hit(f.scene.layers[COMPLETE].area(own), 1, n.to_u32())
+        }
+        f.scene.layers[COMPLETE].end()
+    }
+    let l = f.scene.layers[COMPLETE].area(folio.scene.box(b.x + 1.0, b.y + 1.0, b.w - 2.0, view))
+    f.scene.layers[COMPLETE].box = l
+    f.scene.layers[COMPLETE].at = folio.scene.Spot { x: l.x0, y: l.y0 - f.scene.layers[COMPLETE].px(at) }
 }
 
 priv fn Front.draw_half(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk, i: u64, again: bool, top: f64, scale: f64) needs { folio.sys.Sys } {
@@ -508,6 +633,17 @@ pub fn Front.look_of(f: Front, k: folio.kit.Kit, d: folio.desk.Desk, i: u64, w: 
     look
 }
 
+/// What the buttons in a half's bar are about, in touch mode.
+priv fn Front.tools(f: Front, d: folio.desk.Desk, i: u64) -> folio.bar.Tools {
+    let p = f.halves[i].pane
+    folio.bar.Tools {
+        form: f.form, up: p.can_up(d), drawer: f.drawer.open, hidden: p.here.folder.hidden, mode: p.mode, sort: sort_icon(p.here.folder.sort),
+        open: if f.pop.menu.is_some() && f.active == i { f.opened } else { 0 },
+        details: if f.form == .Wide && f.halves.len() == 1 && p.mode != .Columns { .Some(f.detailed) } else { .None },
+        many: !f.chooser || f.ask.request.several, picking: f.halves[i].picking, picked: p.here.folder.selected, search: p.path() != folio.folder.RECENT,
+    }
+}
+
 /// The bar, what is said under it, and the lines around.
 priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, i: u64, top: f64, scale: f64) needs { folio.sys.Sys } {
     let t = k.theme.clone()
@@ -532,7 +668,7 @@ priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk,
     if f.halves.len() > 1 && f.active == i { f.scene.layers[n].fill(f.scene.layers[n].area(folio.scene.box(b.x, top - 1.0, b.w, 2.0)), t.accent) }
     f.scene.layers[n].part()
     let hover: (u32, u32) = match f.over { .Bar(h, what, which) if h == i && !f.keyboard => (what, which), _ => (0, 0) }
-    let look = folio.bar.Look { hover, drop: f.halves[i].crumb_drop, can_back: f.halves[i].pane.can_back(), can_forward: f.halves[i].pane.can_forward(), closable: i == 1, active: f.active == i, now: d.now }
+    let look = folio.bar.Look { hover, drop: f.halves[i].crumb_drop, can_back: f.halves[i].pane.can_back(), can_forward: f.halves[i].pane.can_forward(), closable: i == 1, active: f.active == i, now: d.now, tools: f.tools(d, i) }
     let crumbs = d.crumbs(k.words, f.halves[i].pane.path())
     let own = std.mem.replace(mut f.halves[i].bar, folio.bar.Bar.new())
     own.draw(mut f.scene.layers[n], mut k, f.halves[i].pane.here.folder, crumbs, bar, look)
@@ -766,7 +902,7 @@ priv fn Half.moves(h: Half, now: i64) -> i64 {
 /// When something moves by itself next, or 0.
 pub fn Front.due(f: Front, now: i64) -> i64 {
     let turn = f.side.moves(now)
-    let out = if turn != f.side_moved { now } else { turn }
+    let out = if !f.shows_side() { 0 } else if turn != f.side_moved { now } else { turn }
     for h in f.halves {
         if h.said.is_some() { let age = now - h.said_at; out = soon(out, if age < SAID { h.said_at + SAID } else { now }) }
         if h.pane.notice_until != 0 { out = soon(out, h.pane.notice_until) }
@@ -784,6 +920,8 @@ pub fn Front.under(f: Front, x: f64, y: f64) -> Over {
     let s = f.scene.scale
     let (px, py) = ((x * s).floor().to_i32(), (y * s).floor().to_i32())
     let found = f.scene.find(px, py)
+    // What slides out over the files is out of the way of the next touch already.
+    if found is .Some((n, _)) { if n >= SHADE && n <= SHEET && !f.sheet.open && !folio.drawer.covers(f) { found = f.scene.find(px, py, SHADE) } }
     if found is .Some((n, hit)) {
         let (what, which): (u32, u32) = match hit { .Some(h) => (h.what, h.which), .None => (0, 0) }
         if n >= TOP { return .Top((n - TOP).to_u32() << 16 | what, which) }
@@ -791,6 +929,7 @@ pub fn Front.under(f: Front, x: f64, y: f64) -> Over {
         if n == FOOT { return .Foot(what) }
         if n == ASK { return .Ask(what) }
         if n == COMPLETE { return .Complete(which) }
+        if n == COMPLETE_FRAME { return .Nothing }
         if n == SHADE { return .Shade }
         if n == DRAWER || n == DRAWER_FRAME { return .Side(what, which) }
         if n == DRAWER_FOOT { return .Foot(what) }
@@ -843,7 +982,7 @@ priv fn Front.in_list(f: Front, i: u64, w: Which, x: f64, y: f64) -> Over {
 }
 /// Where in the window a button is that `under` answered.
 pub fn Front.box_of(f: Front, over: Over) -> folio.scene.Box {
-    let (n, what, which): (u64, u32, u32) = match over { .Side(a, b) => (SIDE, a, b), .Foot(a) => (FOOT, a, 0), .Bar(i, a, b) => (layer(i, FRAME), a, b), .Banner(i, a, b) => (layer(i, FRAME), a, b), _ => return nowhere() }
+    let (n, what, which): (u64, u32, u32) = match over { .Side(a, b) => (f.side_layer(), a, b), .Foot(a) => (f.foot_layer(), a, 0), .Bar(i, a, b) => (layer(i, FRAME), a, b), .Banner(i, a, b) => (layer(i, FRAME), a, b), .Complete(n) => (COMPLETE, 1, n), _ => return nowhere() }
     let l = f.scene.layers[n]
     for h in l.hits {
         if h.what != what || h.which != which { continue }
