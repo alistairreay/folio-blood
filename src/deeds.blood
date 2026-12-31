@@ -228,7 +228,6 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
             if a.wins[i].front.halves.len() < 2 {
                 let path = a.wins[i].front.halves[h].pane.path()
                 a.wins[i].front.split(mut a.desk)
-                a.wins[i].front.halves[1].pane.begin_at(path)
                 a.wins[i].front.halves[1].pane.navigate(mut a.desk, path)
                 a.wins[i].places[1] = ""
             }
