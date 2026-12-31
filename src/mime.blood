@@ -19,6 +19,8 @@ priv struct Source { dir: str, data: std.bytes.Bytes, hidden: Vec<str> = [] }
 /// The database: the user's directory first, then the system's.
 pub struct Types { priv sources: Vec<Source> }
 
+pub fn none() -> Types { Types { sources: [] } }
+
 /// Where XDG has data files: the user's directory first.
 pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
     let home = std.sys.Env.var_non_empty("HOME") ?? ""

@@ -89,9 +89,10 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
     let rest_at: i64 = 0
     let look_at: i64 = 0
     let settled = false
-    while a.sweep() {
+    // Work on files goes on when its window was closed.
+    while a.sweep() || !a.is_resting() {
         a.clock()
-        let due = a.tend()
+        let due = folio.front.soon(a.tend(), a.report(jobs))
         a.serve(mut jobs)
         for i in 0..a.wins.len() {
             a.wins[i].window.show_next()
@@ -120,13 +121,17 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
             }
             a.looks.watch_fonts()
             look_at = a.desk.now + DRIVES
+            a.connect_bus()
+            a.plugins = .Some(folio.plugins.Plugins.new(home, a.desk.settings.path, folio.plugins.folders(home), env("PATH", "/usr/bin:/bin"), a.looks.language))
+            a.serve(mut jobs)
         }
+        a.flush_bus()
 
         // Waits for whatever comes first.
         let until = due
         for at in [rest_at, look_at] { until = folio.front.soon(until, at) }
         let wait: i32 = if busy { 0 } else if until == 0 { -1 } else { std.num.clamp(until - folio.sys.now_ms(), 0, 60000).to_i32() }
-        let fds: Vec<folio.sys.PollFd> = [readable(jobs.bell), readable(a.eye()), folio.sys.PollFd { fd: mounts, events: PRIORITY, revents: 0 }]
+        let fds: Vec<folio.sys.PollFd> = [readable(jobs.bell), readable(a.eye()), folio.sys.PollFd { fd: mounts, events: PRIORITY, revents: 0 }, readable(a.bus.fd)]
         for fd in a.looks.fds() { fds.push(readable(fd)) }
         let own = fds.len()
         for w in a.wins { fds.push(readable(w.window.fd)) }
@@ -138,11 +143,12 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
 
         let windows = a.wins.len()
         for i in 0..windows { if fds[own + i].revents != 0 { a.receive(i) } }
+        if fds[3].revents != 0 { a.hear() }
         for n in 0..pipes.len() { if fds[own + windows + n].revents != 0 { a.wins[pipes[n]].window.pump(); a.receive(pipes[n]) } }
         if fds[0].revents != 0 { a.deliver(mut jobs) }
         if fds[1].revents != 0 { a.notice() }
         if fds[2].revents & (PRIORITY | 8) != 0 || look_at != 0 && now >= look_at { a.drives.refresh(); look_at = now + DRIVES }
-        for n in 0..5u64 { if fds[3 + n].revents != 0 { if a.looks.notice(n, now, mut a.kit) != .Nothing { a.renew() } } }
+        for n in 0..5u64 { if fds[4 + n].revents != 0 { if a.looks.notice(n, now, mut a.kit) != .Nothing { a.renew() } } }
         if rest_at != 0 && now >= rest_at {
             rest_at = 0
             for i in 0..a.wins.len() { a.wins[i].window.rest(a.gpu) }

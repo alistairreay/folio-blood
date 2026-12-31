@@ -22,6 +22,11 @@ pub struct Folder {
     pub path: str = "",
     /// Which path is the home trash. It shows every drive's.
     pub trash: str = "",
+    /// What the lists of the trash and of files used lately are made from.
+    pub home: Option<folio.ops.Home> = .None,
+    pub data: str = "",
+    /// Folders to watch beside the one shown.
+    pub also: Vec<str> = [],
     pub hidden: bool = false,
     pub sort: folio.listing.Sort = .Name,
     pub folders_first: bool = false,
@@ -146,7 +151,7 @@ priv fn Folder.key(f: Folder) -> str {
     k
 }
 priv fn Folder.want(f: Folder, folder: str) -> folio.listing.Want {
-    folio.listing.Want { folder: folder.clone(), hidden: f.hidden, sort: f.sort, folders_first: f.folders_first, language: f.language.clone(), filter: f.filter.clone() }
+    folio.listing.Want { folder: folder.clone(), hidden: f.hidden, sort: f.sort, folders_first: f.folders_first, language: f.language.clone(), filter: f.filter.clone(), data: f.data.clone(), home: if folder == f.trash { f.home.clone() } else { .None } }
 }
 priv fn Folder.ask(mut f: Folder, move ask: folio.jobs.Ask) -> u64 { f.tag += 1; f.wanted.push(.Ask(f.tag, ask)); f.tag }
 /// The jobs a folder still waits for.
@@ -244,8 +249,9 @@ pub fn Folder.reload(mut f: Folder, now: i64) {
 pub fn Folder.changed(mut f: Folder, now: i64) { if f.due == 0 { f.due = now + 250 } }
 /// What to watch: the folder and those opened in place.
 pub fn Folder.watched(f: Folder) -> Vec<str> {
-    if f.path.is_empty() || is_view(f.path) || f.path == f.trash { return [] }
+    if f.path.is_empty() || is_view(f.path) { return f.also.clone() }
     let out: Vec<str> = [f.path.clone()]
+    out.append_cloned(f.also)
     for i in 1..f.parts.len() { out.push(f.parts[i].path.clone()) }
     out
 }

@@ -21,6 +21,14 @@ pub struct Win {
     /// What each half showed when it was last looked at.
     places: Vec<str> = ["", ""],
     closing: bool = false,
+    /// Tells it from other windows, and whether it has the keyboard.
+    pub id: u32 = 0,
+    pub active: bool = false,
+    /// What was asked of the clipboard, in which form.
+    reads: Vec<(str, Purpose)> = [],
+    /// The finger that an open menu or dialog follows, and where it was.
+    finger: i32 = -1,
+    touched: f64 = 0.0,
 }
 
 /// What a letter is about: a column's folder and its own number for it.
@@ -48,6 +56,29 @@ pub struct App {
     numbers: u32 = 0,
     /// The rows of the sidebar are to be put together again.
     pub rows: bool = true,
+    // Work on files, for all panes, and what each has under way.
+    pub history: folio.ops.History,
+    pub works: Vec<Work> = [],
+    pub clip: Clip = Clip {},
+    bound: Vec<Bound> = [],
+    writing: Option<Writing> = .None,
+    /// The pane that had the list of files used lately cleared.
+    clearing: u64 = 0,
+    /// Small things for threads.
+    pub asks: Vec<folio.jobs.Ask> = [],
+    /// The window used last.
+    last: u32 = 0,
+    // File types and applications, once something had to be known about them.
+    knows: bool = false,
+    pub types: folio.mime.Types = folio.mime.none(),
+    pub apps: folio.apps.Apps,
+    // Other programs and machines.
+    pub bus: folio.bus.Bus = folio.bus.Bus.none(),
+    /// There is no bus, and it isn't looked for again.
+    off_bus: bool = false,
+    pub mounter: folio.mounter.Mounter = folio.mounter.Mounter.new(),
+    pub notes: folio.notify.Desktop = folio.notify.Desktop.new(),
+    pub plugins: Option<folio.plugins.Plugins> = .None,
 }
 
 pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, move places: folio.places.Places) -> App needs { folio.sys.Sys, std.sys.Env } {
@@ -55,7 +86,10 @@ pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, mo
     for v in places.views { if v.icon == "trash" { desk.trash = v.path.clone() } }
     desk.settings = folio.settings.Settings.new(session.home)
     desk.settings.refresh()
-    let a = App { desk, looks, session: session.clone(), places, drives: folio.drives.Drives.new(session.home), eyes: folio.sys.inotify() }
+    desk.data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "${session.home}/.local/share"
+    let home = folio.ops.Home { trash: folio.ops.home_trash(desk.data) }
+    desk.trashes = .Some(home.clone())
+    let a = App { desk, looks, session: session.clone(), places, drives: folio.drives.Drives.new(session.home), eyes: folio.sys.inotify(), history: folio.ops.History.new(home), apps: folio.apps.Apps.new("en") }
     a.kit.home = session.home.clone()
     a
 }
@@ -81,7 +115,7 @@ pub fn App.open(mut a: App, path: str, token: str) -> bool needs { folio.sys.Sys
     front.halves[0].pane.zoom = std.num.clamp(zoom, 0.75, 2.0)
     a.show_in(mut front, path)
     let (w, h): (i32, i32) = (1280, 800)
-    a.wins.push(Win { window, front, wide: w, high: h, own: (w, h) })
+    a.wins.push(Win { window, front, wide: w, high: h, own: (w, h), id: a.numbers })
     a.rows = true
     true
 }
@@ -102,7 +136,7 @@ pub fn App.renew(mut a: App) { for i in 0..a.wins.len() { a.wins[i].front.renew(
 pub fn App.touch(mut a: App) { for i in 0..a.wins.len() { a.wins[i].front.touch(); a.wins[i].dirty = true } }
 
 /// Puts the sidebar together.
-priv fn App.list_rows(mut a: App) {
+priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
     let rows: Vec<folio.side.Row> = []
     for p in a.places.folders { rows.push(folio.side.Row { sort: .Home, title: "Home", name: p.name.clone(), path: p.path.clone(), icon: p.icon.clone(), takes: p.path.clone() }) }
     let pinned = a.kit.tr("Pinned")
@@ -119,6 +153,20 @@ priv fn App.list_rows(mut a: App) {
             release: match d.release { .No => "", .Unmount => "unmount", .Eject => "eject" }, spins: a.drives.is_mounting(d),
         })
     }
+    if a.plugins is .Some(p) {
+        for s in p.sections {
+            for r in s.rows {
+                let root = r.root(a.mounter)
+                rows.push(folio.side.Row { sort: .Plugin, title: s.title.clone(), name: r.name.clone(), path: r.path.clone(), icon: r.icon.clone(), root, plugin: r.plugin.clone(), id: r.id.clone(), forgettable: r.forgettable, takes: r.folder.clone() })
+            }
+            if s.view is .Some(v) { rows.push(folio.side.Row { sort: .View, title: s.title.clone(), name: v.name.clone(), path: v.path.clone(), icon: v.icon.clone(), status: a.kit.words.integer(v.count.to_i64()) }) }
+        }
+        for i in 0..rows.len() { for m in p.marks { if !rows[i].takes.is_empty() && m.path == rows[i].takes {
+            rows[i].status = m.status.clone()
+            rows[i].tone = m.tone.clone()
+            if !m.icon.is_empty() { rows[i].icon = m.icon.clone() }
+        } } }
+    }
     for i in 0..a.wins.len() { a.wins[i].front.side.rows = rows.clone(); a.wins[i].front.touch(); a.wins[i].dirty = true }
 }
 
@@ -132,6 +180,7 @@ priv fn Win.show(mut w: Win, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.G
 pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     let seen = a.wins[i].window.seen_at()
     let moves = folio.hand.tick(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, seen)
+    if a.wins[i].front.pop.tick(seen) { moves = true }
     a.wins[i].dirty = moves
     a.wins[i].front.arrange(mut a.kit, mut a.desk, a.wins[i].wide.to_f64(), a.wins[i].high.to_f64(), a.wins[i].scale)
     a.wins[i].front.draw(mut a.kit, mut a.desk)
@@ -148,6 +197,7 @@ pub fn App.receive(mut a: App, i: u64) needs { folio.sys.Sys } {
 
 priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.Sys } {
     a.wins[i].dirty = true
+    if a.on_top(i, e) { return }
     match e {
         .Configure { w, h } => {
             a.wins[i].wide = if w > 0 { w } else { a.wins[i].own.0 }
@@ -158,7 +208,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .Redraw => {},
         .Scale { scale } => if scale > 0.0 { a.wins[i].scale = scale },
         .Close => a.wins[i].closing = true,
-        .Active { on } => if !on { a.wins[i].held = .None },
+        .Active { on } => { a.wins[i].active = on; if on { a.last = a.wins[i].id; a.wins[i].front.touch() } else { a.wins[i].held = .None } },
         .Motion { x, y } => { folio.hand.motion(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y); a.wins[i].window.point(folio.hand.shape(a.wins[i].front, a.wins[i].hand)) },
         .Leave => folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand),
         .Button { button, down, .. } => a.button(i, button, down),
@@ -176,10 +226,60 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .KeyUp { code } => if a.wins[i].held is .Some(h) { if h.code == code { a.wins[i].held = .None } },
         .KeyboardLeave => a.wins[i].held = .None,
         .Held { shift, ctrl, alt } => { a.wins[i].hand.shift = shift; a.wins[i].hand.ctrl = ctrl; a.wins[i].hand.alt = alt },
-        .Pasted { data, .. } => folio.hand.type_text(mut a.wins[i].front, mut a.desk, std.text.from_utf8_lossy(data.view_of())),
+        .Pasted { kind, data } => a.pasted(i, kind, std.text.from_utf8_lossy(data.view_of())),
+        .Clipboard => a.clipboard(i),
         .Input { text, pending, before, after } => folio.hand.compose(mut a.wins[i].front, a.desk, text, pending, before, after),
         _ => {},
     }
+}
+
+/// What lies on top of a window takes what happens to it. Answers whether it did.
+priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { folio.sys.Sys } {
+    if !a.wins[i].front.pop.is_open() { return false }
+    let whole = a.whole(i)
+    let (x, y) = a.wins[i].window.mouse
+    match e {
+        .Motion { x, y } => {
+            folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand)
+            a.wins[i].front.top_motion(mut a.kit, x, y, whole)
+            a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
+        },
+        .Button { button, down, .. } => {
+            if button != folio.wayland.LEFT && button != folio.wayland.RIGHT { return true }
+            if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
+            a.wins[i].front.top_release(x, y)
+        },
+        .Scroll { y, clicks_y, at, .. } => { let seen = a.wins[i].window.seen_at(); a.wins[i].front.pop.wheel(y, clicks_y, at, seen) },
+        .TouchDown { id, x, y, .. } => {
+            if a.wins[i].finger >= 0 { return true }
+            a.wins[i].touched = y
+            if !a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) { return false }
+            a.wins[i].finger = id
+        },
+        .TouchMove { id, x, y, at } => {
+            if id != a.wins[i].finger { return true }
+            // A finger scrolls what is too long, and else points.
+            if a.wins[i].front.pop.menu.is_none() { a.wins[i].front.pop.wheel(a.wins[i].touched - y, 0, at, 0.0) }
+            a.wins[i].touched = y
+            a.wins[i].front.top_motion(mut a.kit, x, y, whole)
+        },
+        .TouchUp { id, .. } => if id == a.wins[i].finger { a.wins[i].finger = -1; a.wins[i].front.top_release(a.wins[i].front.pop_x, a.wins[i].touched) },
+        .TouchCancel => a.wins[i].finger = -1,
+        .Key { code, stroke } => {
+            a.top_key(i, stroke)
+            let keys = a.wins[i].window.keys
+            if stroke.repeats && keys.rate > 0 { a.wins[i].held = .Some(Held { code, stroke, at: a.desk.now + keys.delay.to_i64() }) }
+        },
+        .Held { shift, .. } => { a.wins[i].front.pop.hold(shift); return false },
+        .Input { text, pending, before, after } => return a.wins[i].front.pop.compose(text, pending, before, after),
+        _ => return false,
+    }
+    true
+}
+priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { folio.sys.Sys } {
+    let whole = a.whole(i)
+    a.wins[i].front.keyboard = true
+    a.wins[i].front.pop.key(mut a.kit, mut a.desk, stroke, whole, a.wins[i].window.mouse)
 }
 
 priv fn App.button(mut a: App, i: u64, button: u32, down: bool) needs { folio.sys.Sys } {
@@ -219,15 +319,11 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
                 for t in 0..a.wins[i].front.halves[h].pane.trail.len() { collect(mut a.desk, mut a.wins[i].front.halves[h].pane.trail[t]) }
             }
         }
+        a.settle(mut j)
         if a.desk.wants.is_empty() { break }
         let wants = std.mem.replace(mut a.desk.wants, [])
         for w in move wants { a.grant(mut j, move w) }
     }
-    if a.drives.told.is_empty() == false {
-        for t in std.mem.replace(mut a.drives.told, []) { if t is .Changed { a.rows = true } }
-    }
-    let asks = std.mem.replace(mut a.drives.wanted, [])
-    for ask in move asks { let _ = j.ask(.Drive(move ask)) }
     if a.places.changed { a.places.changed = false; a.rows = true }
     if a.rows { a.rows = false; a.list_rows() }
     a.make_pictures(mut j)
@@ -263,9 +359,14 @@ priv fn App.grant(mut a: App, mut j: folio.jobs.Jobs, move w: folio.desk.Want) n
             .Stop(tag) => for s in a.sent { if s.column == column && s.tag == tag { j.stop(s.ticket) } },
         },
         .Window(path) => { let _ = a.open(path, "") },
-        .CopyText(text) => {},
-        .PasteText => {},
-        _ => {},
+        .Open(pane, path) => a.open_path(pane, path),
+        .Do(pane, deed) => a.act(pane, move deed),
+        // Only the window with the keyboard asks for these.
+        .CopyText(text) => if a.current() is .Some((i, _)) { a.wins[i].window.put_text(text); a.clip = Clip {}; a.show_cut() },
+        .PasteText => if a.current() is .Some((i, _)) {
+            let kind = a.wins[i].window.clipboard_as(folio.wayland.TEXTS)
+            if !kind.is_empty() { a.wins[i].reads.push((kind.clone(), .Type)); a.wins[i].window.paste(kind) }
+        },
     }
 }
 
@@ -280,7 +381,11 @@ pub fn App.deliver(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys } {
                 if !image.is_empty() && a.fresh == 0 { a.fresh = a.desk.now + SOON }
                 a.kit.pictured(key, move image)
             },
-            .Drove(answer) => a.drives.done(move answer),
+            .Drove(answer) => { a.drives.done(move answer); a.written(ticket) },
+            .Filed(answer) => a.filed(ticket, move answer),
+            .Plugged(answer) => if std.mem.take(mut a.plugins) is .Some(p) { let p = p; p.done(move answer); a.plugins = .Some(p) },
+            .Forgot(ok) => a.forgot(ok),
+            .Landed(pane, to) => a.landed(pane, to),
             answer => {
                 let found: Option<Sent> = .None
                 for s in a.sent { if s.ticket == ticket { found = .Some(s) } }
@@ -321,9 +426,15 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
     let now = a.desk.now
     match a.looks.tend(now, mut a.kit) {
         .Nothing => {},
-        news => { if news == .Everything { a.rows = true; a.desk.language = a.looks.language.clone() }; a.renew() },
+        news => { if news == .Everything { a.rows = true; if a.desk.language != a.looks.language { a.speak() } }; a.renew() },
     }
     let due = a.looks.due()
+    if std.mem.take(mut a.plugins) is .Some(p) {
+        let p = p
+        p.tick(now)
+        if p.when() is .Some(at) { due = folio.front.soon(due, at) }
+        a.plugins = .Some(p)
+    }
     if a.fresh != 0 {
         if now >= a.fresh { a.fresh = 0; a.kit.fresh += 1; for i in 0..a.wins.len() { a.wins[i].dirty = true } } else { due = folio.front.soon(due, a.fresh) }
     }
@@ -331,7 +442,7 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
         if a.wins[i].held is .Some(h) {
             let at = h.at
             if now >= at {
-                folio.hand.key(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, h.stroke, true)
+                if a.wins[i].front.pop.is_open() { a.top_key(i, h.stroke) } else { folio.hand.key(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, h.stroke, true) }
                 a.wins[i].dirty = true
                 at = now + std.num.max(1000 / a.wins[i].window.keys.rate.to_i64(), 1)
                 a.wins[i].held = .Some(Held { code: h.code, stroke: h.stroke, at })
@@ -356,7 +467,7 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
     }
     due
 }
-priv fn Win.due(mut w: Win, now: i64) -> i64 { let own = folio.hand.due(mut w.front, w.hand, now); folio.front.soon(own, w.front.due(now)) }
+priv fn Win.due(mut w: Win, now: i64) -> i64 { if w.front.pop.is_moving() { return now }; let own = folio.hand.due(mut w.front, w.hand, now); folio.front.soon(own, w.front.due(now)) }
 priv fn tend_column(mut c: folio.pane.Column, now: i64) -> i64 { c.folder.tick(now) }
 
 // ---- watching folders
@@ -409,6 +520,7 @@ pub fn App.sweep(mut a: App) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
         if !a.wins[i].closing && !a.wins[i].window.broken { i += 1; continue }
         if !a.wins[i].window.error.is_empty() { let _ = folio.sys.write_all(2, "folio: the compositor refused: ${a.wins[i].window.error}\n") }
         a.wins[i].window.close(mut a.gpu)
+        for h in 0..a.wins[i].front.halves.len() { a.leave(a.wins[i].front.halves[h].pane.id); a.wins[i].front.halves[h].pane.close(mut a.desk) }
         let _ = a.wins.try_remove(i)
     }
     !a.wins.is_empty()

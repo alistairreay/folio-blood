@@ -414,6 +414,9 @@ test "each type has its view" {
             assert viewer_for(types, mime, false) == viewer
         }
         assert viewer_for(types, "inode/directory", true) == .Folder
+        // An empty file has the type of its ending.
+        for ending in ["zig", "conf", "env"] { assert viewer_for(types, "application/x-zerosize", false, ending) == .Text }
+        assert viewer_for(types, "application/x-zerosize", false) == .Other && reads_as_text(.Spreadsheet, "text/csv") && !reads_as_text(.Spreadsheet, "application/vnd.ms-excel")
     } }
 }
 
