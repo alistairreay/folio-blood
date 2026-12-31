@@ -133,7 +133,6 @@ pub struct Front {
     pub foot: f64 = 0.0,
     pub filters: Vec<str> = [],
     pub filter: u64 = 0,
-    pub cut: Vec<str> = [],
     pub pop: folio.popup.Popup = folio.popup.Popup.new(),
     /// Where the pointer was last on it.
     pub pop_x: f64 = 0.0,
@@ -438,13 +437,13 @@ priv fn Front.draw_below(mut f: Front, mut k: folio.kit.Kit, i: u64, scale: f64)
 }
 
 /// What the lists of a half have in common.
-struct Common { cut: Vec<str>, now: i64, zoom: f64, cursor: bool, mode: folio.pane.Mode, stripes: u64 }
+struct Common { now: i64, zoom: f64, cursor: bool, mode: folio.pane.Mode }
 priv fn Front.look(f: Front, k: folio.kit.Kit, d: folio.desk.Desk, i: u64) -> Common {
-    Common { cut: f.cut.clone(), now: d.today, zoom: f.halves[i].pane.zoom, cursor: f.keyboard && f.active == i && f.focus == .Files, mode: f.halves[i].pane.mode, stripes: f.cut.len() }
+    Common { now: d.today, zoom: f.halves[i].pane.zoom, cursor: f.keyboard && f.active == i && f.focus == .Files, mode: f.halves[i].pane.mode }
 }
 priv fn Common.of(c: Common, w: Which, over: Over, half: u64, next: str, keyboard: bool) -> folio.rows.Look {
     let (hover, arrow): (i64, bool) = match over { .File(h, x, row, arrow) if h == half && x == w && !keyboard => (row, arrow), _ => (0 - 1, false) }
-    folio.rows.Look { zoom: c.zoom, detailed: c.mode == .List, tree: false, chevron: c.mode == .Columns, trail: next.clone(), cursor: c.cursor && w == .Here, hover, hover_arrow: arrow, now: c.now, cut: c.cut.clone() }
+    folio.rows.Look { zoom: c.zoom, detailed: c.mode == .List, tree: false, chevron: c.mode == .Columns, trail: next.clone(), cursor: c.cursor && w == .Here, hover, hover_arrow: arrow, now: c.now }
 }
 
 /// How a list is drawn with the pointer on one of its rows.

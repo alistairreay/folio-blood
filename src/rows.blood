@@ -24,8 +24,6 @@ pub struct Look {
     pub drop: i64 = -1,
     /// Now, in milliseconds since 1970.
     pub now: i64 = 0,
-    /// Files that were cut, and are not pasted yet.
-    pub cut: Vec<str> = [],
 }
 
 pub fn row_height(k: folio.kit.Kit, zoom: f64) -> f64 { (32.0 * zoom * k.theme.text + 0.5).floor() }
@@ -70,7 +68,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
         else if ring { l.round(mut k.ink.masks, bar, corner * l.scale, if ground == 0 { t.ground } else { ground }, l.hair(), t.accent) }
         else if ground != 0 { l.round(mut k.ink.masks, bar, corner * l.scale, ground) }
 
-        let cut = !look.cut.is_empty() && look.cut.contains(f.path_of(i))
+        let cut = !k.cut.is_empty() && k.cut.contains(f.path_of(i))
         let depth = f.shown[i].depth
         let x = if look.tree { 4.0 + depth.to_f64() * (round(picture / 2.0) + 10.0) } else { 14.0 }
         if look.tree {

@@ -268,8 +268,10 @@ fn App.put_files(mut a: App, i: u64, paths: Vec<str>, cut: bool) {
 }
 /// Files that were cut look like it everywhere.
 fn App.show_cut(mut a: App) {
-    let cut: Vec<str> = if a.clip.cut { a.clip.paths.map { p => folio.text.clean(p) } } else { [] }
-    for i in 0..a.wins.len() { if a.wins[i].front.cut != cut { a.wins[i].front.cut = cut.clone(); a.wins[i].front.renew(); a.wins[i].dirty = true } }
+    if !a.clip.cut && a.kit.cut.is_empty() { return }
+    a.kit.cut = Set.new()
+    if a.clip.cut { for p in a.clip.paths { let _ = a.kit.cut.insert(folio.text.clean(p)) } }
+    a.renew()
 }
 /// Offers what a closed window had on the clipboard, unless something else is on it by now.
 fn App.inherit(mut a: App, i: u64) {
