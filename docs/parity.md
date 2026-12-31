@@ -69,7 +69,7 @@ measured on a third iPad, with its GPU: see
 | Hover only after the pointer, frame of the cursor only after keys | `inputmode.cpp` | `hand` | works | beside |
 | Scrolling: touchpad, wheel that glides, flicks that coast | `kineticscroll.cpp` | `scroll` | works, but | tests "a flick goes on as fast as the fingers were", "a wheel glides, and notches add up", "speeds come from the last moments, across the end of the device's clock too", "fingers that moved both ways throw the columns and the list"; how it feels, nobody knows. A wheel's click moves 96 pixels in 110 ms, as the original's source has it; with Qt 6.12 on Wayland the original moves 72 in about 300 ms |
 | Scroll bars, shown while something moves or the pointer is on them | `FolioScrollBar.qml` | `rows`, `front`, `hand`, `viewer` | works | tests "a scroll bar shows while its list moves or the pointer is on it, and takes what is pressed there", "the keys have a scroll bar that can be taken", "a preview's scroll bar shows while it moves or the pointer is there, and takes what is pressed"; beside |
-| Fingers | Qt's defaults | `hand` | differs | tests with made-up touches: "a finger throws a list as fast as it was, …" |
+| Fingers | Qt's defaults | `hand` | differs | tests with made-up touches: "a finger throws a list as fast as it was, …"; see also [touch mode](#touch-mode) |
 
 ## Sidebar
 
@@ -172,9 +172,44 @@ measured on a third iPad, with its GPU: see
 | Names of controls for screen readers | `Accessible` in seven QML files | `told`, `access` | works | read, pressed and written through libatspi, beside what the original's own tree says: window, menu, dialogs, previews. Tests in `access` and `popup_tests`. Never tried with Orca itself. Files and scroll bars are not told: the original does not tell files either |
 | X11 | through Qt | | differs | Wayland only |
 
+## Touch mode
+
+Folio has none. This is that of `folio-touch`, the Folio of Omarchy A
+([OrchardLinux/folio](https://github.com/OrchardLinux/folio), branch `touch-mode`, commit `c24d6aa`), which changed an
+older Folio of November 2026. *Beside* means beside that one here, at 1024×768, 768×1024 and 400×800, with the same
+made-up fingers for both. The scene picking plays a part of it in a real window.
+
+| Feature | In `folio-touch` | Here | State | Checked |
+| --- | --- | --- | --- | --- |
+| On with a touchscreen, or by `touch=on` and `touch=off`; else nothing is different | `touch.cpp` | `touch`, `app` | works | test "touch mode follows the setting, then the hardware"; pictures of the window without it are the same as before, but for one fault that was put right |
+| Three layouts by width; a split goes where it doesn't fit | `Main.qml` | `touch`, `front` | works | tests "the window is laid out by its width", "a split goes where there is no room for it"; beside |
+| The sidebar over the files, by its button or from the edge; a phone's first screen | `Main.qml`, `Sidebar.qml` | `drawer`, `side` | works | tests "the sidebar follows a finger from the edge", "a phone at home begins with the places"; beside |
+| The bar's buttons, More, crumbs that fit, Cancel, folders to complete a path | `PathBar.qml` | `bar`, `menus` | works, but | tests "crumbs that don't fit are behind the dots", "a path is written and completed by taps", "the buttons in the bar do what keys do"; beside. Buttons are where today's Folio has them, see below |
+| Taps, larger rows and tiles, columns that divide the width, results with their folder below | `FileRow.qml`, `FileTile.qml`, `Folder*.qml` | `picking`, `rows`, `tiles`, `pane` | works | tests in `picking_tests`; beside |
+| Select mode: boxes, sweeping over them, the actions at the foot | `Selecting.qml`, `SelectBar.qml` | `picking` | works | tests in `picking_tests`; scene picking; beside. Share was only opened, with a stand-in |
+| Paste Here | `PasteBar.qml` | `picking`, `deeds` | works | tests in `picking_tests`; scene picking; beside |
+| A lifted file: its menu beside it, dragging, what letting go does, folders that open, edges that scroll | `TouchLift.qml`, `FolderDrop.qml` | `lifted`, `popup` | works, but | eleven tests in `lifted_tests`; "a finger lifts a file, closes its menu with a tap, and moves it to another folder"; beside. It rests for 500 ms, there 800 |
+| The details over the files, with Preview | `DetailsSheet.qml`, `PreviewPane.qml` | `sheet`, `details` | works | tests in `sheet_tests`; beside |
+| Menus, dialogs, fields and help for fingers, down to 320×320 | `FolioMenu.qml`, … | `popup`, `asking`, `foot` | works | tests in `sheet_tests`; beside; seen at 320×320 |
+| The preview: swipes, two fingers, the whole of a small screen | `PreviewWindow.qml` | `viewer`, `previewing` | works | test "in touch mode a finger sweeps through the files, and closes what doesn't scroll"; beside at 400×800 |
+| Its 26 new texts | `en.json` | `en.json` | the same | in English only, there and here |
+
+What is otherwise than there:
+
+- Where Folio changed since, today's design stays: view and sorting are chosen under the sidebar where there is one, there is
+  a Forward button, the details list when a file was made and its permissions, and menus have Open With and Make Executable.
+- A folder's name that is too long for the bar is shortened in its middle, so that what is behind "…" stays in reach.
+- Escape closes what lies over the files. In a narrow half of a split window the buttons are in More.
+- With files from several drives the hint says that some are moved and others copied.
+- A finger that drags doesn't take files to other windows, there or here. A mouse does.
+
+Not known: how any of it feels with real fingers; dragging inside a file dialog, in a split window or from the right to
+the left; and whether Cancel on Paste Here empties the clipboard of another program with a finger: Sway refused that
+with the made-up ones, which carry no serial number of their own.
+
 ## Differs on purpose
 
-- **Fingers.** In the original a tap opens the menu, and a swipe doesn't scroll a list. Here a tap opens or marks, a
+- **Fingers**, without touch mode. In the original a tap opens the menu, and a swipe doesn't scroll a list. Here a tap opens or marks, a
   swipe scrolls, and a finger that rests opens the menu; moving on from there drags.
 - **The first frame** is the finished window. The original keeps it empty for up to 150 ms and fades it in.
 - **A changed folder** is read again 250 ms after the first change, however many follow.
@@ -221,7 +256,7 @@ Until someone tries it there, this is not known to work:
 - aarch64: only built and tested once GitHub does it;
 - a real GPU other than that iPad's. Whether pictures are right was only compared off the screen, with Mesa's imitation
   of OpenGL ES against those drawn in software (no colour differs by more than 2 of 255);
-- fingers on a real screen;
+- fingers on a real screen, with touch mode or without;
 - Hyprland, its round corners, its rules for windows;
 - a real USB stick, an encrypted drive, the kernel's own drivers for FAT and exFAT, a drive pulled out during a burn;
 - a server on another machine, or anything GVfs reaches in other ways than SSH and Samba, such as a phone;

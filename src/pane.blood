@@ -453,6 +453,12 @@ priv fn Pane.column(p: Pane, k: folio.kit.Kit, wide: f64) -> f64 {
     let half = ((wide - 1.0) / 2.0).floor()
     std.num.min(most, if half >= least { half } else { std.num.max(least, wide.floor()) })
 }
+/// How wide the details beside the columns are: what is left by those in sight, which are no more than
+/// `fits`.
+priv fn Pane.wide_details(p: Pane, view: f64, least: f64, fits: f64) -> f64 {
+    let off = std.num.max(p.first.to_f64(), (p.floor / p.step).floor())
+    std.num.max(least, view - std.num.clamp(p.trail.len().to_f64() - off + 1.0, 1.0, fits) * p.step)
+}
 /// Works out where everything is, in a box of the window. Call it before drawing whenever something
 /// may have changed. `details` is where touch mode has them beside the grid and the list.
 pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view: folio.scene.Box, details: folio.scene.Box) {
@@ -495,7 +501,7 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
     let fits = std.num.max(((view.w - least) / p.step).floor(), 1.0)
     let start = n * p.step
     let floor = p.first.to_f64() * p.step
-    let slot = if !into.is_empty() { across } else if room && !folder.is_empty() { p.details.w } else { 0.0 }
+    let slot = if !into.is_empty() { across } else if room && !folder.is_empty() { p.wide_details(view.w, least, fits) } else { 0.0 }
     // The cursor on something else brings the folder and what is beside it into sight again.
     if folder != p.beside { p.beside = folder.clone(); if !folder.is_empty() && p.follow.is_empty() { p.follow = "go" } }
     if resized { p.follow = "snap" }
@@ -510,11 +516,7 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
     }
     let from = p.across.at
     if from > p.floor { p.floor = std.num.min(start, from.floor()) }
-    // Without touch mode this takes pixels for columns, and the details reach past the window's edge
-    // once a folder below the first one is shown.
-    let off = std.num.max(if p.touch { p.first.to_f64() } else { floor }, p.floor / p.step).floor()
-    let shown = std.num.clamp(n - (if off > n { n } else { (p.floor / p.step).floor() }) + 1.0, 1.0, fits)
-    let wide = std.num.max(least, view.w - shown * p.step)
+    let wide = p.wide_details(view.w, least, fits)
     let end = start + p.step + (if !into.is_empty() { p.step } else if room { wide } else { 0.0 })
     p.across.most = std.num.max(std.num.max(end - view.w, std.num.max(floor, p.floor)), 0.0)
     if p.across.at > p.across.most { p.across.at = p.across.most }

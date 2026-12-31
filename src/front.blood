@@ -778,7 +778,7 @@ priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk,
         let own = folio.scene.box(b.x, y, b.w, k.at(48.0))
         f.scene.layers[n].fill(f.scene.layers[n].area(own), folio.theme.over(t.ground, t.ink, 0.04))
         let w = folio.controls.button_width(mut k, k.tr("Empty Trash"), .Plain)
-        let button = own.middle(w, k.at(36.0))
+        let button = own.middle(w, k.tall(36.0))
         folio.controls.button(mut f.scene.layers[n], mut k, button, k.tr("Empty Trash"), .Plain, folio.controls.State { hover: over.0 == EMPTY })
         f.scene.layers[n].hit(f.scene.layers[n].area(button), EMPTY)
     }

@@ -161,7 +161,9 @@ priv fn Bar.draw_field(mut b: Bar, mut l: folio.scene.Layer, mut k: folio.kit.Ki
     let scope = folio.words.said(if b.narrowing || folio.folder.is_plugin_view(f.path) { "Search %1" } else { "Search %1 and below" }, [here])
     let st = k.style(12.0, t.second)
     let said = k.words.say(scope)
-    let w = std.num.min(k.ink.width(said, st).ceil(), std.num.max((field.w * 0.5).floor() - 24.0 - turn, 0.0))
+    // On a phone half of the field is too little to say it, and all is free until something is typed.
+    let share: f64 = if k.touch && b.search.text.is_empty() { 0.9 } else { 0.5 }
+    let w = std.num.min(k.ink.width(said, st).ceil(), std.num.max((field.w * share).floor() - 24.0 - turn, 0.0))
     let end = 12.0
     if w >= 40.0 {
         let _ = k.ink.label(mut l, k.side(folio.scene.box(field.x + field.w - 12.0 - w, field.y, w, field.h), field), said, st, k.far())
