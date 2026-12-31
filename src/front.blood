@@ -255,6 +255,7 @@ pub fn Front.split(mut f: Front, mut d: folio.desk.Desk) {
     p.here.folder.hidden = f.halves[f.active].pane.here.folder.hidden
     p.here.folder.filter = f.halves[f.active].pane.here.folder.filter.clone()
     p.answers = f.halves[f.active].pane.answers
+    p.small = f.chooser
     f.halves.push(Half { pane: p })
     f.touch()
 }

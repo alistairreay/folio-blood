@@ -76,6 +76,8 @@ pub struct Pane {
     pub version: u64 = 1,
     /// Whether the folder shown answers a file chooser, and so nothing in it is chosen by itself.
     pub answers: bool = false,
+    /// It is in a file dialog, where two columns should be in sight.
+    pub small: bool = false,
 }
 pub fn Pane.new(mut d: folio.desk.Desk) -> Pane { Pane { id: d.number(), here: Column.new(mut d), inside: Column.new(mut d) } }
 
@@ -368,6 +370,15 @@ priv fn Pane.show_inside(mut p: Pane, mut d: folio.desk.Desk, path: str) {
 @derive(Copy)
 pub struct Grid { pub columns: i64 = 1, pub wide: f64 = 0.0, pub high: f64 = 32.0, pub zoom: f64 = 1.0 }
 
+/// How wide a column is. In a file dialog that is half of what there is, or else all of it, as long
+/// as names can be read.
+priv fn Pane.column(p: Pane, k: folio.kit.Kit, wide: f64) -> f64 {
+    let most = k.at(260.0)
+    if !p.small || wide <= 1.0 { return most }
+    let least = 172.0 + k.at(20.0 * p.zoom) + k.at(14.0)
+    let half = ((wide - 1.0) / 2.0).floor()
+    std.num.min(most, if half >= least { half } else { std.num.max(least, wide.floor()) })
+}
 /// Works out where everything is, in a box of the window. Call it before drawing whenever something
 /// may have changed.
 pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view: folio.scene.Box) {
@@ -391,7 +402,7 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
         return
     }
 
-    let across = k.at(260.0)
+    let across = p.column(k, view.w)
     p.step = across + 1.0
     let least = k.at(300.0)
     let n = p.trail.len().to_f64()
@@ -447,4 +458,16 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
 priv fn fit(mut c: Column, g: Grid) {
     let n = c.folder.count().to_i64()
     c.scroll.fit(((n + g.columns - 1) / g.columns).to_f64() * g.high, c.box.h)
+}
+
+test "two columns fit into a file dialog while names can be read" {
+    let d = folio.desk.Desk.new("/home/me")
+    let p = Pane.new(mut d)
+    let k = folio.kit.Kit.new()
+    assert p.column(k, 500.0) == 260.0
+    p.small = true
+    // Beside the sidebar of a dialog 875 and 720 pixels wide.
+    assert p.column(k, 684.0) == 260.0 && p.column(k, 500.0) == 249.0
+    k.theme.text = 1.5
+    assert p.column(k, 589.0) == 294.0 && p.column(k, 434.0) == 390.0
 }

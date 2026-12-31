@@ -41,13 +41,12 @@ fn App.answer_call(mut a: App, m: folio.bus.Message) needs { folio.sys.Sys } {
 /// Shows a folder in a window of its own, which the compositor puts where the user is. One that can't
 /// be opened leaves that window at home, which says why.
 priv fn App.show(mut a: App, show: folio.notify.Show) needs { folio.sys.Sys } {
-    let there = folio.sys.is_dir(show.folder)
-    if !a.open(if there { show.folder } else { a.desk.home.clone() }, "") { return }
-    let i = a.wins.len() - 1
-    if !there { a.wins[i].front.halves[0].pane.say(folio.words.said("%1 isn't a folder.", [show.folder.clone()])); return }
-    if show.select.is_empty() { return }
-    if show.select.starts_with(".") { a.wins[i].front.halves[0].pane.set_hidden(mut a.desk, true) }
-    a.wins[i].front.halves[0].pane.show(mut a.desk, folio.text.join(show.folder, show.select))
+    if folio.sys.is_dir(show.folder) {
+        let within = !show.select.is_empty()
+        let _ = a.open_as(Opening { path: if within { folio.text.join(show.folder, show.select) } else { show.folder.clone() }, within })
+    } else if a.open(a.desk.home, "") {
+        a.wins[a.wins.len() - 1].front.halves[0].pane.say(folio.words.said("%1 isn't a folder.", [show.folder.clone()]))
+    }
 }
 
 // ---- file dialogs
@@ -60,6 +59,7 @@ fn App.dress(mut a: App, mut f: folio.front.Front, move ask: folio.foot.Foot) {
     f.filter = std.num.max(f.ask.request.filter, 0).to_u64()
     // What answers is the folder shown, so nothing in it is chosen by itself.
     f.halves[0].pane.answers = f.ask.request.mode != .Open
+    f.halves[0].pane.small = true
     f.halves[0].pane.set_filter(mut a.desk, f.ask.request.patterns())
     if f.ask.request.names() { folio.hand.to_foot(mut f) }
 }
@@ -77,7 +77,7 @@ fn App.settle_dialogs(mut a: App) needs { folio.sys.Sys } {
     for w in move wanted {
         let folio.chooser.Wanted { number, request, parent } = move w
         let folder = request.folder.clone()
-        if !a.open_for(folder, "", parent, folio.foot.Foot.new(number, move request)) { a.portal.fail(mut a.bus, number, a.desk.now) }
+        if !a.open_as(Opening { path: folder, parent, ask: folio.foot.Foot.new(number, move request) }) { a.portal.fail(mut a.bus, number, a.desk.now) }
     }
     for i in 0..a.wins.len() {
         if !a.wins[i].front.chooser { continue }

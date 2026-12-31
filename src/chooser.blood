@@ -410,7 +410,7 @@ test "options of the wrong type and names that lead elsewhere are refused" {
         }
         let _ = asked(.SaveFiles, mut wrong) { mut o => put_files(mut o, []) }
         assert !wrong.is_empty()
-        let _ = asked(.SaveFiles, mut wrong) { mut o => {} }
+        let _ = asked(.SaveFiles, mut wrong) { mut _o => {} }
         assert wrong == "files names no files to save"
     }
 }
