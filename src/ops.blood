@@ -27,7 +27,11 @@ enum What {
     Flip { steps: Vec<Step>, undoing: bool }
 }
 
-/// Does what was asked, and only then returns. Runs on any thread.
+/// The stack a thread that runs `perform` needs, or the deepest folders a path can name would end the
+/// program. What of it isn't used takes no memory.
+pub const STACK: u64 = 8388608
+
+/// Does what was asked, and only then returns. Runs on any thread with a `STACK`.
 pub fn perform(move ask: Ask, job: folio.work.Job) -> Answer needs { folio.sys.Sys } {
     let Ask { id, home, what } = move ask
     let r = Run.new(home)

@@ -70,7 +70,7 @@ linear struct Handed { ask: Ask, job: folio.work.Job }
 priv fn aside(move ask: Ask) -> Live needs { folio.sys.Sys, std.sys.Threads } fails { std.NotFound } {
     let id = ask.id
     let job = folio.work.Job.new()
-    let started = std.sys.Thread.spawn(Handed { ask, job: job.share() }, std.sys.Thread.Options {}, { move w => handed(move w) })
+    let started = std.sys.Thread.spawn(Handed { ask, job: job.share() }, std.sys.Thread.Options { stack_bytes: .Some(STACK) }, { move w => handed(move w) })
     match move started {
         .Ok(thread) => Live { id, job, thread },
         .Err(e) => {
@@ -468,6 +468,25 @@ test "work says how many bytes are done" {
 
 // ---- between drives
 
+test "folders are copied, moved and deleted as deep as a path goes" {
+    provide { std.Unsafe, folio.sys.Sys, std.sys.Threads.Live } {
+        let t = temp()
+        let home = t.home()
+        let deep = t.path("deep")
+        // The copy's paths are the longest there can be.
+        while deep.len() < 4090 { deep = "$deep/a" }
+        assert folio.sys.make_dirs(deep) == 0
+        let copied = moving(home, [t.path("deep")], t.folder("to"), .Copy)?.answer()
+        assert copied.run.error.is_empty() && folio.sys.exists("${t.path("to")}${deep[t.at.len()..]}")
+        let gone = aside(Ask { id: 0, home: home.clone(), what: .Delete { paths: [t.path("to/deep")] } })?.answer()
+        assert gone.run.failures.is_empty() && t.list("to") == ""
+        let .Some(other) = elsewhere() else { t.gone(); return }
+        let moved = moving(home, [t.path("deep")], other.at, .Move)?.answer()
+        assert moved.run.error.is_empty() && !t.has("deep") && other.has("deep/a/a")
+        t.gone()
+        other.gone()
+    }
+}
 test "a move to another drive keeps times, and links as links" {
     provide { std.Unsafe, folio.sys.Sys } {
         let .Some(other) = elsewhere() else { return }
