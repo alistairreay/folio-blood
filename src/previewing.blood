@@ -180,7 +180,7 @@ priv fn Room.draw(mut r: Room) needs { folio.sys.Sys, folio.gpu.Gl } {
     r.view.dirty = r.view.tick(r.window.seen_at())
     r.view.draw(mut r.kit)
     let (wide, high) = r.view.size()
-    r.window.present(r.view.scene, mut r.kit.ink, mut r.gpu, wide, high, r.view.dirty)
+    r.window.present(mut r.view.scene, mut r.kit.ink, mut r.gpu, wide, high, r.view.dirty)
     if r.window.is_late(r.gpu) { r.view.dirty = true }
 }
 
