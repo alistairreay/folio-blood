@@ -629,6 +629,9 @@ pub fn turned(a: folio.scene.Area, w: i32, h: i32, quarters: i32) -> folio.scene
     }
 }
 
+/// What the driver calls what it draws with.
+pub fn Gpu.name(g: Gpu) -> str needs { folio.sys.Sys } { folio.sys.text_at(g.do("glGetString", 0x1F01)) }
+
 /// Whether anything went wrong since the last time.
 pub fn Gpu.failed(g: Gpu) -> bool needs { folio.sys.Sys } { low(g.do("glGetError")) != 0 }
 

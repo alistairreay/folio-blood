@@ -1316,6 +1316,7 @@ pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.In
     if w.waiting { w.skipped = !new && more } else if new || more { w.commit() }
 }
 
+pub fn Window.is_hard(w: Window) -> bool { w.hard }
 /// Whether pictures of the last frame are still to be sent to the graphics processor.
 pub fn Window.is_late(w: Window, gpu: Option<folio.gpu.Gpu>) -> bool { if gpu is .Some(g) { w.hard && g.is_late(w.number) } else { false } }
 
