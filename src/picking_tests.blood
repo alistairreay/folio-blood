@@ -79,6 +79,13 @@ test "the columns divide what there is, and a phone has a list for them" {
         let p = w.pane()
         assert p.grid.high == 44.0 && p.step == 277.0 && p.view.x == 191.0 + 2.0 && p.view.right() == 1024.0
         assert p.trail[1].box.x == p.view.x && p.here.box.x == p.view.x + p.step && p.details.x == p.view.x + 2.0 * p.step && p.details.right() == p.view.right()
+        // Nor is it otherwise when they begin with a folder from the sidebar.
+        w.front.halves[0].pane.begin_at("${w.at}/sub")
+        w.front.halves[0].pane.navigate(mut w.desk, "${w.at}/sub")
+        w.settle()
+        w.tap(w.at_row(.Here, 0))
+        w.tap(w.at_row(.Here, 0))
+        assert w.seen() == "|x* y" && w.pane().first == 1 && w.pane().details.x == w.pane().view.x + 2.0 * w.pane().step && w.pane().details.right() == w.pane().view.right()
         w.wide = 400.0
         w.settle()
         assert w.pane().mode == .List && w.seen() == "|x* y"

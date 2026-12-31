@@ -510,7 +510,9 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
     }
     let from = p.across.at
     if from > p.floor { p.floor = std.num.min(start, from.floor()) }
-    let off = std.num.max(floor, p.floor / p.step).floor()
+    // Without touch mode this takes pixels for columns, and the details reach past the window's edge
+    // once a folder below the first one is shown.
+    let off = std.num.max(if p.touch { p.first.to_f64() } else { floor }, p.floor / p.step).floor()
     let shown = std.num.clamp(n - (if off > n { n } else { (p.floor / p.step).floor() }) + 1.0, 1.0, fits)
     let wide = std.num.max(least, view.w - shown * p.step)
     let end = start + p.step + (if !into.is_empty() { p.step } else if room { wide } else { 0.0 })
