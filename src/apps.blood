@@ -1,0 +1,693 @@
+/// Apps: which there are, which can open a type, which one does, and starting them.
+///
+/// The files are those of the desktop specifications, read with GIO's outcome: desktop entries, the
+/// `mimeapps.list` files in which choices are kept, and `mimeinfo.cache`, where
+/// update-desktop-database notes what the entries claim. They are read when a type is first asked
+/// for; the answers are kept until one of the files changes.
+namespace folio.apps
+
+pub struct App { pub id: str, pub name: str, pub is_default: bool = false }
+
+/// Omarchy's own handler for text: it starts whichever editor was picked there.
+priv const EDITOR: str = "omarchy-launch-editor.desktop"
+priv const DEFAULTS: str = "Default Applications"
+priv const ADDED: str = "Added Associations"
+priv const REMOVED: str = "Removed Associations"
+
+/// A desktop entry whose program is installed.
+priv struct Entry {
+    id: str, file: str, name: str = "", icon: str = "", exec: str = "", cwd: str = "",
+    terminal: bool = false, hidden: bool = false, listed: bool = true,
+    /// Whether it wants addresses even of local files.
+    addresses: bool = false,
+    /// Whether it is started by a call on the session's bus; those can do without a command.
+    called: bool = false,
+}
+
+pub struct Apps {
+    priv home: str,
+    /// Where choices are kept, the user's first; then where apps are, the user's first.
+    priv configs: Vec<str>,
+    priv places: Vec<str>,
+    /// Endings of keys in the user's languages, best first: "[de_DE]", "[de]".
+    priv tongues: Vec<str>,
+    priv desktops: Vec<str>,
+    priv order: folio.order.Order,
+    /// What the files looked like when the answers below were found.
+    priv stamp: str = "",
+    priv editor: Option<str> = .None,
+    priv names: Map<str, str> = Map.new(),
+    priv by_type: Map<str, Vec<App>> = Map.new(),
+    priv every: Vec<App> = [],
+}
+
+priv fn paths(name: str, fallback: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for d in std.text.split(std.sys.Env.var_non_empty(name) ?? fallback, ":") { if d.starts_with("/") { out.push(folio.text.trim_slash(d)) } }
+    out
+}
+
+/// `language` is the one names are sorted in.
+pub fn Apps.new(language: str) -> Apps needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let configs: Vec<str> = [std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"]
+    configs.append_move(paths("XDG_CONFIG_DIRS", "/etc/xdg"))
+    let places: Vec<str> = []
+    for d in folio.mime.data_dirs() { places.push("$d/applications") }
+    let desktops: Vec<str> = []
+    for d in std.text.split(std.sys.Env.var_non_empty("XDG_CURRENT_DESKTOP") ?? "", ":") { if !d.is_empty() { desktops.push(d.clone()) } }
+    Apps { home, configs, places, tongues: tongues(), desktops, order: folio.order.Order.of(language) }
+}
+
+/// Entries carry names in many languages; the session's are asked for, as every app does.
+priv fn tongues() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let named = ""
+    for v in ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"] { if named.is_empty() { named = std.sys.Env.var_non_empty(v) ?? "" } }
+    for l in std.text.split(named, ":") {
+        let variant = if l.contains("@") { "@${folio.text.after(l, "@")}" } else { "" }
+        let place = folio.text.before(folio.text.before(l, "@"), ".")
+        let base = folio.text.before(place, "_")
+        for name in ["$place$variant", "$base$variant", place.clone(), base.clone()] {
+            if !name.is_empty() && !out.contains("[$name]") { out.push("[$name]") }
+        }
+    }
+    out
+}
+
+// ---- key files
+
+/// Gives every key and value of a group, in their order. They are not unescaped yet.
+pub fn each_key(text: str, group: str, take: (view str, view str) -> ()) {
+    let at: u64 = 0
+    let within = false
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line: view str = text[at..end]
+        let line = line.trim_view()
+        at = end + 1
+        if line.is_empty() || line.byte(0) == '#' { continue }
+        if line.byte(0) == '[' { let name: view str = line[1..]; within = name.len() == group.len() + 1 && name.starts_with(group); continue }
+        let eq = std.bytes.find_byte(line, 0, line.len(), '=')
+        if !within || eq == line.len() { continue }
+        let key: view str = line[..eq]
+        let value: view str = line[eq + 1..]
+        take(key.trim_view(), value.trim_view())
+    }
+}
+/// A value as text.
+pub fn plain(value: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value[i]
+        if c == '\\' && i + 1 < value.len() {
+            i += 1
+            c = match value[i] { 's' => ' ', 'n' => '\n', 't' => '\t', 'r' => '\r', other => other }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// A value as a list, whose items end with a semicolon.
+pub fn items(value: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= value.len() {
+        if i < value.len() && value[i] == '\\' { i += 2; continue }
+        if i >= value.len() || value[i] == ';' {
+            let item = plain(value[std.num.min(from, value.len())..std.num.min(i, value.len())])
+            if !item.is_empty() { out.push(move item) }
+            from = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// A key file with a key set in one of its groups, or taken out; all else stays as it was.
+priv fn edited(text: str, group: str, key: str, value: Option<str>) -> str {
+    let out: Vec<str> = []
+    let within = false
+    // Where a new key goes: after the last line of the group that says something.
+    let place: Option<u64> = .None
+    let had = false
+    for line in std.text.split(text, "\n") {
+        let l = std.text.trim(line).clone()
+        if l.starts_with("[") { within = l == "[$group]" }
+        if within && !l.starts_with("#") && std.text.trim(folio.text.before(l, "=")) == key && l.contains("=") {
+            if value is .Some(v) && !had { out.push("$key=$v"); had = true }
+            continue
+        }
+        out.push(line.clone())
+        if within && !l.is_empty() { place = .Some(out.len()) }
+    }
+    while out.len() > 0 && std.text.trim(out[out.len() - 1]).is_empty() { out.truncate(out.len() - 1) }
+    if value is .Some(v) && !had {
+        if place is .Some(at) { out.insert(at, "$key=$v") ?? () } else {
+            if !out.is_empty() { out.push("") }
+            out.push("[$group]")
+            out.push("$key=$v")
+        }
+    }
+    let text = ""
+    for l in out { text.push(l); text.push("\n") }
+    text
+}
+
+// ---- entries
+
+/// The words of a command line, as a shell takes them apart; `.None` when a quote never ends.
+pub fn words(line: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let begun = false
+    let quote: u8 = 0
+    let d: [u8] = line
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
+        i += 1
+        if quote != 0 && c == quote { quote = 0; continue }
+        if quote == '\'' { word.push_byte(c); continue }
+        if c == '\\' && i < d.len() && (quote == 0 || next == '"' || next == '\\' || next == '$' || next == '`') { word.push_byte(next); begun = true; i += 1; continue }
+        if quote == 0 && (c == '"' || c == '\'') { quote = c; begun = true; continue }
+        if quote == 0 && c == '#' && !begun { break }
+        if quote == 0 && (c == ' ' || c == '\t' || c == '\n') {
+            if begun { out.push(std.text.from_utf8_lossy(word.view_of())); word.clear(); begun = false }
+            continue
+        }
+        word.push_byte(c)
+        begun = true
+    }
+    if quote != 0 { return .None }
+    if begun { out.push(std.text.from_utf8_lossy(word.view_of())) }
+    .Some(out)
+}
+priv fn quoted(s: str) -> str { "'${std.text.replace(s, "'", "'\\''")}'" }
+
+/// Where the entry of an id lies in a folder of apps: `kde-okular.desktop` can also be
+/// `kde/okular.desktop`. A link that leads nowhere counts: it stands for the ones after it.
+priv fn entry_file(folder: str, id: str) -> str needs { folio.sys.Sys } {
+    if folio.sys.exists("$folder/$id") { return "$folder/$id" }
+    for i in 1..id.len() {
+        if id.byte(i) != '-' || !folio.sys.is_dir("$folder/${id[..i]}") { continue }
+        let found = entry_file("$folder/${id[..i]}", id[i + 1..].clone())
+        if !found.is_empty() { return found }
+    }
+    ""
+}
+
+/// Where a program is that an entry names, in `cwd` if that is said.
+priv fn program(name: str, cwd: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+    folio.child.find(if name.contains("/") && !name.starts_with("/") && !cwd.is_empty() { "$cwd/$name" } else { name.clone() })
+}
+
+priv fn Apps.read(a: Apps, id: str, file: str) -> Option<Entry> needs { folio.sys.Sys, std.sys.Env } {
+    let e = Entry { id: id.clone(), file: file.clone() }
+    let kind = ""
+    let needed = ""
+    let best: u64 = 1000
+    let only: Option<bool> = .None
+    let barred = false
+    each_key(folio.sys.read_text(file), "Desktop Entry") { key, value =>
+        let yes = value == "true" || value == "1"
+        let here = false
+        if key == "OnlyShowIn" || key == "NotShowIn" { for d in items(value) { if a.desktops.contains(d) { here = true } } }
+        match key {
+            "Type" => { kind = plain(value) },
+            "TryExec" => { needed = plain(value) },
+            "Exec" => { e.exec = plain(value) },
+            "Path" => { e.cwd = plain(value) },
+            "Icon" => { e.icon = plain(value) },
+            "Terminal" => { e.terminal = yes },
+            "Hidden" => { e.hidden = yes },
+            "NoDisplay" => { if yes { e.listed = false } },
+            "X-GIO-NoFuse" => { e.addresses = yes },
+            "DBusActivatable" => { e.called = yes },
+            "OnlyShowIn" => { only = .Some(here) },
+            "NotShowIn" => { barred = here },
+            "Name" => { if best == 1000 { e.name = plain(value) } },
+            k => if k.starts_with("Name[") {
+                let tongue = a.tongues.find_index({ t => t == k[4..] }) ?? 1000
+                if tongue < best { best = tongue; e.name = plain(value) }
+            },
+        }
+    }
+    if only == .Some(false) || only is .None && barred { e.listed = false }
+    if kind != "Application" || !needed.is_empty() && program(needed, e.cwd).is_empty() { return .None }
+    if !e.exec.is_empty() {
+        let .Some(w) = words(e.exec) else { return .None }
+        if w.is_empty() || program(w[0], e.cwd).is_empty() { return .None }
+    }
+    .Some(e)
+}
+priv fn Entry.takes_files(e: Entry) -> bool { e.exec.contains("%f") || e.exec.contains("%F") || e.exec.contains("%u") || e.exec.contains("%U") }
+
+/// The entry of an id, from the first folder that has one whose program is there.
+priv fn Apps.entry(a: Apps, id: str) -> Option<Entry> needs { folio.sys.Sys, std.sys.Env } {
+    for d in a.places {
+        let file = entry_file(d, id)
+        if file.is_empty() { continue }
+        if a.read(id, file) is .Some(e) { return .Some(e) }
+    }
+    .None
+}
+/// The same for one that is not taken away: `Hidden` says so.
+priv fn Apps.usable(a: Apps, id: str) -> Option<Entry> needs { folio.sys.Sys, std.sys.Env } {
+    let found = a.entry(id)
+    if found is .Some(e) && e.hidden { .None } else { found }
+}
+/// Whether a folder before the one at `n` has an entry of that id, which counts instead.
+priv fn Apps.covered(a: Apps, n: u64, id: str) -> bool needs { folio.sys.Sys } {
+    for i in 0..n { if !entry_file(a.places[i], id).is_empty() { return true } }
+    false
+}
+
+/// Every app that isn't hidden, whether it is offered or not.
+priv fn Apps.entries(a: Apps) -> Vec<Entry> needs { folio.sys.Sys, std.sys.Env } {
+    let out: Vec<Entry> = []
+    for n in 0..a.places.len() {
+        let ids: Vec<(str, str)> = []
+        gather(a.places[n], "", mut ids)
+        for (id, file) in ids {
+            if a.covered(n, id) { continue }
+            if a.read(id, file) is .Some(e) && !e.hidden { out.push(e) }
+        }
+    }
+    out
+}
+priv fn gather(folder: str, prefix: str, mut into: Vec<(str, str)>) needs { folio.sys.Sys } {
+    for name in folio.sys.names(folder) {
+        let path = "$folder/$name"
+        if name.ends_with(".desktop") { into.push(("$prefix$name", path)) }
+        else if folio.sys.is_dir(path) { gather(path, "$prefix$name-", mut into) }
+    }
+}
+
+// ---- which app for which type
+
+/// What the lists of one folder say about a type.
+priv struct Said { added: Vec<str> = [], removed: Vec<str> = [], defaults: Vec<str> = [] }
+/// One such list. A desktop's own, and the oldest kind, may only name defaults.
+priv struct List { text: str, claims: str, whole: bool }
+
+/// Adds ids that aren't there yet and that `barred` doesn't have.
+priv fn widen(mut list: Vec<str>, more: Vec<str>, barred: Vec<str>) {
+    let first = list.is_empty()
+    for id in more { if first || !list.contains(id) && !barred.contains(id) { list.push(id.clone()) } }
+}
+/// The lists of a folder, the one that counts most first.
+priv fn Apps.lists(a: Apps, folder: str, config: bool) -> Vec<List> needs { folio.sys.Sys } {
+    let out: Vec<List> = []
+    for d in a.desktops { out.push(List { text: folio.sys.read_text("$folder/${std.text.ascii_lower_str(d)}-mimeapps.list"), claims: ADDED, whole: false }) }
+    out.push(List { text: folio.sys.read_text("$folder/mimeapps.list"), claims: ADDED, whole: true })
+    if config { return out }
+    out.push(List { text: folio.sys.read_text("$folder/defaults.list"), claims: ADDED, whole: false })
+    out.push(List { text: folio.sys.read_text("$folder/mimeinfo.cache"), claims: "MIME Cache", whole: true })
+    out
+}
+/// `names` are the type's name and its older ones.
+priv fn told(lists: Vec<List>, names: Vec<str>) -> Said {
+    let s = Said {}
+    let none: Vec<str> = []
+    for l in lists {
+        if l.text.is_empty() { continue }
+        if l.whole {
+            for n in ids(l.text, l.claims, names) { widen(mut s.added, n, s.removed) }
+            for n in ids(l.text, REMOVED, names) { widen(mut s.removed, n, s.added) }
+        }
+        for n in ids(l.text, DEFAULTS, names) { widen(mut s.defaults, n, none) }
+    }
+    s
+}
+priv fn ids(text: str, group: str, names: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    each_key(text, group) { key, value => if (names.any { n => key == n }) { out.push(items(value)) } }
+    out
+}
+
+/// The ids for a type and for all it is a kind of: `take` gets the defaults and the claims of one
+/// type after the other, and says whether that is enough.
+priv fn Apps.each_type(a: Apps, types: folio.mime.Types, mime: str, take: (Vec<str>, Vec<str>) -> bool) needs { folio.sys.Sys } {
+    let lists: Vec<Vec<List>> = []
+    for c in a.configs { lists.push(a.lists(c, true)) }
+    for p in a.places { lists.push(a.lists(p, false)) }
+    let kinds: Vec<str> = [types.unaliased(mime)]
+    let blocked: Vec<str> = []
+    let none: Vec<str> = []
+    let i: u64 = 0
+    while i < kinds.len() {
+        let names = types.names(kinds[i])
+        let said: Vec<Said> = []
+        for l in lists { said.push(told(l, names)) }
+        let defaults: Vec<str> = []
+        for s in said { widen(mut defaults, s.defaults, none) }
+        let claims: Vec<str> = []
+        for n in 0..said.len() {
+            // What a folder says of an app that an earlier folder has too is meant for its own.
+            let before = if n < a.configs.len() { 0 } else { n - a.configs.len() }
+            for id in said[n].added { if !blocked.contains(id) && !claims.contains(id) && !a.covered(before, id) { claims.push(id.clone()) } }
+            for id in said[n].removed { if !blocked.contains(id) && !claims.contains(id) && !a.covered(before, id) { blocked.push(id.clone()) } }
+        }
+        if take(defaults, claims) { return }
+        for p in types.listed_parents(kinds[i]) { if !kinds.contains(p) { kinds.push(p.clone()) } }
+        i += 1
+    }
+}
+
+/// The app that opens a type: the first that was picked for it and is there, then the first that
+/// claims it, then the same for what the type is a kind of.
+priv fn Apps.default_entry(a: Apps, types: folio.mime.Types, mime: str) -> Option<Entry> needs { folio.sys.Sys, std.sys.Env } {
+    let found: Option<Entry> = .None
+    a.each_type(types, mime) { defaults, claims =>
+        for id in defaults { if found is .None { found = a.entry(id) } }
+        for id in claims { if found is .None { found = a.entry(id) } }
+        found.is_some()
+    }
+    found
+}
+
+/// Forgets what was found once a file it was read from has changed.
+priv fn Apps.refresh(mut a: Apps) needs { folio.sys.Sys } {
+    let now = ""
+    note("${a.home}/.local/state/omarchy/defaults/editor", mut now)
+    for c in a.configs { note("$c/mimeapps.list", mut now) }
+    for p in a.places { note(p, mut now); note("$p/mimeapps.list", mut now) }
+    if now == a.stamp { return }
+    a.stamp = now
+    a.editor = .None
+    a.names = Map.new()
+    a.by_type = Map.new()
+    a.every = []
+}
+priv fn note(path: str, mut into: str) needs { folio.sys.Sys } {
+    if folio.sys.stat(path) is .Some(s) { into.push("${s.modified}:${s.size}") }
+    into.push("|")
+}
+
+/// The editor Omarchy starts for text: the one picked under Setup > Default > Editor, Plain when
+/// none was picked yet, and Neovim when that one isn't installed.
+pub fn picked_editor(home: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+    let path = "$home/.local/state/omarchy/defaults/editor"
+    let editor = if folio.sys.exists(path) { std.text.trim(folio.text.before(folio.sys.read_text(path), "\n")).clone() } else { "plain" }
+    // sublime-text-4 ships subl; older settings say sublime_text.
+    if editor == "sublime_text" { editor = "subl" }
+    if editor.is_empty() || folio.child.find(editor).is_empty() { "nvim" } else { editor }
+}
+
+/// An app's name. Omarchy's handler for text is named after the editor it starts rather than its
+/// own "Editor": after the app that runs that editor's program.
+priv fn Apps.title(mut a: Apps, e: Entry) -> str needs { folio.sys.Sys, std.sys.Env } {
+    if e.id != EDITOR { return e.name.clone() }
+    if a.editor is .None {
+        let editor = picked_editor(a.home)
+        let name = ""
+        for o in a.entries() {
+            if name.is_empty() && o.listed && folio.text.name_of(folio.text.before(std.text.trim(o.exec).clone(), " ")) == editor { name = o.name.clone() }
+        }
+        a.editor = .Some(name)
+    }
+    let name = a.editor.clone() ?? ""
+    if name.is_empty() { e.name.clone() } else { name }
+}
+
+/// Named after Neovim, the handler and Neovim itself would be two of one name: the handler, which
+/// follows the editor that is picked, stands for both.
+priv fn folded(move apps: Vec<App>) -> Vec<App> {
+    if apps.is_empty() || apps[0].id != EDITOR || !apps[0].is_default { return apps }
+    let name = apps[0].name.clone()
+    apps.retain { x => x.is_default || x.name != name }
+    apps
+}
+
+/// The type apps are asked for: a folder's, or a file's by its name and what is in it.
+pub fn type_of(types: folio.mime.Types, path: str) -> str needs { folio.sys.Sys } {
+    if folio.sys.stat(path) is .None && folio.sys.exists(path) { "inode/symlink" } else { types.of_file(path) }
+}
+
+/// The name of the app that opens a type; empty for folders and links that lead nowhere.
+pub fn Apps.default_name(mut a: Apps, types: folio.mime.Types, mime: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+    if mime.is_empty() || mime == folio.mime.FOLDER || mime == "inode/symlink" { return "" }
+    a.refresh()
+    if a.names.get_view(mime) is .Some(n) { return n.to_owned() }
+    let name = match a.default_entry(types, mime) { .Some(e) => a.title(e), .None => "" }
+    let _ = a.names.insert(mime.clone(), name.clone())
+    name
+}
+
+/// The id of the app that opens a file, or an empty string.
+pub fn Apps.default_for(a: Apps, types: folio.mime.Types, path: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+    let mime = type_of(types, path)
+    if mime == "inode/symlink" { return "" }
+    match a.default_entry(types, mime) { .Some(e) => e.id.clone(), .None => "" }
+}
+
+/// The apps that say they open a type, the default first.
+pub fn Apps.for_type(mut a: Apps, types: folio.mime.Types, mime: str) -> Vec<App> needs { folio.sys.Sys, std.sys.Env } {
+    if mime.is_empty() || mime == "inode/symlink" { return [] }
+    a.refresh()
+    if a.by_type.get_view(mime) is .Some(known) { return known.to_owned() }
+    let main = match a.default_entry(types, mime) { .Some(e) => e.id.clone(), .None => "" }
+    let claims: Vec<str> = []
+    let none: Vec<str> = []
+    a.each_type(types, mime) { _, more => widen(mut claims, more, none); false }
+    let apps: Vec<App> = []
+    for id in claims {
+        let .Some(e) = a.usable(id) else { continue }
+        // The default is named even when it isn't listed, as Omarchy's handler for text isn't.
+        if !e.listed && e.id != main { continue }
+        let app = App { id: e.id.clone(), name: a.title(e), is_default: e.id == main }
+        if app.is_default { apps.insert(0, move app) ?? () } else { apps.push(move app) }
+    }
+    apps = folded(move apps)
+    let _ = a.by_type.insert(mime.clone(), apps.clone())
+    apps
+}
+
+/// Every app that takes files, by name. With a type, those that say they open it come first, and
+/// the default before them.
+pub fn Apps.all(mut a: Apps, types: folio.mime.Types, mime: str = "") -> Vec<App> needs { folio.sys.Sys, std.sys.Env } {
+    a.refresh()
+    if a.every.is_empty() {
+        let found: Vec<App> = []
+        for e in a.entries() { if e.listed && e.takes_files() { found.push(App { id: e.id.clone(), name: a.title(e) }) } }
+        a.sort(mut found)
+        a.every = found
+    }
+    let out = a.for_type(types, mime)
+    a.sort(mut out)
+    for app in a.every { if !(out.any { o => o.id == app.id }) { out.push(app.clone()) } }
+    folded(move out)
+}
+/// By name, a default first.
+priv fn Apps.sort(a: Apps, mut apps: Vec<App>) {
+    apps.sort_by { x, y => if x.is_default != y.is_default { if x.is_default { .Less } else { .Greater } } else { a.order.compare(x.name, y.name) } }
+}
+
+// ---- opening
+
+/// Why a link can't be followed, or nothing.
+pub fn link_problem(path: str) -> folio.words.Said needs { folio.sys.Sys } {
+    let error: i64 = 0
+    if folio.sys.stat_at(folio.sys.AT_FDCWD, path, true, mut error) is .Some(_) || !folio.sys.exists(path) { return folio.words.nothing() }
+    folio.words.said(match folio.mime.dead_link(error) {
+        .Loop => "Can't open %1: the link loops back on itself.",
+        .Unreadable => "Can't open %1: permission was refused.",
+        _ => "Can't open %1: the link's target doesn't exist.",
+    }, [folio.text.name_of(path)])
+}
+
+/// The command that opens a file with an app, or why there is none. The first of `%f` and its like
+/// takes the file; an app that names none of them gets it at the end.
+priv fn Entry.command(e: Entry, path: str) -> Result<Vec<str>, str> needs { folio.sys.Sys, std.sys.Env } {
+    if e.exec.is_empty() {
+        if !e.called { return .Err("Desktop file didn’t specify Exec field") }
+        let name = folio.text.before(e.id, ".desktop")
+        let object = std.text.replace(std.text.replace("/$name", ".", "/"), "-", "_")
+        return .Ok(["busctl", "--user", "call", name, object, "org.freedesktop.Application", "Open", "asa{sv}", "1", folio.text.file_uri(path), "0"])
+    }
+    let given = false
+    let d: [u8] = e.exec
+    let line = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '%' || i + 1 == d.len() { line.push_byte(d[i]); i += 1; continue }
+        let file = match d[i + 1] {
+            'f' | 'F' => path.clone(),
+            'u' | 'U' => if e.addresses { folio.text.file_uri(path) } else { path.clone() },
+            'd' | 'D' => folio.text.parent_of(path),
+            'n' | 'N' => folio.text.name_of(path),
+            _ => "",
+        }
+        if !file.is_empty() { if !given { line.push_str(quoted(file)); given = true } } else {
+            line.push_str(match d[i + 1] {
+                'i' => if e.icon.is_empty() { "" } else { "--icon ${quoted(e.icon)}" },
+                'c' => quoted(e.name),
+                'k' => quoted(e.file),
+                '%' => "%",
+                _ => "",
+            })
+        }
+        i += 2
+    }
+    if !given { line.push_str(" ${quoted(path)}") }
+    let .Some(argv) = words(std.text.from_utf8_lossy(line.view_of())) else { return .Err("Text ended before matching quote was found") }
+    argv[0] = program(argv[0], e.cwd)
+    if !e.terminal { return .Ok(argv) }
+    let within = terminal()
+    if within.is_empty() { return .Err("Unable to find terminal required for application") }
+    within.append_move(move argv)
+    .Ok(within)
+}
+/// How a program is started in a terminal: with the one Omarchy is set up with, or any that is known.
+priv fn terminal() -> Vec<str> needs { folio.sys.Sys, std.sys.Env } {
+    for (name, flag) in [("xdg-terminal-exec", ""), ("kgx", "-e"), ("gnome-terminal", "--"), ("mate-terminal", "-x"), ("xfce4-terminal", "-x"), ("tilix", "-e"), ("konsole", "-e"), ("xterm", "-e")] {
+        let found = folio.child.find(name)
+        if !found.is_empty() { return if flag.is_empty() { [found] } else { [found, flag.clone()] } }
+    }
+    []
+}
+
+/// Opens a file with an app. Answers what went wrong, or nothing; then the file belongs into the
+/// list of recent ones.
+pub fn Apps.open_with(a: Apps, path: str, id: str) -> folio.words.Said needs { folio.sys.Sys, std.sys.Env } {
+    let problem = link_problem(path)
+    if !problem.is_empty() { return problem }
+    let .Some(e) = a.usable(id) else { return folio.words.nothing() }
+    let why = match e.command(path) {
+        .Ok(argv) => if folio.child.launch(argv.clone(), e.cwd, ["GIO_LAUNCHED_DESKTOP_FILE=${e.file}"]) { return folio.words.nothing() } else { "Failed to execute child process “${argv[0]}”" },
+        .Err(why) => why.clone(),
+    }
+    folio.words.said("Couldn't open %1 with %2: %3", [folio.text.name_of(path), e.name.clone(), why])
+}
+/// Opens a file with the app its type is opened by.
+pub fn Apps.open(a: Apps, types: folio.mime.Types, path: str) -> folio.words.Said needs { folio.sys.Sys, std.sys.Env } {
+    let problem = link_problem(path)
+    if !problem.is_empty() { return problem }
+    let id = a.default_for(types, path)
+    if id.is_empty() || a.usable(id) is .None { return folio.words.said("No app is set up to open %1.", [folio.text.name_of(path)]) }
+    a.open_with(path, id)
+}
+
+/// Lets an app open all files of a file's exact type, so that a choice for a Ruby file doesn't
+/// change what every plain text opens with. `language` is for the type's name if that fails.
+pub fn Apps.set_default(mut a: Apps, types: folio.mime.Types, path: str, id: str, language: str) -> folio.words.Said needs { folio.sys.Sys, std.sys.Env } {
+    let .Some(e) = a.usable(id) else { return folio.words.nothing() }
+    let mime = type_of(types, path)
+    let file = "${a.configs[0]}/mimeapps.list"
+    let text = folio.sys.read_text(file)
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    each_key(text, ADDED) { key, value => if key == mime { added = items(value) } }
+    each_key(text, REMOVED) { key, value => if key == mime { removed = items(value) } }
+    if !added.contains(id) { added.push(id.clone()) }
+    removed.retain { r => r != id }
+    text = edited(text, DEFAULTS, mime, .Some(id.clone()))
+    text = edited(text, ADDED, mime, .Some("${joined(added)};"))
+    text = edited(text, REMOVED, mime, if removed.is_empty() { .None } else { .Some("${joined(removed)};") })
+    let r = folio.sys.make_dirs(a.configs[0])
+    if r == 0 { r = folio.sys.replace_file(file, text) }
+    a.stamp = ""
+    if r == 0 { return folio.words.nothing() }
+    folio.words.said("Couldn't make %1 the default app for %2: %3", [e.name.clone(), types.title(mime, language), folio.sys.reason(r)])
+}
+priv fn joined(list: Vec<str>) -> str { std.text.join(list, ";") }
+
+/// Starts the terminal Omarchy is set up with, in a folder.
+pub fn open_terminal(folder: str) -> folio.words.Said needs { folio.sys.Sys, std.sys.Env } {
+    let found = folio.child.find("xdg-terminal-exec")
+    if !found.is_empty() && folio.child.launch([found, "--dir=$folder"], folder) { return folio.words.nothing() }
+    folio.words.said("Couldn't start a terminal: xdg-terminal-exec isn't installed.")
+}
+
+test "key files and command lines are read as their specifications say" {
+    let found: Vec<str> = []
+    each_key("a=0\n[X]\n# c\n b = 1;2\\;3; \nc=\n[Y]\nb=9\n[X]\nd=\\s\\\\n", "X") { key, value => found.push("$key:${std.text.join(items(value), "|")}") }
+    assert found == ["b:1|2;3", "c:", "d: \\n"]
+    assert words("tool 'a b' \"c\\\"d\\e\" f\\ g '' # no") == .Some(["tool", "a b", "c\"d\\e", "f g", ""]) && words("a 'b") is .None && words("") == .Some([])
+    assert words(quoted("it's $$x")) == .Some(["it's $$x"])
+    let text = edited("# mine\n[A]\nx=1\ny=2\n\n[B]\nx=3\n", "A", "x", .Some("4"))
+    assert text == "# mine\n[A]\nx=4\ny=2\n\n[B]\nx=3\n" && edited(text, "A", "z", .Some("5")) == "# mine\n[A]\nx=4\ny=2\nz=5\n\n[B]\nx=3\n"
+    assert edited(text, "B", "x", .None) == "# mine\n[A]\nx=4\ny=2\n\n[B]\n" && edited("", "C", "k", .Some("v")) == "[C]\nk=v\n"
+}
+
+/// A home with a few apps, all of whose programs write what they were given into `out`.
+priv fn sample(d: str) needs { folio.sys.Sys } {
+    for dir in ["bin", "data/applications", "sys/applications", ".local/state/omarchy/defaults", ".config"] { let _ = folio.sys.make_dirs("$d/$dir") }
+    for name in ["tool", "nvim", "xdg-terminal-exec"] { let _ = folio.sys.replace_file("$d/bin/$name", "#!/bin/sh\nPATH=/usr/bin:/bin\nprintf '%s\\n' \"$$0\" \"$$@\" > '$d/out.new' && mv '$d/out.new' '$d/out'\n", 0o755) }
+    for (at, id, body) in [("sys", "omarchy-launch-editor", "Name=Editor\nNoDisplay=true\nExec=tool %F"), ("sys", "nvim", "Name=Neovim\nExec=$d/bin/nvim %F"), ("sys", "file-one", "Name=Alpha File\nExec=tool %f"),
+        ("sys", "files-many", "Name=Beta Files\nExec=tool %F"), ("sys", "uri-one", "Name=Gamma URI\nExec=tool %u"), ("sys", "uris-many", "Name=Delta URIs\nExec=tool %U"), ("sys", "no-args", "Name=Calculator\nExec=tool"),
+        ("sys", "nodisplay", "Name=Secret Tool\nExec=tool %f\nNoDisplay=true"), ("sys", "hidden", "Name=Removed Tool\nExec=tool %f\nHidden=true"), ("sys", "gone", "Name=Gone\nExec=missing %f"),
+        ("sys", "dupe", "Name=System Dupe\nExec=tool %f"), ("data", "dupe", "Name=User Dupe\nName[de]=Doppelt\nExec=tool %f"), ("sys", "claimed", "Name=Zeta Claimed\nTerminal=true\nExec=tool --at=%f %c"), ("sys", "claimed-mid", "Name=Middle Claimed\nExec=tool %f")] {
+        let _ = folio.sys.replace_file("$d/$at/applications/$id.desktop", "[Desktop Entry]\nType=Application\n$body\n[Desktop Action a]\nName=No\n")
+    }
+    let _ = folio.sys.replace_file("$d/sys/applications/mimeinfo.cache", "[MIME Cache]\ntext/plain=claimed.desktop;claimed-mid.desktop;omarchy-launch-editor.desktop;nvim.desktop;\n")
+    let _ = folio.sys.replace_file("$d/data/applications/mimeapps.list", "[Default Applications]\ntext/plain=omarchy-launch-editor.desktop;\n")
+    let _ = folio.sys.replace_file("$d/.local/state/omarchy/defaults/editor", "nvim\n")
+    let _ = folio.sys.replace_file("$d/note.txt", "hello\n")
+    let _ = folio.sys.symlink("/usr/share/mime", "$d/sys/mime")
+}
+priv fn names(apps: Vec<App>) -> str { let out: Vec<str> = []; for a in apps { out.push(a.name.clone()) }; std.text.join(out, ",") }
+/// What the started program was given, once it wrote that down.
+priv fn heard(d: str) -> str needs { folio.sys.Sys } {
+    for _ in 0..200 {
+        let text = folio.sys.read_text("$d/out")
+        if !text.is_empty() { let _ = folio.sys.unlink("$d/out"); return text }
+        let _ = folio.sys.wait(-1, 10)
+    }
+    ""
+}
+
+test "apps for a type, all apps, the editor's name, opening and choosing" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-apps")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        sample(d)
+        let map = std.sys.EnvMap.from([("HOME", d.clone()), ("PATH", "$d/bin"), ("XDG_DATA_HOME", "$d/data"), ("XDG_DATA_DIRS", "$d/sys"), ("LANG", "en_US.UTF-8")])?
+        provide { std.sys.Env.Fixed(move map) } {
+            let types = folio.mime.Types.load(folio.mime.data_dirs())
+            let a = Apps.new("en")
+            // What takes files or addresses, without the hidden, once each and by name.
+            assert names(a.all(types)) == "Alpha File,Beta Files,Delta URIs,Gamma URI,Middle Claimed,Neovim,User Dupe,Zeta Claimed"
+            // The default first, then those that claim the type, then the rest; Neovim is the handler already.
+            let text = a.all(types, "text/plain")
+            assert names(text) == "Neovim,Middle Claimed,Zeta Claimed,Alpha File,Beta Files,Delta URIs,Gamma URI,User Dupe" && text[0].id == EDITOR && text[0].is_default && !text[1].is_default
+            assert names(a.for_type(types, "text/x-csrc")) == "Neovim,Zeta Claimed,Middle Claimed" && names(a.all(types, folio.mime.UNKNOWN)) == names(a.all(types))
+            assert a.default_name(types, "text/plain") == "Neovim" && a.default_name(types, "image/png") == "" && a.default_name(types, folio.mime.FOLDER) == ""
+            // The picked editor: one that isn't there is Neovim, one without an app keeps the handler's own name.
+            assert picked_editor(d) == "nvim" && folio.sys.unlink("$d/.local/state/omarchy/defaults/editor") == 0 && picked_editor(d) == "nvim"
+            assert folio.sys.rename("$d/bin/nvim", "$d/bin/plain") == 0 && picked_editor(d) == "plain" && a.default_name(types, "text/plain") == "Editor"
+            // Opening.
+            assert a.open(types, "$d/note.txt").is_empty() && heard(d) == "$d/bin/tool\n$d/note.txt\n"
+            assert a.open_with("$d/note.txt", "claimed.desktop").is_empty() && heard(d) == "$d/bin/xdg-terminal-exec\n$d/bin/tool\n--at=$d/note.txt\nZeta Claimed\n"
+            assert folio.sys.replace_file("$d/it's.png", "x") == 0 && a.open(types, "$d/it's.png").key == "No app is set up to open %1."
+            assert open_terminal(d).is_empty() && heard(d) == "$d/bin/xdg-terminal-exec\n--dir=$d\n"
+            // Choosing changes the exact type alone, and what else the file says stays.
+            assert folio.sys.replace_file("$d/.config/mimeapps.list", "# mine\n[Added Associations]\nimage/png=x.desktop;\n[Removed Associations]\nimage/png=files-many.desktop;\n") == 0
+            assert a.set_default(types, "$d/it's.png", "files-many.desktop", "en").is_empty() && a.default_name(types, "image/png") == "Beta Files" && a.default_name(types, "image/jpeg") == ""
+            assert folio.sys.read_text("$d/.config/mimeapps.list") == "# mine\n[Added Associations]\nimage/png=x.desktop;files-many.desktop;\n[Removed Associations]\n\n[Default Applications]\nimage/png=files-many.desktop\n"
+            assert a.open(types, "$d/it's.png").is_empty() && heard(d) == "$d/bin/tool\n$d/it's.png\n"
+        }
+    } }
+}
+
+test "links that lead nowhere say why they can't be opened" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-apps")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        for (target, name) in [("/nonexistent/nowhere.txt", "broken.txt"), ("loop-b", "loop-a"), ("loop-a", "loop-b")] { assert folio.sys.symlink(target, "$d/$name") == 0 }
+        let types = folio.mime.Types.load(["/usr/share"])
+        let a = Apps.new("en")
+        let broken = a.open(types, "$d/broken.txt")
+        assert broken.key == "Can't open %1: the link's target doesn't exist." && broken.args == ["broken.txt"]
+        assert a.open_with("$d/loop-a", "x.desktop").key == "Can't open %1: the link loops back on itself."
+        assert a.default_for(types, "$d/broken.txt") == "" && type_of(types, "$d/loop-a") == "inode/symlink" && a.for_type(types, "inode/symlink").is_empty()
+        assert link_problem(d).is_empty() && link_problem("$d/none").is_empty()
+    } }
+}

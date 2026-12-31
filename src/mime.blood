@@ -86,6 +86,20 @@ pub fn Types.unaliased(t: Types, mime: str) -> str {
     mime.clone()
 }
 
+/// A type's name and the older ones it is still written by.
+pub fn Types.names(t: Types, mime: str) -> Vec<str> {
+    let out: Vec<str> = [mime.clone()]
+    let now: [u8] = mime
+    for s in t.sources {
+        let d = s.data.view_of()
+        let list = place(d, 4)
+        for i in 0..place(d, list) {
+            if chars(d, place(d, list + 8 + 8 * i)) == now { out.push(owned(d, place(d, list + 4 + 8 * i))) }
+        }
+    }
+    out
+}
+
 /// The types the database says a type is a kind of, nearest first.
 pub fn Types.listed_parents(t: Types, mime: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -520,10 +534,10 @@ test "types by name, content and both, as Qt tells them" {
         assert t.inherits("text/x-csrc", TEXT) && t.inherits("application/x-pdf", "application/pdf") && !t.inherits("image/png", TEXT) && t.inherits("image/svg+xml", "application/xml")
         let dir = std.test.TempDir.new_in("/tmp", "folio-mime")?
         let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
         assert folio.sys.replace_file("$d/picture", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") == 0 && folio.sys.replace_file("$d/empty", []) == 0
         assert t.of_file("$d/picture") == "image/png" && t.sniffed("$d/picture", UNKNOWN) == "image/png" && t.sniffed("$d/picture", TEXT) == TEXT
         assert t.of_file("$d/empty") == "application/x-zerosize" && t.of_file(d) == FOLDER && t.of_file("/dev/null") == "inode/chardevice" && t.of_file("$d/gone.txt") == TEXT
-        std.test.TempDir.close(move dir)?
     } }
 }
 
@@ -531,6 +545,7 @@ test "a user's directory adds types, renames them and takes rules away" {
     provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
         let dir = std.test.TempDir.new_in("/tmp", "folio-mime")?
         let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
         assert folio.sys.make_dirs("$d/mime/packages") == 0
         let xml = """
             <?xml version="1.0"?><mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
@@ -547,7 +562,6 @@ test "a user's directory adds types, renames them and takes rules away" {
         // Bytes that are no cache, and none at all, know nothing and break nothing.
         assert folio.sys.replace_file("$d/mime/mime.cache", b"\x00\x01\x00\x02\xff\xff\xff\xff\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10") == 0
         assert Types.load([d.clone()]).by_name("a.png") == UNKNOWN && Types.load([]).by_content(b"text") == TEXT
-        std.test.TempDir.close(move dir)?
     } }
 }
 

@@ -1,0 +1,182 @@
+/// PDFs through Poppler: their pages as pictures, and the text on them to select.
+namespace folio.pdf
+
+priv const LIB: str = "libpoppler-glib.so.8"
+
+/// An open document. Copies stand for the same one, for one thread at a time.
+@derive(Copy)
+pub struct Document { at: u64, pub pages: u32 }
+
+/// Opens a document, or says why that can't be, in the system's words.
+pub fn open(path: str) -> Result<Document, str> needs { folio.sys.Sys } {
+    if !folio.cairo.has(LIB) { return .Err(LIB) }
+    let name = "${folio.thumbs.uri(path)}\0"
+    let room = folio.sys.pages(name.len() + 8)
+    if room == 0 { return .Err("") }
+    folio.sys.Sys.copy_to(room + 8, name)
+    let at = folio.cairo.ask(LIB, "poppler_document_new_from_file", room + 8, 0, room)
+    // An error is a number for its kind, one for itself, and its text.
+    let error = folio.sys.pointer_at(room)
+    let said = if error != 0 { folio.sys.text_at(folio.sys.pointer_at(error + 8)) } else { "" }
+    folio.sys.Sys.munmap(room, name.len() + 8)
+    if at == 0 { return .Err(said) }
+    .Ok(Document { at, pages: folio.sys.low(folio.cairo.ask(LIB, "poppler_document_get_n_pages", at)) })
+}
+pub fn Document.close(d: Document) needs { folio.sys.Sys } { folio.cairo.unref(d.at) }
+
+/// How wide and high each page is, in points: 72 to an inch.
+pub fn Document.sizes(d: Document, job: folio.work.Job) -> Vec<(f64, f64)> needs { folio.sys.Sys } {
+    let out: Vec<(f64, f64)> = []
+    let room = folio.sys.pages(16)
+    let b: [u8; 16] = [0; 16]
+    for n in 0..d.pages {
+        if room == 0 || job.stopped() { break }
+        let page = d.page(n)
+        if page != 0 { let _ = folio.cairo.ask(LIB, "poppler_page_get_size", page, room, room + 8) }
+        folio.sys.Sys.copy_from(mut b, room)
+        out.push((folio.cairo.double_at(b, 0), folio.cairo.double_at(b, 8)))
+        folio.cairo.unref(page)
+    }
+    if room != 0 { folio.sys.Sys.munmap(room, 16) }
+    out
+}
+priv fn Document.page(d: Document, n: u32) -> u64 needs { folio.sys.Sys } { folio.cairo.ask(LIB, "poppler_document_get_page", d.at, n.to_u64()) }
+
+/// A part of a page on white paper: `w` by `h` pixels from `x` and `y` on, of the page drawn with
+/// `scale` pixels to a point. Pages can be far larger than the window, so only what shows is drawn.
+/// Nothing when it can't be.
+pub fn Document.draw(d: Document, n: u32, scale: f64, x: i32, y: i32, w: u32, h: u32) -> Vec<u32> needs { folio.sys.Sys } {
+    let page = d.page(n)
+    if page == 0 { return [] }
+    let out = folio.cairo.draw(w.to_u64(), h.to_u64(), 0xffff_ffff, [scale, 0.0, 0.0, scale, 0.0 - x.to_f64(), 0.0 - y.to_f64()]) { context, _ => let _ = folio.cairo.ask(LIB, "poppler_page_render", page, context); true }
+    folio.cairo.unref(page)
+    out
+}
+
+// ---- the text on a page
+
+/// Left, top, right and bottom, in points from the page's top left corner.
+@derive(Copy)
+pub struct Box { pub left: f64, pub top: f64, pub right: f64, pub bottom: f64 }
+
+/// The text of a page, and where each of its characters is.
+pub struct Letters {
+    pub text: str = "",
+    /// Where in `text` each character begins, and its end.
+    starts: Vec<u32> = [],
+    boxes: Vec<Box> = [],
+}
+
+pub fn Document.letters(d: Document, n: u32) -> Letters needs { folio.sys.Sys } {
+    let out = Letters {}
+    let page = d.page(n)
+    let room = folio.sys.pages(16)
+    if page != 0 && room != 0 {
+        let text = folio.cairo.ask(LIB, "poppler_page_get_text", page)
+        if folio.sys.low(folio.cairo.ask(LIB, "poppler_page_get_text_layout", page, room, room + 8)) != 0 {
+            let list = folio.sys.pointer_at(room)
+            let count = std.num.max(folio.sys.int_at(room + 8), 0).to_u64()
+            let b = std.bytes.Bytes.new()
+            b.resize(count * 32, 0)
+            folio.sys.Sys.copy_from(mut b.slice_mut(0, count * 32), list)
+            let d = b.view_of()
+            for i in 0..count { out.boxes.push(Box { left: folio.cairo.double_at(d, i * 32), top: folio.cairo.double_at(d, i * 32 + 8), right: folio.cairo.double_at(d, i * 32 + 16), bottom: folio.cairo.double_at(d, i * 32 + 24) }) }
+            let _ = folio.cairo.ask(GLIB, "g_free", list)
+        }
+        out.text = folio.sys.text_at(text)
+        let _ = folio.cairo.ask(GLIB, "g_free", text)
+    }
+    if room != 0 { folio.sys.Sys.munmap(room, 16) }
+    folio.cairo.unref(page)
+    out.count()
+    out
+}
+priv const GLIB: str = "libglib-2.0.so.0"
+
+/// Notes where the characters begin. Both lists are cut to the shorter, should they differ.
+priv fn Letters.count(mut l: Letters) {
+    let d: [u8] = l.text
+    for i in 0..d.len() { if d[i] & 0xc0 != 0x80 && l.starts.len() < l.boxes.len() { l.starts.push(i.to_u32()) } }
+    l.boxes.truncate(l.starts.len())
+    l.starts.push(d.len().to_u32())
+}
+
+/// The place between characters that is closest to a point: how many come before it. Nothing when
+/// no text is near.
+pub fn Letters.at(l: Letters, x: f64, y: f64) -> Option<u64> {
+    let best = 16.0 * 16.0
+    let out: Option<u64> = .None
+    for i in 0..l.boxes.len() {
+        let b = l.boxes[i]
+        let dx = std.num.max(std.num.max(b.left - x, x - b.right), 0.0)
+        let dy = std.num.max(std.num.max(b.top - y, y - b.bottom), 0.0)
+        // A line above or below is further than a place beside in the same line.
+        let far = dx * dx + dy * dy * 4.0
+        if far < best || far == best && out is .None { best = far; out = .Some(if x > (b.left + b.right) / 2.0 { i + 1 } else { i }) }
+    }
+    out
+}
+
+/// What is selected between two places, in either order: its text, and a box for each line.
+pub fn Letters.between(l: Letters, a: u64, b: u64) -> (str, Vec<Box>) {
+    let from = std.num.min(std.num.min(a, b), l.boxes.len())
+    let to = std.num.min(std.num.max(a, b), l.boxes.len())
+    let lines: Vec<Box> = []
+    for i in from..to {
+        let b = l.boxes[i]
+        if b.right <= b.left { continue }
+        let last = lines.len()
+        // On the same line when their middles are at each other's height.
+        let along = last > 0 && b.top < (lines[last - 1].top + lines[last - 1].bottom) / 2.0 && b.bottom > (lines[last - 1].top + lines[last - 1].bottom) / 2.0
+        if !along { lines.push(b); continue }
+        let c = lines[last - 1]
+        lines[last - 1] = Box { left: std.num.min(b.left, c.left), top: std.num.min(b.top, c.top), right: std.num.max(b.right, c.right), bottom: std.num.max(b.bottom, c.bottom) }
+    }
+    (if from < to { l.text[l.starts[from].to_u64()..l.starts[to].to_u64()].clone() } else { "" }, lines)
+}
+
+/// A PDF of two pages: "Hello world" over "again" on the first, in a green box on the second.
+priv fn sample() -> str {
+    let out = "%PDF-1.4\n"
+    let places: Vec<u64> = []
+    let first = "BT /F 20 Tf 20 160 Td (Hello world) Tj 0 -40 Td (again) Tj ET"
+    let second = "0 1 0 rg 0 0 50 50 re f"
+    for body in ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Count 2/Kids[3 0 R 4 0 R]>>",
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Contents 5 0 R/Resources<</Font<</F 7 0 R>>>>>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 100]/Contents 6 0 R/Resources<<>>>>",
+        "<</Length ${first.len()}>>stream\n$first\nendstream", "<</Length ${second.len()}>>stream\n$second\nendstream", "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"] {
+        places.push(out.len())
+        out.push("${places.len()} 0 obj\n$body\nendobj\n")
+    }
+    let table = out.len()
+    out.push("xref\n0 8\n0000000000 65535 f \n")
+    for at in places { std.text.push_u64_pad_start(mut out, at, 10, std.text.Char('0')); out.push(" 00000 n \n") }
+    "${out}trailer<</Size 8/Root 1 0 R>>\nstartxref\n$table\n%%EOF\n"
+}
+
+test "pages are drawn and their text is selected" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        if !folio.cairo.has(LIB) || !folio.cairo.has("libcairo.so.2") { return }
+        let dir = std.test.TempDir.new_in("/tmp", "folio-pdf")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let _ = folio.sys.replace_file("$d/a ü%.pdf", sample())
+        let _ = folio.sys.replace_file("$d/bad.pdf", "no PDF")
+        assert open("$d/bad.pdf") is .Err(said) && !said.is_empty()
+        let .Ok(p) = open("$d/a ü%.pdf") else { assert false; return }
+        let job = folio.work.Job.new()
+        assert p.pages == 2 && p.sizes(job) == [(200.0, 200.0), (300.0, 100.0)]
+        job.release()
+        // Twice the size, from the middle of the box on: green to its edges, then paper.
+        let part = p.draw(1, 2.0, 50, 150, 100, 50)
+        assert part.len() == 5000 && part[0] == 0xff00ff00 && part[49] == 0xff00ff00 && part[51] == 0xffffffff && part[4949] == 0xff00ff00
+        let l = p.letters(0)
+        assert l.text.starts_with("Hello world\nagain") && l.boxes.len() == l.starts.len() - 1
+        let (from, to) = (l.at(21.0, 35.0) ?? 99, l.at(300.0, 200.0))
+        assert from == 0 && to is .None
+        let end = l.at(l.boxes[14].right - 1.0, 75.0) ?? 0
+        let (text, lines) = l.between(end, from + 6)
+        assert text == "world\naga" && lines.len() == 2 && lines[0].left > 60.0 && lines[0].right > 110.0 && lines[1].left < 21.0 && lines[1].top > 50.0
+        assert l.between(3, 3).0.is_empty() && l.between(3, 3).1.is_empty()
+        p.close()
+    } }
+}
