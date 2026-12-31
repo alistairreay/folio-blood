@@ -360,7 +360,7 @@ fn App.fingers(mut a: App, screen: bool) needs { folio.sys.Sys } {
 
 /// What lies on top of a window takes what happens to it. Answers whether it did.
 priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { folio.sys.Sys } {
-    if !a.wins[i].front.pop.is_open() { return false }
+    if !a.wins[i].front.pop.is_open() { return a.wins[i].lets_go(e) }
     if a.wins[i].hand.rests() && (e is .TouchMove { .. } || e is .TouchUp { .. } || e is .TouchCancel) { return false }
     let whole = a.whole(i)
     match e {
@@ -415,6 +415,17 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
         _ => return false,
     }
     true
+}
+/// The finger that closed what was on top does nothing to what lies below. Answers whether this is
+/// that one's.
+priv fn Win.lets_go(mut w: Win, e: folio.wayland.Event) -> bool {
+    if w.finger < 0 { return false }
+    match e {
+        .TouchMove { id, .. } => id == w.finger,
+        .TouchUp { id, .. } if id == w.finger => { w.finger = -1; true },
+        .TouchCancel => { w.finger = -1; false },
+        _ => false,
+    }
 }
 priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { folio.sys.Sys } {
     if folio.keys.is_modifier(stroke.sym) { return }
