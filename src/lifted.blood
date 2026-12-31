@@ -175,7 +175,8 @@ priv fn step(g: folio.drag.Drag, now: i64) -> i64 { if g.since == 0 { -1 } else 
 /// When the ring looks different next, or 0.
 pub fn due(l: Lift, now: i64) -> i64 {
     if l.phase != .Dragged || l.drag.since == 0 { return 0 }
-    l.drag.since + (step(l.drag, now) + 1) * folio.drag.OPENS / STEPS
+    if step(l.drag, now) != l.part { return now }
+    l.drag.since + (l.part + 1) * folio.drag.OPENS / STEPS
 }
 
 /// Draws what changed. While the finger moves, that is only where things are.

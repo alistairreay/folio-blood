@@ -510,3 +510,43 @@ test "what hangs at the pointer lets through what is under it" {
     assert between(0xffffffff, 0xffffffff) == 0xffffffff && between(0xff000000, 0xffffffff) == 0
     assert between(0xff800000, 0xffff7f7f) == 0x80800000 && between(0xff000000, 0xff000000) == 0xff000000
 }
+
+test "a finger can hold files over more, and nothing blinks for it" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = stage("finger")
+        t.go("${t.root}/a/deep")
+        let d = Drag { finger: true, files: ["${t.root}/file.txt"] }
+        t.desk.now = 5000
+        // The path is ~ / a / deep. All of it opens, and the last one takes files as the list does.
+        t.hold(mut d, t.spot_of(.Bar(0, folio.bar.CRUMB, 2)))
+        assert d.place == .Crumb(0, 2) && d.folder == "${t.root}/a/deep" && d.takes && d.since == 5000
+        t.hold(mut d, t.spot_of(.Bar(0, folio.bar.CRUMB, 1)))
+        assert d.place == .Crumb(0, 1) && d.folder == "${t.root}/a" && d.since == 5000
+        d.show(mut t.front)
+        assert t.front.halves[0].crumb_drop == 1 && t.said().is_empty()
+        assert d.tick(5700) == .Nothing && d.lit && d.tick(5999) == .Nothing && d.tick(6000) == .Opens && d.tick(7000) == .Nothing
+        spring(mut t.front, mut t.desk, d.place, d.folder)
+        t.draw()
+        assert t.front.halves[0].pane.path() == "${t.root}/a"
+        // It opens once, however long the finger stays.
+        assert !d.look(t.front, t.desk, t.words, t.home()) && d.since == 0
+        // Where the file is it doesn't go, and so nothing opens.
+        t.hold(mut d, t.spot_of(.Bar(0, folio.bar.CRUMB, 0)))
+        assert !d.takes && d.since == 0
+
+        // The button that leads up goes on doing so, as each time another folder is above.
+        t.go("${t.root}/a/deep")
+        let up: Place = .Up(0)
+        assert folder_at(t.front, t.desk, t.words, up) == "${t.root}/a" && half_at(t.front, up) == 0
+        spring(mut t.front, mut t.desk, up, "")
+        t.draw()
+        assert folder_at(t.front, t.desk, t.words, up) == t.root
+        assert find(t.front, .Bar(0, folio.bar.UP, 0), 0.0, 0.0, true) == up && find(t.front, .Bar(0, folio.bar.UP, 0), 0.0, 0.0, false) == .Nowhere
+        // Back only leads anywhere else on a phone, to its places.
+        assert find(t.front, .Bar(0, folio.bar.BACK, 0), 0.0, 0.0, true) == .Nowhere
+        t.front.form = .Narrow
+        assert find(t.front, .Bar(0, folio.bar.BACK, 0), 0.0, 0.0, true) == .Back(0) && find(t.front, .Bar(0, folio.bar.SIDEBAR, 0), 0.0, 0.0, true) == .Sidebar
+        assert leads(.Back(0)) && leads(.Sidebar) && !leads(up)
+        t.gone()
+    }
+}
