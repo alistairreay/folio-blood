@@ -926,3 +926,26 @@ test "a scroll bar shows while its list moves or the pointer is on it, and takes
         w.gone()
     }
 }
+
+/// Where the patch with the ending of the first file's name begins and ends, from the middle of its
+/// tile. It is the last that is drawn in its colour.
+priv fn Win.badge(w: Win) -> (f64, f64) {
+    let p = w.pane()
+    let color = folio.tiles.color_of(w.kit.theme, p.here.folder.kind(0))
+    let middle = if w.kit.words.mirrored { p.here.box.right() - p.grid.wide / 2.0 } else { p.here.box.x + p.grid.wide / 2.0 }
+    let at: (f64, f64) = (0.0, 0.0)
+    for l in w.front.scene.layers { for f in l.flats { if f.color == color { at = ((f.area.x0 + l.at.x).to_f64() - middle, (f.area.x1 + l.at.x).to_f64() - middle) } } }
+    at
+}
+test "read from the right, a tile has its badge on the other side" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a.zip"]), .Grid)
+        let (from, to) = w.badge()
+        w.kit.words.mirrored = true
+        w.front.renew()
+        w.settle()
+        let (left, right) = w.badge()
+        assert from < to && to < 0.0 && (left + to).abs() <= 1.0 && (right + from).abs() <= 1.0
+        w.gone()
+    }
+}

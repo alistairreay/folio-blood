@@ -33,9 +33,9 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Empty space beside the last column: a click does nothing, two go in | `FolderColumns.qml` | `hand` | works | test "beside the last column nothing happens, but for the second of two clicks" |
 | List that opens folders in place, as a tree | `FolderList.qml` | `folder`, `rows` | works | test "a list opens folders in place"; beside |
 | Date, then size, step aside in a narrow window | `FileRow.qml` | `rows` | works | beside, with a preview open |
-| Grid with pictures, pages and drawn stand-ins; discs, badges, waves | `FolderGrid.qml`, `FileTile.qml` | `tiles` | works, but | beside. An empty text file shows a stand-in page, not an empty one. Long names break at any letter, not after a space or a hyphen. In languages read from the right the badge of a kind stays on the left |
+| Grid with pictures, pages and drawn stand-ins; discs, badges, waves | `FolderGrid.qml`, `FileTile.qml` | `tiles` | works | tests "lines end where words do", "read from the right, a tile has its badge on the other side"; beside, in English and Hebrew |
 | Views on Ctrl+1/2/3 and a button, remembered | `ViewButtons.qml`, `Main.qml` | `hand`, `settings` | works | test "settings are read and written as the original does"; beside, started with each |
-| Tiles and rows in steps: Ctrl+=, Ctrl+-, Ctrl+0, Ctrl+scroll | `FolderPane.qml` | `pane`, `hand` | works | test "files grow and shrink in steps"; beside |
+| Tiles and rows in steps: Ctrl+=, Ctrl+-, Ctrl+0, Ctrl+scroll | `FolderPane.qml` | `pane`, `hand` | works | tests "files grow and shrink in steps", "what is selected, and the way to it, stay in sight when files or letters grow"; beside |
 | Sorting by name, kind, newest, oldest, size; folders first; one order for each folder in all windows | `SortMenu.qml`, `foldermodel` | `listing`, `folder`, `settings` | works | tests "a folder is read, told apart and sorted", "Ctrl+S goes through the orders and says which"; beside |
 | Names sort as the language's alphabet does | `foldermodel.cpp` (ICU) | `order` | works, but | test "names sort as in a dictionary". Chinese isn't sorted by pinyin, and the sidebar's home folders sort by number and code point |
 | Hidden files on Ctrl+H | `FolderPane.qml` | `folder` | works | beside |
@@ -63,7 +63,8 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Help on `?`, in as many columns as fit | `HelpOverlay.qml` | `popup` | works | test "groups are spread over columns as evenly as they can be"; beside, in English and German |
 | Names of buttons after a moment | `FolioToolTip.qml` | `tips` | works | test "a button says what it is for after a moment"; beside |
 | Hover only after the pointer, frame of the cursor only after keys | `inputmode.cpp` | `hand` | works | beside |
-| Scrolling: touchpad, wheel that glides, flicks that coast | `kineticscroll.cpp` | `scroll` | works | tests "a flick goes on as fast as the fingers were", "a wheel glides, and notches add up", "speeds come from the last moments, across the end of the device's clock too"; how it feels, nobody knows |
+| Scrolling: touchpad, wheel that glides, flicks that coast | `kineticscroll.cpp` | `scroll` | works, but | tests "a flick goes on as fast as the fingers were", "a wheel glides, and notches add up", "speeds come from the last moments, across the end of the device's clock too", "fingers that moved both ways throw the columns and the list"; how it feels, nobody knows. A wheel's click moves 96 pixels in 110 ms, as the original's source has it; with Qt 6.12 on Wayland the original moves 72 in about 300 ms |
+| Scroll bars, shown while something moves or the pointer is on them | `FolioScrollBar.qml` | `rows`, `front`, `hand` | works, but | tests "a scroll bar shows while its list moves or the pointer is on it, and takes what is pressed there", "the keys have a scroll bar that can be taken"; beside. Those of the preview stay for 900 ms and don't show for the pointer |
 | Fingers | Qt's defaults | `hand` | differs | tests with made-up touches: "a finger throws a list as fast as it was, …" |
 
 ## Sidebar
@@ -105,10 +106,10 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Feature | In the original | Here | State | Checked |
 | --- | --- | --- | --- | --- |
 | Menu for files, folders, several, empty space, the trash | `FileMenu.qml` | `menus` | works | test "the menu for a file opens once the right button is up, …"; beside for each |
-| Open With, the default marked, Other Application… with typing | `OpenWithDialog.qml`, `fileops` | `apps`, `popup` | works | tests "apps for a type, all apps, the editor's name, opening and choosing", "programs are found by typing, and Return takes the one that is marked"; beside |
+| Open With, the default marked, Other Application… with typing | `OpenWithDialog.qml`, `fileops` | `apps`, `popup` | works, but | tests "apps for a type, all apps, the editor's name, opening and choosing", "programs are found by typing, and Return takes the one that is marked", "many programs scroll under a wheel and under fingers"; beside. The list of programs moves by whole rows, and its bar always shows and can't be taken |
 | Open Terminal Here | `backend.cpp` | `apps` | works | beside, with a stand-in for `xdg-terminal-exec`: the same folder and arguments |
 | Share, with what plugins add | `FileMenu.qml` | `menus`, `plugins` | works | test "menus have the actions for what is selected" |
-| Menus and dialogs from the keyboard; Tab stays inside | `FolioMenu.qml`, `FolioDialog.qml` | `popup` | works | tests "arrows go round in a menu, past lines and what is off", "a question starts on its answer, but on Cancel before it erases"; beside |
+| Menus and dialogs from the keyboard; Tab stays inside | `FolioMenu.qml`, `FolioDialog.qml` | `popup` | works, but | tests "arrows go round in a menu, past lines and what is off", "a question starts on its answer, but on Cancel before it erases"; beside. A dialog has the whole window; in the original the other half of a split one can be used meanwhile |
 | Text fields: marking, words, clipboard, undo | Qt's `TextField` | `field` | works | test "a field is edited with the usual keys"; beside |
 | **Menu of a text field on the right button** (Undo, Redo, Cut, Copy, Paste, Delete, Select All) | Qt's `TextField`, in `PlainField.qml` | | **missing** | beside: the original opens one in the rename dialog and the path bar, nothing happens here. The keys do all of it |
 

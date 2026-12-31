@@ -753,7 +753,21 @@ pub fn Ink.label(mut c: Ink, mut l: folio.scene.Layer, b: folio.scene.Box, s: st
     w
 }
 
-/// Where the lines of a text begin and end when it is wrapped at a width: between words, or
+/// Whether a line may end between two letters, as Qt has it: after a space, after a hyphen in a word
+/// unless a digit follows, and beside an ideograph, but not before a mark that belongs to it.
+priv fn may_end(d: [u8], from: u64, end: u64) -> bool {
+    let b = d[from]
+    if b == ' ' { return true }
+    if end >= d.len() { return false }
+    let next = d[end]
+    if b == '-' { return from > 0 && d[from - 1] != ' ' && next != ' ' && next != '-' && !(next >= '0' && next <= '9') }
+    let mark = next == 0xe3 && end + 1 < d.len() && d[end + 1] == 0x80
+    is_ideograph(b) && is_letter_byte(next) || is_ideograph(next) && !mark && (is_ideograph(b) || is_letter_byte(b))
+}
+/// By the first byte of their UTF-8. U+3000 to U+303F, which are marks, are among them.
+priv fn is_ideograph(b: u8) -> bool { b >= 0xe3 && b <= 0xed }
+priv fn is_letter_byte(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+/// Where the lines of a text begin and end when it is wrapped at a width: where words end, or
 /// anywhere.
 pub fn Ink.wrap(mut c: Ink, s: str, st: Style, w: f64, anywhere: bool = false) -> Vec<(u64, u64)> needs { folio.sys.Sys } {
     let d: [u8] = s
@@ -761,7 +775,7 @@ pub fn Ink.wrap(mut c: Ink, s: str, st: Style, w: f64, anywhere: bool = false) -
     c.measure(s, st, mut steps)
     let out: Vec<(u64, u64)> = []
     let from: u64 = 0
-    let gap: u64 = 0 // after the last space of this line
+    let gap: u64 = 0 // where this line may end
     let after: u64 = 0 // the step there
     let sum: f64 = 0.0
     let i: u64 = 0
@@ -789,7 +803,7 @@ pub fn Ink.wrap(mut c: Ink, s: str, st: Style, w: f64, anywhere: bool = false) -
         }
         sum += p.w
         i += 1
-        if b == ' ' { gap = p.end; after = i }
+        if may_end(d, p.from, p.end) { gap = p.end; after = i }
     }
     out.push((from, d.len()))
     c.steps = move steps
@@ -858,4 +872,20 @@ pub fn Ink.marked(mut c: Ink, s: str, st: Style, from: u64, to: u64) -> Vec<(f64
     }
     out.push((c.width(s[0..from].clone(), st), c.width(s[0..to].clone(), st)))
     out
+}
+
+test "lines end where words do" {
+    let all: Vec<str> = []
+    for s in ["annual-report-2.pdf", "a -b c--d e-", "some_long.name", "2026-12-31", "写真 2024年の夏。旅abc.jpg"] {
+        let out = ""
+        let i: u64 = 0
+        while i < s.len() {
+            let from = i
+            let _ = next_char(s, mut i)
+            out.push(s[from..i])
+            if may_end(s, from, i) { out.push("|") }
+        }
+        all.push(out)
+    }
+    assert all == ["annual-|report-2.pdf", "a |-b |c--|d |e-", "some_long.name", "2026-12-31", "写|真 |2024|年|の|夏。|旅|abc.jpg"]
 }
