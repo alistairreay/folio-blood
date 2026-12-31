@@ -109,11 +109,12 @@ pub fn Desk.typed(d: Desk, path: str) -> str {
     "$short/"
 }
 /// What someone typed as a path. One that doesn't begin at the root begins at the folder shown.
-pub fn Desk.expand(d: Desk, text: str, here: str) -> str needs { folio.sys.Sys } {
+pub fn Desk.expand(d: Desk, text: str, here: str) -> str needs { folio.sys.Sys } { expand(text, here, d.home) }
+pub fn expand(text: str, here: str, home: str) -> str needs { folio.sys.Sys } {
     let t = std.text.trim(text).clone()
     if t.starts_with("file://") { t = folio.text.path_of(t) }
-    if t == "~" || t.starts_with("~/") { return folio.text.expand(t, d.home) }
-    if !t.starts_with("/") { return folio.text.join(if here.starts_with("/") && folio.sys.is_dir(here) { here } else { d.home }, t) }
+    if t == "~" || t.starts_with("~/") { return folio.text.expand(t, home) }
+    if !t.starts_with("/") { return folio.text.join(if here.starts_with("/") && folio.sys.is_dir(here) { here } else { home }, t) }
     t
 }
 /// Completes the last part to the folders it begins, as far as they agree.

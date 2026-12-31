@@ -15,6 +15,8 @@ pub enum Over {
     Nothing,
     Side(u32, u32),
     Foot(u32),
+    /// The bar of a file dialog.
+    Ask(u32),
     Bar(u64, u32, u32),
     Banner(u64, u32, u32),
     /// A file's row, and whether it is on the arrow that opens a folder in place.
@@ -42,8 +44,10 @@ priv const NOTE: u64 = 26
 priv const BAND: u64 = 27
 priv const PILL: u64 = 28
 priv const EACH: u64 = 29
+/// The bar at the foot of a file dialog.
+priv const ASK: u64 = HALF + 2 * EACH
 /// Menus, dialogs, help and tooltips lie on top of all.
-pub const TOP: u64 = HALF + 2 * EACH
+pub const TOP: u64 = ASK + 1
 pub const TOPS: u64 = 8
 
 // What is in a banner.
@@ -105,7 +109,8 @@ pub struct Front {
     /// Goes up when something in the bars or the sidebar changed.
     pub version: u64 = 1,
     pub chooser: bool = false,
-    /// How high a chooser's own bar is, at the foot.
+    /// The bar at its foot, and how high that is.
+    pub ask: folio.foot.Foot = folio.foot.none(),
     pub foot: f64 = 0.0,
     pub filters: Vec<str> = [],
     pub filter: u64 = 0,
@@ -115,9 +120,6 @@ pub struct Front {
     pub pop_x: f64 = 0.0,
     /// The pane that a menu is about, or a question; its half is covered by the latter.
     pub about: u64 = 0,
-    /// In a file chooser: what is selected is the answer, and whether files may be replaced by it.
-    pub chosen: bool = false,
-    pub replaces: bool = false,
     drawn: [u64; 2] = [0; 2],
     /// The size of text and the direction of reading, for finding what is under the pointer.
     text: f64 = 1.0,
@@ -172,6 +174,7 @@ pub fn Front.arrange(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk,
     f.text = k.theme.text
     f.mirrored = k.words.mirrored
     let whole = folio.scene.box(0.0, 0.0, wide, high)
+    if f.chooser { f.foot = folio.foot.height(k) }
     let top = k.at(60.0)
     let left = k.at(190.0) + 1.0
     let n = f.halves.len().to_f64()
@@ -229,6 +232,7 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
     let top = k.at(60.0)
     let left = k.at(190.0)
     if again { f.draw_side(mut k, d, whole, top, left, scale) }
+    if again && f.chooser { f.draw_ask(mut k, whole, scale) }
     f.place_side(k, whole, top, left)
     for i in 0..f.halves.len() { f.draw_half(mut k, mut d, i, again, top, scale) }
     if f.halves.len() < 2 { for n in 0..EACH { f.scene.layers[layer(1, n)].shown = false } }
@@ -256,6 +260,7 @@ pub fn Front.split(mut f: Front, mut d: folio.desk.Desk) {
     p.here.folder.hidden = f.halves[f.active].pane.here.folder.hidden
     p.here.folder.filter = f.halves[f.active].pane.here.folder.filter.clone()
     p.answers = f.halves[f.active].pane.answers
+    p.small = f.chooser
     f.halves.push(Half { pane: p })
     f.touch()
 }
@@ -268,6 +273,13 @@ pub fn Front.unsplit(mut f: Front, mut d: folio.desk.Desk) -> u64 {
     for n in 0..EACH { f.scene.layers[layer(1, n)].shown = false }
     f.touch()
     h.pane.id
+}
+priv fn Front.draw_ask(mut f: Front, mut k: folio.kit.Kit, whole: folio.scene.Box, scale: f64) needs { folio.sys.Sys } {
+    let hover = match f.over { .Ask(what) if !f.keyboard => what, _ => 0 }
+    f.scene.layers[ASK].begin(scale)
+    // A question has the keyboard while it is there.
+    f.ask.draw(mut f.scene.layers[ASK], mut k, whole, hover, f.focus == .Chooser && f.halves[f.active].bar.on == .Nothing && f.pop.dialog.is_none())
+    f.scene.layers[ASK].end()
 }
 /// The half that shows a pane, or -1.
 pub fn Front.half_of(f: Front, pane: u64) -> i64 { for i in 0..f.halves.len() { if f.halves[i].pane.id == pane { return i.to_i64() } }; -1 }
@@ -690,6 +702,7 @@ pub fn Front.under(f: Front, x: f64, y: f64) -> Over {
         if n >= TOP { return .Top((n - TOP).to_u32() << 16 | what, which) }
         if n == SIDE { return .Side(what, which) }
         if n == FOOT { return .Foot(what) }
+        if n == ASK { return .Ask(what) }
         if n >= HALF {
             let i = (n - HALF) / EACH
             let part = (n - HALF) % EACH

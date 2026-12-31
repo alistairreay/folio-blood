@@ -475,8 +475,8 @@ test "bodies are read by their type" {
     assert table.len() == 1 && table[0].list()[0].text() == "fstab" && table[0].list()[1].is_set()
 }
 
-/// Both ends of a connection that needs no greeting.
-priv fn ends() -> (Bus, Bus) needs { folio.sys.Sys } {
+/// Both ends of a connection that needs no greeting, for tests.
+pub fn ends() -> (Bus, Bus) needs { folio.sys.Sys } {
     let p = folio.sys.pair()
     folio.sys.set_blocking(p.first, false)
     folio.sys.set_blocking(p.second, false)

@@ -20,7 +20,7 @@ pub struct Win {
     title: str = "",
     /// What each half showed when it was last looked at.
     places: Vec<str> = ["", ""],
-    closing: bool = false,
+    pub closing: bool = false,
     /// Tells it from other windows, and whether it has the keyboard.
     pub id: u32 = 0,
     pub active: bool = false,
@@ -85,6 +85,9 @@ pub struct App {
     pub mounter: folio.mounter.Mounter = folio.mounter.Mounter.new(),
     pub notes: folio.notify.Desktop = folio.notify.Desktop.new(),
     pub plugins: Option<folio.plugins.Plugins> = .None,
+    pub service: Service = .None,
+    /// The file dialogs others wait for.
+    pub portal: folio.chooser.Portal = folio.chooser.Portal.new(),
 }
 
 pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, move places: folio.places.Places) -> App needs { folio.sys.Sys, std.sys.Env } {
@@ -110,23 +113,42 @@ pub fn App.clock(mut a: App) needs { folio.sys.Sys } {
 
 /// Opens a window that shows a folder, with a file in it selected if one is given. False without a
 /// compositor.
-pub fn App.open(mut a: App, path: str, token: str) -> bool needs { folio.sys.Sys } {
+pub fn App.open(mut a: App, path: str, token: str) -> bool needs { folio.sys.Sys } { a.open_as(Opening { path: path.clone(), token: token.clone() }) }
+/// What a window is opened for.
+struct Opening {
+    path: str = "",
+    /// Shows it in its folder, even if it is a folder itself.
+    within: bool = false,
+    token: str = "",
+    /// The window of another program that this one belongs to, and the request it answers if it is a
+    /// file dialog.
+    parent: str = "",
+    ask: folio.foot.Foot = folio.foot.none(),
+}
+fn App.open_as(mut a: App, move o: Opening) -> bool needs { folio.sys.Sys } {
     a.numbers += 1
-    let text = a.kit.theme.text
-    let wish = folio.wayland.Wish { number: a.numbers, title: "Files", app: "folio", least: ((720.0 * text).to_i32(), (460.0 * text).to_i32()), token: token.clone(), parent: "" }
+    let Opening { path, within, token, parent, ask } = move o
+    // A dialog has the size it has elsewhere, however large text is.
+    let dialog = ask.number != 0
+    let text = if dialog { 1.0 } else { a.kit.theme.text }
+    let wish = folio.wayland.Wish {
+        number: a.numbers, title: if ask.request.title.is_empty() { "Files" } else { ask.request.title.clone() }, app: if dialog { "folio-chooser" } else { "folio" },
+        least: ((720.0 * text).to_i32(), (460.0 * text).to_i32()), token, parent,
+    }
     let .Some(window) = folio.wayland.Window.open(a.session, wish) else { return false }
     let front = folio.front.Front.new(mut a.desk)
     front.halves[0].pane.mode = folio.pane.mode_named(a.desk.settings.get("General", "viewMode"))
     let zoom = std.num.parse_f64_bytes(a.desk.settings.get("General", "zoom", "1")) catch { _ => 1.0 }
     front.halves[0].pane.zoom = std.num.clamp(zoom, 0.75, 2.0)
-    a.show_in(mut front, path)
-    let (w, h): (i32, i32) = (1280, 800)
+    if dialog { a.dress(mut front, move ask) }
+    a.show_in(mut front, path, within)
+    let (w, h): (i32, i32) = if dialog { (875, 600) } else { (1280, 800) }
     a.wins.push(Win { window, front, wide: w, high: h, own: (w, h), id: a.numbers })
     a.rows = true
     true
 }
-priv fn App.show_in(mut a: App, mut f: folio.front.Front, path: str) needs { folio.sys.Sys } {
-    if path.is_empty() || folio.folder.is_view(path) || folio.sys.is_dir(path) {
+priv fn App.show_in(mut a: App, mut f: folio.front.Front, path: str, within: bool) needs { folio.sys.Sys } {
+    if path.is_empty() || folio.folder.is_view(path) || !within && folio.sys.is_dir(path) {
         let to = if path.is_empty() { a.desk.home.clone() } else { path.clone() }
         f.halves[0].pane.begin_at(to)
         f.halves[0].pane.navigate(mut a.desk, to)
@@ -333,6 +355,7 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
             }
         }
         a.settle(mut j)
+        a.settle_dialogs()
         if a.desk.wants.is_empty() { break }
         let wants = std.mem.replace(mut a.desk.wants, [])
         for w in move wants { a.grant(mut j, move w) }
@@ -369,7 +392,7 @@ priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
     folio.hand.moved_on(mut a.wins[i].front, h)
     a.wins[i].front.touch()
     if h == a.wins[i].front.active {
-        let title = a.desk.title(a.kit.words, path)
+        let title = if a.wins[i].front.ask.request.title.is_empty() { a.desk.title(a.kit.words, path) } else { a.wins[i].front.ask.request.title.clone() }
         if title != a.wins[i].title { a.wins[i].title = title.clone(); a.wins[i].window.title(title) }
     }
 }
@@ -380,7 +403,7 @@ priv fn App.grant(mut a: App, mut j: folio.jobs.Jobs, move w: folio.desk.Want) n
             .Ask(tag, ask) => { let ticket = j.ask(move ask); a.sent.push(Sent { ticket, column, tag }) },
             .Stop(tag) => for s in a.sent { if s.column == column && s.tag == tag { j.stop(s.ticket) } },
         },
-        .Window(path) => { let _ = a.open(path, "") },
+        .Window(path) => if a.service != .Chooser { let _ = a.open(path, "") },
         .Open(pane, path) => a.open_path(pane, path),
         .Do(pane, deed) => a.act(pane, move deed),
         // Only the window with the keyboard asks for these.
@@ -543,6 +566,8 @@ pub fn App.sweep(mut a: App) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
         if !a.wins[i].window.error.is_empty() { let _ = folio.sys.write_all(2, "folio: the compositor refused: ${a.wins[i].window.error}\n") }
         if a.wins.len() > 1 { if a.wins[i].window.keep_clipboard() is .Some(p) { a.legacy = .Some(p) } }
         a.wins[i].window.close(mut a.gpu)
+        // One that was closed without an answer takes its request back.
+        a.portal.cancel(mut a.bus, a.wins[i].front.ask.number, a.desk.now)
         for h in 0..a.wins[i].front.halves.len() { a.leave(a.wins[i].front.halves[h].pane.id); a.wins[i].front.halves[h].pane.close(mut a.desk) }
         let _ = a.wins.try_remove(i)
     }
