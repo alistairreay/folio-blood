@@ -4,7 +4,7 @@
 ///
 /// It goes through the same loop as everything else. Every view is scrolled down and up for that
 /// long, at a steady speed and then with flicks, first drawn in software, then by the graphics
-/// processor.
+/// processor. In touch mode, what slides over the files in a narrow window goes in and out, too.
 namespace folio.bench
 
 /// Interface pixels a second.
@@ -17,8 +17,17 @@ priv const PULL: f64 = 40.0
 priv const PATIENCE: i64 = 3000
 priv const WARM: u32 = 4
 
+/// How long the sidebar or the details take to one side, in ms: half as fast as they go by themselves.
+priv const SLIDES: f64 = 440.0
+
+@derive(Copy, Eq)
+enum Moves { Steady, Flicks, Sidebar, Details }
+fn Moves.name(m: Moves) -> str { match m { .Steady => "steady", .Flicks => "flicks", .Sidebar => "sidebar", .Details => "details" } }
+/// Whether this window has that.
+fn Moves.fits(m: Moves, f: folio.front.Front) -> bool { match m { .Sidebar => f.form == .Medium, .Details => f.form != .Wide, _ => true } }
+
 @derive(Copy)
-struct Run { hard: bool, mode: folio.pane.Mode, flicks: bool }
+struct Run { hard: bool, mode: folio.pane.Mode, moves: Moves }
 
 /// Everything that is counted, since the program began; times in microseconds.
 @derive(Copy)
@@ -51,7 +60,8 @@ pub fn new(seconds: i64, renderer: str) -> Bench {
     let b = Bench { each: seconds * 1000 }
     for hard in [false, true] {
         if renderer == (if hard { "software" } else { "gpu" }) { continue }
-        for mode in [folio.pane.Mode.Columns, folio.pane.Mode.List, folio.pane.Mode.Grid] { for flicks in [false, true] { b.runs.push(Run { hard, mode, flicks }) } }
+        for mode in [folio.pane.Mode.Columns, folio.pane.Mode.List, folio.pane.Mode.Grid] { for moves in [Moves.Steady, Moves.Flicks] { b.runs.push(Run { hard, mode, moves }) } }
+        for moves in [Moves.Sidebar, Moves.Details] { b.runs.push(Run { hard, mode: .Grid, moves }) }
     }
     b
 }
@@ -70,7 +80,10 @@ pub fn Bench.step(mut b: Bench, mut a: folio.app.App) -> bool needs { folio.sys.
     if !a.wins[0].shown { return false }
     let now = a.desk.now
     let r = b.runs[0]
-    if b.ready == 0 { return !b.prepare(mut a, r, now) }
+    if b.ready == 0 {
+        if !r.moves.fits(a.wins[0].front) { let _ = b.runs.try_remove(0); return b.runs.is_empty() }
+        return !b.prepare(mut a, r, now)
+    }
     let c = count(a)
     if b.began == 0 {
         let s = a.wins[0].front.halves[0].pane.here.scroll
@@ -94,20 +107,29 @@ pub fn Bench.step(mut b: Bench, mut a: folio.app.App) -> bool needs { folio.sys.
         }
         b.last = c
         b.last_at = now
-        if r.flicks { b.flick(mut a, now) }
-    } else if r.flicks && now - b.last_at > 50 && now - b.last_at <= PATIENCE {
+        if r.moves == .Flicks { b.flick(mut a, now) }
+    } else if r.moves == .Flicks && now - b.last_at > 50 && now - b.last_at <= PATIENCE {
         // Nothing moved, so there was no picture that asks for the next pull.
         b.flick(mut a, now)
     } else if now - b.last_at > PATIENCE { say("The compositor asks for no pictures. Is the screen on, and the window in sight?"); return true }
     if now - b.began >= b.each {
         b.report(a, r)
+        a.wins[0].front.drawer.away()
+        a.wins[0].front.sheet.away()
         let _ = b.runs.try_remove(0)
         b.ready = 0
         b.began = 0
         return b.runs.is_empty()
     }
     a.wins[0].dirty = true
-    if !r.flicks {
+    if r.moves == .Sidebar || r.moves == .Details {
+        // In and out, as a finger would pull it.
+        let on = std.num.max(a.wins[0].window.seen_at() - b.began.to_f64(), 0.0) / SLIDES
+        let turns = on.floor()
+        let at = if turns.to_u64() % 2 == 0 { on - turns } else { 1.0 - on + turns }
+        if r.moves == .Sidebar { a.wins[0].front.drawer.open = true; a.wins[0].front.drawer.pull(at) }
+        else { a.wins[0].front.sheet.open = true; a.wins[0].front.sheet.pull(at) }
+    } else if r.moves == .Steady {
         // Down for one half of the time and up for the other, sooner where the folder ends sooner.
         let seen = a.wins[0].window.seen_at() - b.began.to_f64()
         let most = std.num.min(a.wins[0].front.halves[0].pane.here.scroll.most, SPEED * b.each.to_f64() / 2000.0)
@@ -130,6 +152,7 @@ priv fn Bench.prepare(mut b: Bench, mut a: folio.app.App, r: Run, now: i64) -> b
     }
     a.wins[0].front.halves[0].pane.set_mode(mut a.desk, r.mode)
     a.wins[0].front.halves[0].pane.here.scroll.jump(0.0)
+    if r.moves == .Details { a.wins[0].front.halves[0].pane.here.folder.select_only(0) }
     a.wins[0].front.touch()
     a.wins[0].dirty = true
     b.first = count(a)
@@ -171,7 +194,7 @@ priv fn Bench.report(mut b: Bench, a: folio.app.App, r: Run) needs { folio.sys.S
     for c in costs { sum += c }
     let last = costs.len() - 1
     row([
-        if a.wins[0].window.is_hard() { "gpu" } else { "software" }, r.mode.name(), if r.flicks { "flicks" } else { "steady" }, "$n", "${to.missed - from.missed}",
+        if a.wins[0].window.is_hard() { "gpu" } else { "software" }, r.mode.name(), r.moves.name(), "$n", "${to.missed - from.missed}",
         tenths(sum, 1000 * costs.len()), tenths(costs[last * 95 / 100], 1000), tenths(costs[last], 1000), tenths(to.all - from.all, 1000 * n),
         tenths(to.draws - from.draws, n), tenths(to.sent - from.sent, 1024 * n), tenths(b.most_sent, 1024),
         tenths(to.painted - from.painted, 1000 * n), tenths(b.most_painted, 1000), tenths(to.moved - from.moved, 1000 * n), tenths(peak(), 1024),
@@ -184,9 +207,9 @@ priv fn heading(a: folio.app.App, seconds: i64) needs { folio.sys.Sys } {
     say("folio ${folio.VERSION}: ${s.w} by ${s.h} pixels, scale ${s.scale}, ${a.wins[0].front.halves[0].pane.here.folder.count()} files, $seconds s for each line")
     say("cpu: the processor's ms for a frame, on average, for all but 5 of 100, at most, and with all threads.")
     say("draws: calls to draw. sent: KB for the graphics processor, on average and at most. painted, moved: 1000 pixels in software.")
-    row(["renderer", "view", "scroll", "frames", "missed", "cpu", "95%", "worst", "threads", "draws", "sent", "most", "painted", "most", "moved", "peak MB"])
+    row(["renderer", "view", "moves", "frames", "missed", "cpu", "95%", "worst", "threads", "draws", "sent", "most", "painted", "most", "moved", "peak MB"])
 }
-priv const WIDTHS: [u64; 16] = [8, 7, 6, 6, 6, 6, 6, 6, 7, 6, 7, 7, 7, 7, 7, 7]
+priv const WIDTHS: [u64; 16] = [8, 7, 7, 6, 6, 6, 6, 6, 7, 6, 7, 7, 7, 7, 7, 7]
 /// The first few are words and begin at the left; numbers end at the right.
 priv fn row(cells: Vec<str>) needs { folio.sys.Sys } {
     let line = ""
