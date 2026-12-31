@@ -1,13 +1,15 @@
 /// Buttons, fields and the like, as they look everywhere in Folio.
 namespace folio.controls
 
-/// How a control stands: under the pointer, on, or not to be used.
+/// How a control stands: under the pointer, on, or not to be used; and the color it lies on, when that
+/// isn't the window's own.
 @derive(Copy)
-pub struct State { pub hover: bool = false, pub on: bool = false, pub off: bool = false, pub quiet: bool = false, pub keyed: bool = false }
+pub struct State { pub hover: bool = false, pub on: bool = false, pub off: bool = false, pub quiet: bool = false, pub keyed: bool = false, pub under: u32 = 0 }
 
 pub fn icon_button(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, icon: folio.icon.Icon, size: f64, s: State) {
     let t = k.theme.clone()
-    let ground = if s.on { folio.theme.over(t.ground, t.accent, 0.16) } else if s.hover && !s.off { folio.theme.over(t.ground, t.ink, 0.08) } else { 0 }
+    let under = if s.under == 0 { t.ground } else { s.under }
+    let ground = if s.on { folio.theme.over(under, t.accent, 0.16) } else if s.hover && !s.off { folio.theme.over(under, t.ink, 0.08) } else { 0 }
     if ground != 0 { l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * l.scale, ground) }
     let color = if s.off { folio.theme.over(t.ground, t.ink, 0.35) } else if s.on { t.bright } else if s.quiet && !s.hover { folio.theme.over(t.ground, t.second, 0.6) } else { t.ink }
     k.icon(mut l, icon, b, k.at(size), color)

@@ -882,6 +882,9 @@ priv fn Popup.draw_menu(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
     p.menu = .Some(m)
 }
 
+/// How far a tip stays from what it is about, and from the window's edges.
+priv const TIP_GAP: f64 = 24.0
+priv const TIP_EDGE: f64 = 12.0
 /// A word above what it is about, or below if there is no room.
 priv fn draw_tip(mut l: folio.scene.Layer, mut k: folio.kit.Kit, text: str, at: folio.scene.Box, whole: folio.scene.Box, scale: f64) needs { folio.sys.Sys } {
     let t = k.theme.clone()
@@ -890,8 +893,8 @@ priv fn draw_tip(mut l: folio.scene.Layer, mut k: folio.kit.Kit, text: str, at: 
     let w = std.num.min(k.ink.width(text, st).ceil(), most)
     let h = k.ink.paragraph_height(w + 1.0, text, st)
     let (bw, bh) = (w + 22.0, h + 14.0)
-    let x = std.num.clamp(at.x + (at.w - bw) / 2.0, 8.0, std.num.max(whole.w - bw - 8.0, 8.0)).floor()
-    let y = if at.y - bh - 3.0 >= 0.0 { at.y - bh - 3.0 } else { std.num.min(at.y + at.h + 3.0, whole.h - bh) }
+    let x = std.num.clamp(at.x + (at.w - bw) / 2.0, TIP_EDGE, std.num.max(whole.w - bw - TIP_EDGE, TIP_EDGE)).floor()
+    let y = if at.y - bh - TIP_GAP >= TIP_EDGE { at.y - bh - TIP_GAP } else { std.num.min(at.y + at.h + TIP_GAP, whole.h - bh - TIP_EDGE) }
     let b = folio.scene.box(x, y.floor(), bw, bh)
     l.begin(scale)
     l.ground = 0

@@ -472,7 +472,8 @@ priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk,
     let working = !text.is_empty() && !f.halves[i].busy.text.is_empty() && text == f.halves[i].busy.text
     if !text.is_empty() {
         let own = folio.scene.box(b.x, y, b.w, k.at(40.0))
-        f.scene.layers[n].fill(f.scene.layers[n].area(own), folio.theme.over(t.ground, if wrong { t.red } else { t.accent }, if wrong { 0.14 } else { 0.10 }))
+        let ground = folio.theme.over(t.ground, if wrong { t.red } else { t.accent }, if wrong { 0.14 } else { 0.10 })
+        f.scene.layers[n].fill(f.scene.layers[n].area(own), ground)
         let foot = if working { std.num.max(3.0, k.at(3.0)) } else { 0.0 }
         let p = std.num.clamp(f.halves[i].busy.progress, 0.0, 1.0)
         if working {
@@ -501,7 +502,7 @@ priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk,
         } else if !f.halves[i].pane.message.is_empty() {
             let size = k.at(36.0)
             let button = k.side(folio.scene.box(right - size, own.y + ((mid - size) / 2.0).floor(), size, size), own)
-            folio.controls.icon_button(mut f.scene.layers[n], mut k, button, .Close, 18.0, folio.controls.State { hover: over.0 == DISMISS })
+            folio.controls.icon_button(mut f.scene.layers[n], mut k, button, .Close, 18.0, folio.controls.State { hover: over.0 == DISMISS, under: ground })
             f.scene.layers[n].hit(f.scene.layers[n].area(button), DISMISS)
             right -= size + 5.0
         }
@@ -517,10 +518,11 @@ priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk,
         for q in 0..shown {
             if (q + 1).to_f64() * row > most { break }
             let own = folio.scene.box(b.x, y, b.w, row)
-            f.scene.layers[n].fill(f.scene.layers[n].area(own), folio.theme.over(t.ground, t.accent, 0.05))
+            let ground = folio.theme.over(t.ground, t.accent, 0.05)
+            f.scene.layers[n].fill(f.scene.layers[n].area(own), ground)
             let size = k.at(28.0)
             let button = k.side(folio.scene.box(own.x + own.w - 12.0 - size, own.y + ((row - size) / 2.0).floor(), size, size), own)
-            folio.controls.icon_button(mut f.scene.layers[n], mut k, button, .Close, 14.0, folio.controls.State { hover: over == (DEQUEUE, q.to_u32()) })
+            folio.controls.icon_button(mut f.scene.layers[n], mut k, button, .Close, 14.0, folio.controls.State { hover: over == (DEQUEUE, q.to_u32()), under: ground })
             f.scene.layers[n].hit(f.scene.layers[n].area(button), DEQUEUE, q.to_u32())
             let said = k.words.say(folio.words.said("Next: %1", [f.halves[i].busy.queue[q].clone()]))
             let _ = k.ink.label(mut f.scene.layers[n], k.side(folio.scene.box(own.x + 24.0, own.y, own.w - 24.0 - 12.0 - size - 5.0, row), own), said, k.style(13.0, t.second), k.near())
