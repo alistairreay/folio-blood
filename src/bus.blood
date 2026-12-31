@@ -56,6 +56,7 @@ priv const BYTES: u64 = 4096
 pub struct Body { priv b: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 pub fn Body.new() -> Body { Body {} }
+pub fn Body.bytes(o: Body) -> Vec<u8> { o.b.view_of().to_vec() }
 pub fn Body.align(mut o: Body, to: u64) { while o.b.len() % to != 0 { o.b.push_byte(0) } }
 pub fn Body.number(mut o: Body, v: u32) { o.align(4); o.b.push_u32_le(v) }
 pub fn Body.int(mut o: Body, v: i32) { o.number((v.to_i64() & 0xffff_ffff).to_u32()) }

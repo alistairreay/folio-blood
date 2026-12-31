@@ -5,11 +5,16 @@
 namespace folio.words
 
 /// A sentence that is not yet put into a language: what works off the window's thread says, for
-/// example. `%1` to `%9` in `key` stand for `args`; `%Ln` for `count`, `%L1` for a number.
-pub struct Said { pub key: str, pub args: Vec<str> = [], pub count: i64 = -1 }
+/// example. `%1` to `%9` in `key` stand for `args`, and after those for what `parts` say; `%Ln` for
+/// `count`, `%L1` for a number.
+pub struct Said { pub key: str, pub args: Vec<str> = [], pub count: i64 = -1, pub parts: Vec<Said> = [] }
 pub fn said(key: str, move args: Vec<str> = []) -> Said { Said { key: key.clone(), args } }
 /// Nothing to say.
 pub fn nothing() -> Said { Said { key: "" } }
+/// What another program or the system says, as it stands.
+pub fn verbatim(text: str) -> Said { said("%1", [text.clone()]) }
+/// The same with another sentence in it, such as why something failed.
+pub fn Said.because(move s: Said, move why: Said) -> Said { s.parts.push(move why); s }
 pub fn Said.is_empty(s: Said) -> bool { s.key.is_empty() }
 
 struct Entry { text: str = "", forms: Vec<(str, str)> = [], regional: bool = false }
@@ -211,7 +216,9 @@ pub fn Words.fill(w: Words, text: str, args: [str]) -> str {
 
 pub fn Words.say(w: Words, s: Said) -> str {
     if s.key.is_empty() { return "" }
-    w.fill(if s.count >= 0 { w.many(s.key, s.count) } else { w.tr(s.key) }, s.args)
+    let args = s.args.clone()
+    for p in s.parts { args.push(w.say(p)) }
+    w.fill(if s.count >= 0 { w.many(s.key, s.count) } else { w.tr(s.key) }, args)
 }
 
 // ---- numbers and dates
