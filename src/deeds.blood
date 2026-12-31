@@ -254,9 +254,17 @@ fn App.show_cut(mut a: App) {
     let cut: Vec<str> = if a.clip.cut { a.clip.paths.map { p => folio.text.clean(p) } } else { [] }
     for i in 0..a.wins.len() { if a.wins[i].front.cut != cut { a.wins[i].front.cut = cut.clone(); a.wins[i].front.renew(); a.wins[i].dirty = true } }
 }
+/// Offers what a closed window had on the clipboard, unless something else is on it by now.
+fn App.inherit(mut a: App, i: u64) {
+    let .Some(p) = std.mem.take(mut a.legacy) else { return }
+    if a.wins[i].window.owns_clipboard() || a.wins[i].window.has_clipboard() { return }
+    a.wins[i].window.put_on_clipboard(move p)
+    a.clip.window = a.wins[i].id
+}
 /// Something else is on the clipboard, as one of the windows was told.
 fn App.clipboard(mut a: App, i: u64) needs { folio.sys.Sys } {
     for w in a.wins { if w.window.owns_clipboard() && w.id == a.clip.window { return } }
+    if a.legacy.is_some() { if !a.wins[i].window.has_clipboard() { return }; a.legacy = .None }
     a.clip = Clip {}
     a.show_cut()
     // Whether another program cut files is only said in this form.
@@ -394,10 +402,20 @@ fn App.answer(mut a: App, i: u64, pane: u64, id: u32) needs { folio.sys.Sys, std
 
 // ---- what comes of it
 
+/// Goes where the pane used last is, so that what is started from here begins there.
+fn App.stay_near(mut a: App) needs { folio.sys.Sys } {
+    let .Some((i, h)) = a.current() else { return }
+    let path = a.wins[i].front.halves[h].pane.path()
+    // A machine far away would hold up everything that looks at the working directory.
+    if path == a.place || folio.folder.is_view(path) || path.starts_with("${folio.mounter.root()}/") { return }
+    a.place = path.clone()
+    folio.sys.go(path)
+}
 /// Hands on what the parts want of each other, until none wants anything.
 pub fn App.settle(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.sys.Env, std.sys.Threads } {
     for i in 0..a.wins.len() { a.answers(i) }
     a.tidings()
+    a.stay_near()
     a.servers()
     a.programs()
     let asks = std.mem.replace(mut a.drives.wanted, [])
@@ -455,6 +473,7 @@ fn App.tidings(mut a: App) needs { folio.sys.Sys, std.sys.Env } {
         match t {
             .Changed => a.rows = true,
             .Leave(root) => {
+                if folio.text.inside(folio.sys.here(), root) { a.place = a.desk.home.clone(); folio.sys.go(a.place) }
                 for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() {
                     if folio.text.inside(a.wins[i].front.halves[h].pane.path(), root) { let id = a.wins[i].front.halves[h].pane.id; a.go(id, a.desk.home.clone()) }
                 } }

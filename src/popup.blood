@@ -432,6 +432,15 @@ pub fn Popup.compose(mut p: Popup, text: str, pending: str, before: u64, after: 
     typing
 }
 /// Whether text is typed into it.
+/// Where text is typed, in the window.
+pub fn Popup.caret(p: Popup, s: folio.scene.Scene, first: u64) -> Option<folio.scene.Box> {
+    if p.menu.is_some() { return .None }
+    let .Some(d) = p.dialog else { return .None }
+    let .Input(i) = d.focus else { return .None }
+    let b = d.inputs[i].field.caret
+    let at = s.layers[first + INNER].at
+    .Some(folio.scene.box(b.x + at.x.to_f64() / s.scale, b.y + at.y.to_f64() / s.scale, b.w, b.h))
+}
 pub fn Popup.is_typing(p: Popup) -> bool { if p.menu.is_some() { return false }; if p.dialog is .Some(d) { return d.focus is .Input(_) }; false }
 
 // ---- the pointer

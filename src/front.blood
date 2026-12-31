@@ -241,6 +241,11 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
 pub fn Front.top_motion(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box) needs { folio.sys.Sys } { f.pop_x = x; f.pop.motion(f.scene, TOP, mut k, x, y, whole) }
 pub fn Front.top_press(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box, now: i64, shift: bool) -> bool needs { folio.sys.Sys } { f.keyboard = false; f.pop_x = x; f.pop.press(f.scene, TOP, mut k, x, y, whole, now, shift) }
 pub fn Front.top_release(mut f: Front, x: f64, y: f64) { f.pop.release(f.scene, TOP, x, y) }
+/// Where text is typed, if a field takes any.
+pub fn Front.caret(f: Front) -> Option<folio.scene.Box> {
+    if f.pop.is_open() { return f.pop.caret(f.scene, TOP) }
+    match f.halves[f.active].bar.on { .Path => .Some(f.halves[f.active].bar.path.caret), .Search => .Some(f.halves[f.active].bar.search.caret), .Nothing => .None }
+}
 /// Where a dialog lists the filesystems.
 pub fn Front.system_spot(f: Front) -> (f64, f64) { f.pop.system_spot(f.scene, TOP) }
 /// Puts a second pane beside the first, that shows files the same way.
