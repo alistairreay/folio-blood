@@ -798,7 +798,12 @@ pub fn Ink.paragraph(mut c: Ink, mut l: folio.scene.Layer, x: f64, y: f64, w: f6
     let back = way == "<"
     for i in 0..n {
         let top = y + step * i.to_f64()
-        let line = if i + 1 == n && lines.len() > n { c.fit(s[lines[i].0..s.len()].clone(), st, w) } else { s[lines[i].0..lines[i].1].clone() }
+        let line = s[lines[i].0..lines[i].1].clone()
+        if i + 1 == n && lines.len() > n {
+            // What follows on a line of its own is told by the mark alone.
+            let end = std.bytes.find_byte(s, lines[i].1, lines[i + 1].0, '\n')
+            line = if end < lines[i + 1].0 { c.fit("$line…", st, w) } else { c.fit(s[lines[i].0..std.bytes.find_byte(s, lines[i].1, s.len(), '\n')].clone(), st, w) }
+        }
         let left = if back { x + w - c.width(line, st) } else { x }
         let _ = c.text(mut l, left, top, line, st, way)
     }

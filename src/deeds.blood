@@ -171,7 +171,8 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         .Extract(paths) => a.works[w].ops.extract(mut a.history, paths),
         .Executable(paths, on) => a.works[w].ops.set_executable(a.history, paths, on),
         .Terminal(folder) => { let why = folio.apps.open_terminal(folder); if !why.is_empty() { a.say(pane, why) } },
-        .Preview(_) | .Follow(_) => {},
+        .Preview(_) => a.previews.toggle(a.wins[i].front.halves[h].pane),
+        .ProgramsMenu => { let b = a.wins[i].front.programs_spot(); let all = a.programs_menu(i, h); a.show_menu(i, pane, move all, if a.kit.words.mirrored { b.x + b.w } else { b.x }, b.y + b.h + 4.0, false); a.wins[i].front.pop.from = b },
         .Mount(url) => a.connect(pane, url, folio.mounter.label(url), false),
         .Go(path) => a.go(pane, path),
         .Pin(path) => { if a.places.is_pinned(path) { a.places.unpin(path) } else { a.places.pin(path) }; a.complain(pane) },
@@ -235,6 +236,7 @@ fn App.complain(mut a: App, pane: u64) { for f in std.mem.replace(mut a.places.f
 /// A pane is gone. Nobody is left to answer what it asked; what it does goes on.
 pub fn App.leave(mut a: App, pane: u64) needs { folio.sys.Sys } {
     if a.mounter.is_busy(pane) { a.mounter.cancel(mut a.bus, pane) }
+    a.previews.close(pane)
     for i in 0..a.works.len() { if a.works[i].pane == pane { a.works[i].closed = true; a.works[i].ops.close(mut a.history) } }
 }
 
@@ -301,6 +303,7 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
         .Do(deed) => a.act(pane, move deed),
         .Open(path) => a.open_path(pane, path),
         .OpenWith { path, app } => { a.know(); let why = a.apps.open_with(path, app); a.opened(pane, path, why) },
+        .Prefer { path, app } => a.prefer(pane, path, app),
         .OpenOther { path, mime } => a.ask(i, pane, a.ask_program(h, path, mime)),
         .Burn { path, identity, name } => {
             let words = a.kit.words.fill(a.kit.tr("Burning %1 erases everything on %2. This can't be undone."), [folio.text.name_of(path), name])
@@ -438,7 +441,7 @@ fn App.event_of(mut a: App, n: u64, e: folio.ops.Event) needs { folio.sys.Sys } 
             a.wins[i].dirty = true
         },
         .Renamed { from, to } => a.places.renamed(from, to),
-        .Modes { .. } => {},
+        .Modes { paths } => a.look_again(paths),
         .LetGo { paths } => {
             if !a.clip.cut || a.clip.paths != paths { return }
             for i in 0..a.wins.len() { if a.wins[i].id == a.clip.window { a.wins[i].window.clear_clipboard() } }
@@ -520,7 +523,9 @@ fn App.programs(mut a: App) needs { folio.sys.Sys } {
         for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() { a.wins[i].front.halves[h].pane.relist(a.desk) }; a.wins[i].dirty = true }
     }
     let finished = std.mem.replace(mut p.finished, [])
+    let described = std.mem.replace(mut p.described, false)
     a.plugins = .Some(p)
+    if described { for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() { a.hear_plugins(i, h) }; a.wins[i].dirty = true } }
     for (number, o) in finished {
         for n in 0..a.works.len() {
             let at: u64 = 0
