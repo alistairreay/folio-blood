@@ -70,7 +70,7 @@ priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, 
         layers[l].at = folio.scene.Spot { x: layers[at].at.x, y: top + layers[at].px(c.blocks[n].from.to_f64() * high) }
         layers[l].tall = layers[at].px(c.blocks[n].end.to_f64() * high) - layers[at].px(c.blocks[n].from.to_f64() * high)
     }
-    slider(mut layers[at + SLIDER], mut k, (c.scroll.at, c.scroll.most), c.box, false, look.bar, mut c.bar_drawn, area, scale)
+    folio.rows.slider(mut layers[at + SLIDER], mut k, (c.scroll.at, c.scroll.most), c.box, false, look.bar, mut c.bar_drawn, area, scale)
 }
 
 /// The rows `from` to `end` of a list, or lines of tiles, unless they are there already. Answers
@@ -108,25 +108,4 @@ priv fn ground(mut l: folio.scene.Layer, k: folio.kit.Kit, b: folio.scene.Box, l
         l.fill(folio.scene.Area { x0: x, y0: 0, x1: x + l.hair(), y1: l.px(b.h) }, folio.theme.over(k.theme.ground, k.theme.ink, 0.1))
     }
     l.end()
-}
-
-/// A scroll bar is drawn once and then only moved. `at` says how far of how much `b` is scrolled.
-priv fn slider(mut l: folio.scene.Layer, mut k: folio.kit.Kit, at: (f64, f64), b: folio.scene.Box, across: bool, bar: folio.rows.Bar, mut drawn: i32, area: folio.scene.Area, scale: f64) {
-    let room = if across { b.w } else { b.h }
-    let long = folio.rows.bar_height(room, at.1)
-    if long == 0.0 || bar == .Hidden { l.shown = false; return }
-    let state = (long * scale).to_i32() * 2 + (if bar == .Held { 1 } else { 0 })
-    if drawn != state || !l.shown || l.scale != scale {
-        drawn = state
-        l.begin(scale)
-        l.ground = 0
-        folio.rows.draw_bar(mut l, mut k, long, across, bar == .Held)
-    }
-    let along = 2.0 + (room - 4.0 - long) * at.0 / at.1
-    let own = if across { folio.scene.box(if k.words.mirrored { b.right() - along - long } else { b.x + along }, b.bottom() - 8.0, long, 8.0) }
-        else { folio.scene.box(if k.words.mirrored { b.x } else { b.right() - 8.0 }, b.y + along, 8.0, long) }
-    let spot = folio.scene.Spot { x: l.px(own.x), y: l.px(own.y) }
-    l.at = spot
-    l.tall = l.px(own.h) + 1
-    l.box = folio.scene.Area { x0: spot.x, y0: spot.y, x1: spot.x + l.px(own.w) + (if across { 1 } else { 0 }), y1: spot.y + l.px(own.h) + (if across { 0 } else { 1 }) }.and(area)
 }

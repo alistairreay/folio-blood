@@ -434,7 +434,7 @@ priv fn Front.draw_below(mut f: Front, mut k: folio.kit.Kit, i: u64, scale: f64)
     let s = f.halves[i].pane.across
     let bar = f.bar(.Below(i), s)
     let at = (s.at, s.most)
-    slider(mut f.scene.layers[n], mut k, at, view, true, bar, mut f.halves[i].pane.across_drawn, area, scale)
+    folio.rows.slider(mut f.scene.layers[n], mut k, at, view, true, bar, mut f.halves[i].pane.across_drawn, area, scale)
 }
 
 /// What the lists of a half have in common.
