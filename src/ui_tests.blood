@@ -145,6 +145,7 @@ fn Win.keys(mut w: Win, keys: str) needs { folio.sys.Sys } {
         }
         if s.ctrl || s.other { s.text = 0 }
         folio.hand.key(mut w.front, mut w.hand, mut w.desk, s, false)
+        if s.ctrl { for i in 0..w.front.halves.len() { let _ = w.front.halves[i].pane.resort(mut w.desk) } }
         w.settle()
     }
 }
@@ -197,6 +198,17 @@ priv fn rows(f: folio.folder.Folder) -> str {
 fn Win.at_row(w: Win, which: folio.front.Which, row: u64, x: f64 = 100.0) -> (f64, f64) {
     let c = w.front.column(w.front.active, which)
     (c.box.x + x, c.box.y + (row.to_f64() + 0.5) * w.pane().grid.high - c.scroll.at)
+}
+/// The middle of a button, or of a row of the sidebar.
+fn Win.on(w: Win, what: folio.front.Over) -> (f64, f64) { let b = w.front.box_of(what); (b.x + b.w / 2.0, b.y + b.h / 2.0) }
+/// The names of the sidebar's rows that are lit, and `|` before the cursor.
+fn Win.side(mut w: Win, names: str) {
+    w.front.side.rows = []
+    for n in std.text.split(names, " ") {
+        let path = if n.starts_with("/") { n.clone() } else { "${w.at}/$n" }
+        w.front.side.rows.push(folio.side.Row { sort: if n.starts_with("/") { .Drive } else { .Pin }, title: "Pinned", name: n.clone(), path })
+    }
+    w.front.touch()
 }
 fn Win.file(w: Win, name: str) -> (f64, f64) { w.at_row(.Here, w.folder().row_named(name).to_u64()) }
 
@@ -608,6 +620,134 @@ test "a search waits for the last letter" {
         assert w.seen() == "|in/ab*" && w.front.halves[0].bar.on == .Nothing
         w.keys("Return")
         assert w.opened.len() == 1
+        w.gone()
+    }
+}
+
+// ---- the sidebar and the bar
+
+test "a click in the sidebar leaves the keyboard where it is, a key takes it to the files" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["one/two/x", "three/y"]), .List, "one/two")
+        w.side("one three one/two /")
+        w.settle()
+        assert w.front.side.active(w.pane().path()) == 2
+        w.keys("Tab")
+        assert w.front.focus == .Side && w.front.side.cursor == 2
+        w.click(w.on(.Side(folio.side.ROW, 1)))
+        assert w.here() == "three" && w.front.focus == .Side && w.front.side.cursor == 2
+        w.keys("Up Up Up")
+        assert w.front.side.cursor == 0
+        w.keys("Return")
+        assert w.here() == "one" && w.front.focus == .Files
+        w.click(w.on(.Side(folio.side.ROW, 1)))
+        assert w.here() == "three" && w.front.focus == .Files
+        // Where nothing is lit it begins at the top; a drive holds everything, and is never lit for that.
+        w.click(w.on(.Side(folio.side.HOME, 0)))
+        assert w.here() == "~"
+        w.keys("Shift+Tab")
+        assert w.front.focus == .Side && w.front.side.cursor == 0
+        w.keys("Down Down Down Down Right")
+        assert w.pane().path() == "/" && w.front.focus == .Files
+        // Only rows with a menu have one.
+        w.keys("Tab Menu")
+        assert w.deeds.len() == 1 && w.deeds[0] is .SideMenu { .. }
+        w.front.side.rows[3].sort = .Plugin
+        w.keys("Down Down Down Shift+F10")
+        assert w.deeds.len() == 1 && w.front.focus == .Side
+        w.keys("Escape")
+        assert w.front.focus == .Files
+        w.gone()
+    }
+}
+test "the crumbs go up, the last one takes a path" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["one/two/x"]), .List, "one/two")
+        w.click(w.on(.Bar(0, folio.bar.CRUMB, 1)))
+        assert w.here() == "one" && w.seen() == "|two*"
+        w.click(w.on(.Bar(0, folio.bar.BACK, 0)))
+        assert w.here() == "one/two"
+        w.click(w.on(.Bar(0, folio.bar.FORWARD, 0)))
+        assert w.here() == "one"
+        // There is nothing further, and the button says so by doing nothing.
+        w.keys("Ctrl+l")
+        w.click(w.on(.Bar(0, folio.bar.FORWARD, 0)))
+        assert w.here() == "one" && w.front.halves[0].bar.on == .Path
+        w.keys("Escape")
+        w.click(w.on(.Bar(0, folio.bar.CRUMB, 1)))
+        assert w.front.halves[0].bar.on == .Path && w.front.halves[0].bar.path.text == "~/one/"
+        w.gone()
+    }
+}
+
+// ---- how large things are, and in what order
+
+test "files grow and shrink in steps" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a", "b"]), .List)
+        let high: Vec<f64> = []
+        for key in ["Ctrl+-", "Ctrl+-", "Ctrl+=", "Ctrl++", "Ctrl+=", "Ctrl+=", "Ctrl+=", "Ctrl+0"] { w.keys(if key == "Ctrl++" { "Ctrl+=" } else { key }); high.push(w.pane().grid.high) }
+        assert high == [24.0, 24.0, 32.0, 40.0, 48.0, 64.0, 64.0, 32.0]
+        w.gone()
+    }
+}
+test "Ctrl+S goes through the orders and says which" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["b.txt", "a.zip", "dir/x"]), .List)
+        let said: Vec<str> = []
+        for key in ["Ctrl+s", "Ctrl+s", "Ctrl+s", "Ctrl+s", "Ctrl+s", "Ctrl+Shift+s"] {
+            w.keys(key)
+            if w.front.halves[0].said is .Some((_, words)) { said.push(words.key.clone()) }
+        }
+        assert said == ["Sorted by kind", "Newest first", "Oldest first", "Biggest first", "Sorted by name", "Biggest first"]
+        w.keys("Ctrl+s")
+        assert w.seen() == "|a.zip* b.txt dir"
+        w.keys("Ctrl+Alt+s")
+        assert w.seen() == "dir |a.zip* b.txt"
+        // The order is the folder's own, and of those in it that have none.
+        w.keys("Ctrl+s Home Return")
+        assert w.folder().sort == .Kind
+        w.keys("Ctrl+s Backspace")
+        assert w.folder().sort == .Kind
+        w.gone()
+    }
+}
+
+// ---- two panes
+
+test "each half has keys, history and size of its own" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["one/x", "two/y"]), .List, "one")
+        w.keys("Ctrl+h Ctrl+=")
+        w.front.split(mut w.desk)
+        w.front.active = 1
+        folio.hand.go(mut w.front, mut w.desk, "${w.at}/two")
+        w.settle()
+        // What is seen of a folder is as in the first one, but not what is hidden.
+        assert w.pane().zoom == 1.25 && w.pane().mode == .List && !w.folder().hidden
+        assert w.front.halves[0].pane.here.folder.hidden
+        // The wheel zooms what is under the pointer, and the thumb goes back there.
+        let first = w.front.halves[0].pane.view
+        w.moves(first.x + 50.0, first.y + 50.0)
+        w.hand.ctrl = true
+        folio.hand.scroll(mut w.front, mut w.hand, mut w.desk, 0.0, 0.0, 0, -240, false, 0, 0.0)
+        w.hand.ctrl = false
+        w.settle()
+        assert w.front.halves[0].pane.zoom == 2.0 && w.front.halves[1].pane.zoom == 1.25 && w.front.active == 1
+        w.front.halves[0].pane.up(mut w.desk)
+        w.settle()
+        folio.hand.thumb(mut w.front, mut w.hand, mut w.desk, first.x + 50.0, first.y + 50.0, true)
+        w.settle()
+        assert w.front.halves[0].pane.path() == "${w.at}/one" && w.here() == "two" && w.front.active == 1
+        // Tab goes round, and a crumb of the other half leaves the keyboard here.
+        w.keys("Tab")
+        assert w.front.focus == .Side
+        w.keys("Tab")
+        assert w.front.focus == .Files && w.front.active == 0
+        w.click(w.on(.Bar(1, folio.bar.CRUMB, 0)))
+        assert w.front.halves[1].pane.path() == w.at && w.front.active == 0
+        w.keys("Ctrl+w")
+        assert w.deeds.len() == 1 && w.deeds[0] is .Unsplit
         w.gone()
     }
 }

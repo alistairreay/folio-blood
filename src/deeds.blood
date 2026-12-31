@@ -350,7 +350,7 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
         },
         .Plugin { plugin, action, paths, target } => if std.mem.take(mut a.plugins) is .Some(p) { let p = p; let run = p.act(plugin, action, paths, target); a.plugins = .Some(p); a.started(pane, run) },
         .Hidden => { let on = !a.wins[i].front.halves[h].pane.here.folder.hidden; a.wins[i].front.halves[h].pane.set_hidden(mut a.desk, on) },
-        .Sort(sort) => a.wins[i].front.halves[h].pane.set_sort(mut a.desk, sort),
+        .Sort(sort) => { a.wins[i].front.halves[h].pane.set_sort(mut a.desk, sort); a.same_order() },
         .FoldersFirst => {
             let on = !a.desk.settings.folders_first()
             a.desk.settings.set("General", "foldersFirst", if on { "true" } else { "false" })
