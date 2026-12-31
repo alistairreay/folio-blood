@@ -40,6 +40,9 @@ pub struct Entry {
     pub below: Vec<Entry> = [],
     /// What it is while Shift is held.
     pub shifted: Vec<Entry> = [],
+    /// Buttons beside one another in place of an entry, each with a glyph over its text.
+    pub row: Vec<Entry> = [],
+    pub icon: folio.icon.Icon = .More,
 }
 pub fn entry(text: str, keys: str, move pick: Choice) -> Entry { Entry { text: text.clone(), keys: keys.clone(), pick } }
 pub fn line() -> Entry { Entry { line: true } }
@@ -55,6 +58,8 @@ pub struct Menu {
     still: Option<(f64, f64)> = .None,
     /// When the menu below the entry under the pointer opens, or 0.
     opens: i64 = 0,
+    /// How far a finger has moved over the last one. Once that is far enough, it pulls it.
+    pulled: f64 = 0.0,
 }
 /// How long the pointer rests on an entry until the menu below it opens.
 priv const RESTS: i64 = 225
@@ -179,6 +184,7 @@ const ROW: u32 = 6
 const SYSTEM: u32 = 7
 const ENTRY: u32 = 8
 const HANDLE: u32 = 9
+const QUICK: u32 = 10
 
 /// Whether the keyboard and the pointer are its own.
 pub fn Popup.is_open(p: Popup) -> bool { p.menu.is_some() || p.dialog.is_some() || p.help }
@@ -195,7 +201,7 @@ pub fn Popup.show_help(mut p: Popup) { p.help = true; p.help_scroll = folio.scro
 priv const EDGE: f64 = 4.0
 /// "Ctrl+C" with room around the plus.
 priv fn keys_of(keys: str) -> str { if keys.ends_with("+") { keys.clone() } else { std.text.replace(keys, "+", " + ") } }
-priv fn high_of(k: folio.kit.Kit, e: Entry) -> f64 needs { folio.sys.Sys } { if e.line { 9.0 } else { std.num.max(std.num.max(32.0, k.at(28.0)), k.ink.line_height(k.style(13.0, 0).size) + 8.0) } }
+priv fn high_of(k: folio.kit.Kit, e: Entry) -> f64 needs { folio.sys.Sys } { if e.line { 9.0 } else if !e.row.is_empty() { k.at(64.0) } else { std.num.max(std.num.max(32.0, k.tall(28.0)), k.ink.line_height(k.style(13.0, 0).size) + 8.0) } }
 fn seen(e: Entry, shifted: bool) -> view Entry { if shifted && !e.shifted.is_empty() { e.shifted[0] } else { e } }
 
 priv fn size_of(mut k: folio.kit.Kit, entries: [Entry]) -> (f64, f64) needs { folio.sys.Sys } {
@@ -206,6 +212,7 @@ priv fn size_of(mut k: folio.kit.Kit, entries: [Entry]) -> (f64, f64) needs { fo
     for e in entries {
         tall += high_of(k, e)
         if e.line { continue }
+        for b in e.row { wide = std.num.max(wide, 2.0 * EDGE + std.num.max(64.0, k.ink.width(b.text, small).ceil() + 16.0) * e.row.len().to_f64()) }
         for s in [false, true] {
             let e = seen(e, s)
             let w = k.ink.width(e.text, st) + (if e.keys.is_empty() || !e.below.is_empty() { 0.0 } else { k.ink.width(keys_of(e.keys), small) }) + 40.0 + 28.0
@@ -216,9 +223,12 @@ priv fn size_of(mut k: folio.kit.Kit, entries: [Entry]) -> (f64, f64) needs { fo
 }
 /// How high a menu with these entries is.
 pub fn tall(mut k: folio.kit.Kit, entries: [Entry]) -> f64 needs { folio.sys.Sys } { size_of(mut k, entries).1 }
-priv fn place(x: f64, y: f64, w: f64, h: f64, whole: folio.scene.Box) -> folio.scene.Box {
-    let h = std.num.min(h, whole.h)
-    folio.scene.box(std.num.clamp(x, 0.0, std.num.max(whole.w - w, 0.0)).floor(), std.num.clamp(y, 0.0, std.num.max(whole.h - h, 0.0)).floor(), w, h)
+/// Keeps it in the window. In touch mode there is some room around it, for a tap that closes it.
+priv fn place(k: folio.kit.Kit, x: f64, y: f64, w: f64, h: f64, whole: folio.scene.Box) -> folio.scene.Box {
+    let rim = if k.touch { 8.0 } else { 0.0 }
+    let w = if k.touch { std.num.min(w, whole.w - 2.0 * rim) } else { w }
+    let h = std.num.min(h, whole.h - 2.0 * rim)
+    folio.scene.box(std.num.clamp(x, rim, std.num.max(whole.w - w - rim, rim)).floor(), std.num.clamp(y, rim, std.num.max(whole.h - h - rim, rim)).floor(), w, h)
 }
 
 /// Opens a menu at a place. From the keyboard its first entry is highlighted at once.
@@ -226,7 +236,7 @@ pub fn Popup.open(mut p: Popup, mut k: folio.kit.Kit, move entries: Vec<Entry>, 
     let own = tidy(move entries)
     if own.is_empty() { return }
     let (w, h) = size_of(mut k, own)
-    let l = Level { entries: own, box: place(if k.words.mirrored { x - w } else { x }, y, w, h, whole), tall: h }
+    let l = Level { entries: own, box: place(k, if k.words.mirrored { x - w } else { x }, y, w, h, whole), tall: h }
     if first { l.step(1) }
     p.menu = .Some(Menu { levels: [l], waiting: shift })
     p.from = folio.scene.box(0.0, 0.0, 0.0, 0.0)
@@ -261,7 +271,7 @@ priv fn Level.step(mut l: Level, by: i64) {
     for _ in 0..n {
         at = (at + by).rem_floor(n)
         let e = l.entries[at.to_u64()]
-        if !e.line && !e.off { l.current = at; return }
+        if !e.line && !e.off && e.row.is_empty() { l.current = at; return }
     }
 }
 priv fn Menu.enter(mut m: Menu, mut k: folio.kit.Kit, whole: folio.scene.Box, first: bool) needs { folio.sys.Sys } {
@@ -277,9 +287,23 @@ priv fn Menu.enter(mut m: Menu, mut k: folio.kit.Kit, whole: folio.scene.Box, fi
     let right = b.x + b.w
     // Beside the entry, on the other side if there is no room.
     let x = if k.words.mirrored { if b.x - w >= 0.0 { b.x - w } else { right } } else if right + w <= whole.w { right } else { b.x - w }
-    let l = Level { entries, box: place(x, y, w, h, whole), tall: h }
+    let l = Level { entries, box: place(k, x, y, w, h, whole), tall: h }
     if first { l.step(1) }
     m.levels.push(l)
+}
+/// Opens what is below one of the buttons in the first menu's row, under that.
+priv fn Menu.drop(mut m: Menu, mut k: folio.kit.Kit, whole: folio.scene.Box, which: u64) needs { folio.sys.Sys } {
+    let entries = m.levels[0].entries[0].row[which].below.clone()
+    let b = quick_at(k, m.levels[0], which)
+    let (w, h) = size_of(mut k, entries)
+    m.levels.truncate(1)
+    m.levels[0].current = -1
+    m.levels.push(Level { entries, box: place(k, if k.words.mirrored { b.right() - w } else { b.x }, b.bottom(), w, h, whole), tall: h })
+}
+/// Where one of the buttons in a menu's row is, in the window.
+priv fn quick_at(k: folio.kit.Kit, l: Level, which: u64) -> folio.scene.Box {
+    let each = (l.box.w - 2.0 * EDGE) / l.entries[0].row.len().to_f64()
+    k.side(folio.scene.box(l.box.x + EDGE + which.to_f64() * each, l.box.y + EDGE - l.scroll, each, k.at(64.0)), l.box)
 }
 
 // ---- keys
@@ -589,16 +613,23 @@ priv fn Popup.point_at(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: fo
     p.version += 1
 }
 
-/// The button went down. False when the press is for what lies below, after a menu was closed by it.
+/// The button went down. False when the press is for what lies below, after a menu was closed by it;
+/// in touch mode, that is all it does.
 pub fn Popup.press(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box, now: i64, shift: bool) -> bool needs { folio.sys.Sys } {
     let again = now - p.last_press < 400
     p.last_press = now
     if p.menu.is_some() {
         let at = find(s, first, x, y)
-        if beside(at) { p.menu = .None; p.version += 1; return p.dialog.is_some() || p.help || p.from.has(x, y) }
+        if beside(at) { p.menu = .None; p.version += 1; return k.touch || p.dialog.is_some() || p.help || p.from.has(x, y) }
         p.motion(s, first, mut k, x, y, now)
         let _ = p.tend(mut k, whole, now + RESTS)
         p.pressed = at
+        if std.mem.replace(mut p.menu, .None) is .Some(found) {
+            let m = found
+            m.pulled = 0.0
+            if at.what == QUICK { p.version += 1; if !m.levels[0].entries[0].row[at.which.to_u64()].below.is_empty() { m.drop(mut k, whole, at.which.to_u64()) } }
+            p.menu = .Some(m)
+        }
         return true
     }
     let at = p.under(s, first, k.words.mirrored, x, y)
@@ -635,7 +666,37 @@ pub fn Popup.press(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.
     true
 }
 
-pub fn Popup.release(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: f64) {
+/// With `lifted` it was a finger's in touch mode: nothing is under a pointer after that.
+pub fn Popup.release(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: f64, lifted: bool = false) {
+    p.let_up(s, first, x, y)
+    if lifted { p.leave() }
+}
+/// Nothing is pointed at or pressed any more, and only what has a menu open below it stays lit.
+pub fn Popup.leave(mut p: Popup) {
+    p.over = On {}
+    p.pressed = On {}
+    if std.mem.replace(mut p.menu, .None) is .Some(m) { let m = m; m.levels[m.levels.len() - 1].current = -1; p.menu = .Some(m) }
+    p.version += 1
+}
+/// A finger moves on over a menu that is longer than there is room for. Answers whether it pulls that.
+pub fn Popup.pull(mut p: Popup, by: f64) -> bool {
+    let .Some(found) = std.mem.replace(mut p.menu, .None) else { return false }
+    let m = found
+    let n = m.levels.len() - 1
+    let most = m.levels[n].tall - m.levels[n].box.h
+    let far = m.pulled.abs() >= 8.0
+    if !far { m.pulled += by }
+    if most > 0.0 && far {
+        m.levels[n].scroll = std.num.clamp(m.levels[n].scroll + by, 0.0, most)
+        m.levels[n].current = -1
+        m.opens = 0
+        p.pressed = On {}
+        p.version += 1
+    }
+    p.menu = .Some(m)
+    most > 0.0 && far
+}
+priv fn Popup.let_up(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: f64) {
     let at = find(s, first, x, y)
     let same = at == p.pressed
     p.pressed = On {}
@@ -645,6 +706,10 @@ pub fn Popup.release(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: 
         if same && at.at >= MENUS && at.at < MENUS + m.levels.len() && at.what == ENTRY {
             let e = m.levels[at.at - MENUS].entries[at.which.to_u64()].clone()
             if !e.off && e.below.is_empty() { p.picked.push(seen(e, m.shifted).pick.clone()); p.version += 1; return }
+        }
+        if same && at.what == QUICK {
+            let e = m.levels[0].entries[0].row[at.which.to_u64()].clone()
+            if !e.off && e.below.is_empty() { p.picked.push(e.pick.clone()); p.version += 1; return }
         }
         p.menu = .Some(m)
         return
@@ -951,20 +1016,37 @@ priv fn Popup.draw_menu(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
             let h = high_of(k, own)
             let b = folio.scene.box(v.box.x, y, v.box.w, h)
             y += h
-            if b.y < v.box.y + 1.0 || b.y + b.h > v.box.y + v.box.h { continue }
+            // A finger can pull it by less than an entry.
+            if if k.touch { b.bottom() <= v.box.y || b.y >= v.box.bottom() } else { b.y < v.box.y + 1.0 || b.y + b.h > v.box.y + v.box.h } { continue }
+            if !own.row.is_empty() { p.draw_quick(mut s.layers[n], mut k, v, own.row); continue }
             if own.line { s.layers[n].fill(s.layers[n].area(folio.scene.box(b.x + 1.0, b.y + 4.0, b.w - 2.0, 1.0)), folio.theme.over(t.ground, t.ink, 0.12)); continue }
             let on = v.current == e.to_i64() && !own.off
             if on { s.layers[n].round(mut k.ink.masks, s.layers[n].area(folio.scene.box(b.x + 4.0, b.y, b.w - 8.0, h)), k.corner(4.0) * scale, folio.theme.over(t.ground, t.accent, 0.18)) }
-            let _ = k.ink.label(mut s.layers[n], b.inset(14.0, 0.0), own.text, k.style(13.0, if own.off { t.second } else if on { t.bright } else { t.ink }), k.near())
+            // Only where the window is too narrow for both do the keys take room from the text.
+            let aside: f64 = if !own.below.is_empty() || own.on { k.at(14.0) + 8.0 } else if own.keys.is_empty() { 0.0 } else { k.ink.width(keys_of(own.keys), k.style(11.0, 0)).ceil() + 8.0 }
+            let _ = k.ink.label(mut s.layers[n], k.side(folio.scene.box(b.x + 14.0, b.y, b.w - 28.0 - aside, h), b), own.text, k.style(13.0, if own.off { t.second } else if on { t.bright } else { t.ink }), k.near())
             if !own.below.is_empty() { let size = k.at(12.0); k.icon(mut s.layers[n], k.onward(), k.side(folio.scene.box(b.x + b.w - 14.0 - size, b.y, size, h), b), size, if own.off { t.second } else { t.ink }) }
             else if own.on { let size = k.at(14.0); k.icon(mut s.layers[n], .Check, k.side(folio.scene.box(b.x + b.w - 14.0 - size, b.y, size, h), b), size, t.accent) }
             else if !own.keys.is_empty() { let _ = k.ink.label(mut s.layers[n], b.inset(14.0, 0.0), keys_of(own.keys), k.style(11.0, t.second), k.far()) }
             s.layers[n].hit(s.layers[n].area(b), ENTRY, e.to_u32())
             if on && !own.tip.is_empty() { draw_tip(mut s.layers[first + TIP], mut k, own.tip, b, folio.scene.box(0.0, 0.0, s.w.to_f64() / scale, s.h.to_f64() / scale), scale) }
         }
+        if k.touch && v.tall > v.box.h { s.layers[n].lift(); s.layers[n].round(mut k.ink.masks, s.layers[n].area(v.box), k.corner(6.0) * scale, 0, s.layers[n].hair(), folio.theme.over(t.ground, t.ink, 0.16)) }
         s.layers[n].end()
     }
     p.menu = .Some(m)
+}
+/// The row of buttons on top of a menu.
+priv fn Popup.draw_quick(p: Popup, mut l: folio.scene.Layer, mut k: folio.kit.Kit, v: Level, row: [Entry]) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    for i in 0..row.len() {
+        let e = row[i]
+        let b = quick_at(k, v, i)
+        let down = !e.off && p.pressed.what == QUICK && p.pressed.which.to_u64() == i
+        folio.controls.bar_button(mut l, mut k, folio.scene.box(b.x, b.y, b.w, k.at(56.0)), e.icon, e.text, down, e.off)
+        l.hit(l.area(b), QUICK, i.to_u32())
+    }
+    l.fill(l.area(folio.scene.box(v.box.x + 1.0, v.box.y + EDGE - v.scroll + k.at(64.0) - 1.0, v.box.w - 2.0, 1.0)), folio.theme.over(t.ground, t.ink, 0.12))
 }
 
 /// How far a tip stays from what it is about, and from the window's edges.

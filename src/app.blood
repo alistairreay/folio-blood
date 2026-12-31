@@ -393,17 +393,18 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
         .TouchMove { id, x, y, at } => {
             if id != a.wins[i].finger { return true }
             // A finger scrolls what is too long, and else points.
-            if a.wins[i].front.pop.menu.is_none() { a.wins[i].front.pop.wheel(a.wins[i].touched - y, 0, at, 0.0) }
+            let by = a.wins[i].touched - y
             a.wins[i].touched = y
+            if a.wins[i].front.pop.menu.is_none() { a.wins[i].front.pop.wheel(by, 0, at, 0.0) } else if a.kit.touch && a.wins[i].front.pop.pull(by) { a.wins[i].front.pop_x = x; return true }
             a.wins[i].front.top_motion(mut a.kit, x, y, a.desk.now)
         },
         .TouchUp { id, at } => if id == a.wins[i].finger {
             a.wins[i].finger = -1
             let seen = a.wins[i].window.seen_at()
             a.wins[i].front.pop.let_go(at, seen)
-            a.wins[i].front.top_release(a.wins[i].front.pop_x, a.wins[i].touched)
+            a.wins[i].front.top_release(a.wins[i].front.pop_x, a.wins[i].touched, a.kit.touch)
         },
-        .TouchCancel => a.wins[i].finger = -1,
+        .TouchCancel => { a.wins[i].finger = -1; if a.kit.touch { a.wins[i].front.pop.leave() } },
         .Key { code, stroke } => {
             a.top_key(i, stroke)
             let keys = a.wins[i].window.keys

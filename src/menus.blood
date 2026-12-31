@@ -34,6 +34,9 @@ fn App.file_menu(mut a: App, i: u64, h: u64, path: str, folder: str) -> Vec<foli
     let undo = a.kit.words.say(a.history.undo_name())
     let many = paths.len().to_i64()
 
+    // A phone has no room for all of it: some of the entries are buttons on top.
+    let quick = item_here && a.wins[i].front.form == .Narrow
+    if quick { out.push(folio.popup.Entry { row: a.quick_row(paths, trash) }) }
     if !item_here && !undo.is_empty() { out.push(item(undo, .Do(.Undo), "Ctrl+Z")); out.push(folio.popup.line()) }
     put(mut out, item_here && trash, item(if several { a.kit.words.many("Restore %Ln Items", many) } else { a.kit.tr("Restore") }, .Do(.Restore(paths.clone()))))
     put(mut out, trash, item(a.kit.tr("Empty Trash…"), .Do(.AskEmpty)))
@@ -48,13 +51,15 @@ fn App.file_menu(mut a: App, i: u64, h: u64, path: str, folder: str) -> Vec<foli
         out.push(with)
     }
     put(mut out, item_here, item(a.kit.tr("Preview"), .Do(.Preview(path.clone())), "Space"))
+    // Touch mode has them beside a grid or a list, and in a narrow window over those.
+    put(mut out, item_here && a.kit.touch, item(a.kit.tr("Details"), .Do(.Details)))
     put(mut out, is_folder, item(a.kit.tr(if a.places.is_pinned(path) { "Unpin" } else { "Pin" }), .Do(.Pin(path.clone())), "Ctrl+P"))
     put(mut out, is_folder && a.places.is_hidden(path), item(a.kit.tr("Show in Home"), .Do(.ShowInHome(path.clone()))))
     put(mut out, item_here, folio.popup.line())
     put(mut out, item_here && !trash, item(a.kit.tr("Rename…"), .Do(.AskRename(path.clone())), "F2"))
     put(mut out, item_here && !trash, item(a.kit.tr("Duplicate"), .Do(.Duplicate(path.clone())), "Ctrl+Shift+D"))
-    put(mut out, item_here, item(a.kit.tr("Copy"), .Do(.Copy(paths.clone())), "Ctrl+C"))
-    put(mut out, item_here && !trash, item(a.kit.tr("Cut"), .Do(.Cut(paths.clone())), "Ctrl+X"))
+    put(mut out, item_here && !quick, item(a.kit.tr("Copy"), .Do(.Copy(paths.clone())), "Ctrl+C"))
+    put(mut out, item_here && !trash && !quick, item(a.kit.tr("Cut"), .Do(.Cut(paths.clone())), "Ctrl+X"))
     if !trash && (!item_here || is_folder) {
         let e = item(a.kit.tr(if is_folder { "Paste Into Folder" } else { "Paste" }), .Do(.Paste(if item_here { path.clone() } else { folder.clone() })), if item_here { "" } else { "Ctrl+V" })
         e.off = a.wins[i].window.clipboard_as(FILES).is_empty()
@@ -90,12 +95,13 @@ fn App.file_menu(mut a: App, i: u64, h: u64, path: str, folder: str) -> Vec<foli
             for (id, name) in e.targets { one.below.push(item(name, .Plugin { plugin: e.plugin.clone(), action: e.id.clone(), paths: paths.clone(), target: id.clone() })) }
             if e.share { share.below.push(one) } else { out.push(one) }
         }
+        if quick { out[0].row[2].off = share.below.is_empty(); out[0].row[2].below = std.mem.replace(mut share.below, []) }
         put(mut out, !share.below.is_empty(), share)
     }
     let place = if item_here { path.clone() } else { folder.clone() }
     put(mut out, !trash && (if item_here { is_folder } else { folder.starts_with("/") }), item(a.kit.tr("Open Terminal Here"), .Do(.Terminal(place))))
     put(mut out, !item_here, item(a.kit.tr(if hidden { "Hide Hidden Files" } else { "Show Hidden Files" }), .Hidden, "Ctrl+H"))
-    if item_here {
+    if item_here && !quick {
         out.push(folio.popup.line())
         // In the trash there is only deleting for good, which Shift makes of it elsewhere.
         let e = item(a.kit.tr(if trash { "Delete…" } else { "Trash" }), if trash { .Do(.AskDelete(paths.clone())) } else { .Do(.Trash(paths.clone())) }, "Delete")
@@ -103,6 +109,22 @@ fn App.file_menu(mut a: App, i: u64, h: u64, path: str, folder: str) -> Vec<foli
         out.push(e)
     }
     out
+}
+
+/// What a phone's menu for files has on top, as buttons. Sharing comes when it is known with whom.
+priv fn App.quick_row(a: App, paths: Vec<str>, trash: bool) -> Vec<folio.popup.Entry> {
+    let k: view folio.kit.Kit = a.kit
+    let copy = item(k.tr("Copy"), .Do(.Copy(paths.clone())))
+    copy.icon = .Copy
+    let cut = item(k.tr("Cut"), .Do(.Cut(paths.clone())))
+    cut.icon = .Cut
+    cut.off = trash
+    let share = item(k.tr("Share"), .Nothing)
+    share.icon = .Share
+    share.off = true
+    let last = if trash { item(k.tr("Delete…"), .Do(.AskDelete(paths.clone()))) } else { item(k.tr("Trash"), .Do(.Trash(paths.clone()))) }
+    last.icon = .Trash
+    [copy, cut, share, last]
 }
 
 /// The menu for a row of the sidebar; nothing for most plugins' rows.

@@ -23,6 +23,8 @@ pub enum Deed {
     Compress(Vec<str>), Extract(Vec<str>), Executable(Vec<str>, bool), Terminal(str),
     /// Shows the selected file large, or stops that.
     Preview(str),
+    /// Shows what is known of the file with the cursor.
+    Details,
     /// Connects to another machine.
     Mount(str),
     /// Goes to a place of the sidebar: the columns begin there.

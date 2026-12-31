@@ -113,6 +113,7 @@ fn pop(p: folio.popup.Popup, w: folio.words.Words, s: folio.scene.Scene, first: 
         out.push(folio.access.Thing { key: "menu_$n", role: .Menu, box: v.box })
         let l = s.layers[first + folio.popup.MENUS + n]
         for h in l.hits {
+            if h.what == folio.popup.QUICK { let e = v.entries[0].row[h.which.to_u64()]; out.push(folio.access.Thing { key: "quick_${h.which}", role: .Item, name: e.text.clone(), box: place(l, h), inside: "menu_$n", off: e.off }); continue }
             if h.what != folio.popup.ENTRY || h.which.to_u64() >= v.entries.len() { continue }
             let e = folio.popup.seen(v.entries[h.which.to_u64()], m.shifted)
             out.push(folio.access.Thing {
