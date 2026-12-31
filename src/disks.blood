@@ -541,12 +541,14 @@ priv fn copy(from: i32, to: i32, page: u64, job: folio.work.Job, move unread: fo
     // Not for a pipe, where it means something else.
     let piped = if folio.sys.stat("/proc/self/fd/$to") is .Some(s) { s.mode & 0o170000 == 0o010000 } else { true }
     let direct = !piped && folio.sys.set_direct(to, true)
+    let whole = if folio.sys.stat("/proc/self/fd/$from") is .Some(s) { s.size.to_i64() } else { 0 }
     let done: i64 = 0
     while !job.stopped() {
         let n = folio.sys.Sys.read_page(from, page, CHUNK)
         if n == -folio.sys.EINTR { continue }
         if n < 0 { return unread }
-        if n == 0 { break }
+        // One that was cut short in the meantime isn't burned, though all that is left of it is.
+        if n == 0 { if done < whole { return unread }; break }
         folio.sys.advise(from, done, n, 4)
         done += n
         let at: i64 = 0
@@ -758,6 +760,9 @@ test "an image is written whole, and the disk let go of" {
         f.file = "$dir/disk"
         let w = burn({ c => f.ask(c) }, who, "$dir/none.iso", job)
         assert w.error.key == "%1 couldn't be read." && !w.completed && f.calls == ["open sdb"]
+        // Nor one that ends before its size does, as this file always does: only a whole image is let go of.
+        f.calls = []
+        assert !burn({ c => f.ask(c) }, who, "/sys/devices/system/cpu/online", job).completed && f.calls == ["open sdb"]
         // A device that is full says so in the system's words.
         f.file = "/dev/full"
         assert burn({ c => f.ask(c) }, who, "$dir/x.iso", job).error.args == ["No space left on device"]
