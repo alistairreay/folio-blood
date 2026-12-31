@@ -30,8 +30,8 @@ pub struct Work {
 /// frame.
 fn Work.is_quiet(w: Work) -> bool { w.since == 0 && !w.shows && w.until == 0 && w.plugins.is_empty() && w.runs.is_empty() && !w.told && w.ops.at_rest() }
 
-/// Why something was read from the clipboard.
-pub enum Purpose { Type, Paste { pane: u64, folder: str }, Look }
+/// Why something was read from the clipboard. Late is a look at what isn't on it any more.
+pub enum Purpose { Type, Paste { pane: u64, folder: str }, Look, Late }
 
 /// The files on the clipboard, as far as they are known.
 pub struct Clip { window: u32 = 0, paths: Vec<str> = [], cut: bool = false }
@@ -315,8 +315,9 @@ fn App.inherit(mut a: App, i: u64) {
 }
 /// Something else is on the clipboard, as one of the windows was told.
 fn App.clipboard(mut a: App, i: u64) needs { folio.sys.Sys } {
-    for w in a.wins { if w.window.owns_clipboard() && w.id == a.clip.window { return } }
+    for w in a.wins { if w.window.owns_clipboard() && w.id == a.clip.window { a.outdate(); return } }
     if a.legacy.is_some() { if !a.wins[i].window.has_clipboard() { return }; a.legacy = .None }
+    a.outdate()
     a.clip = Clip {}
     a.show_cut()
     // Whether another program cut files is only said in one form. Touch mode offers to paste any.
@@ -324,6 +325,11 @@ fn App.clipboard(mut a: App, i: u64) needs { folio.sys.Sys } {
     if kind.is_empty() { a.offer_paste(); return }
     a.wins[i].reads.push((kind.clone(), .Look))
     a.wins[i].window.paste(kind)
+}
+/// What a program says of a clipboard that is no more isn't what is on it now. Its answer still
+/// comes, and has to be told from the one to the next question.
+fn App.outdate(mut a: App) {
+    for i in 0..a.wins.len() { for n in 0..a.wins[i].reads.len() { if a.wins[i].reads[n].1 is .Look { a.wins[i].reads[n].1 = .Late } } }
 }
 /// What was asked of the clipboard came.
 fn App.pasted(mut a: App, i: u64, kind: str, text: str) needs { folio.sys.Sys } {
@@ -336,6 +342,7 @@ fn App.pasted(mut a: App, i: u64, kind: str, text: str) needs { folio.sys.Sys } 
         .Type => { if !a.wins[i].front.pop.is_open() || !a.wins[i].front.pop.type_text(text) { folio.hand.type_text(mut a.wins[i].front, mut a.desk, text) } },
         .Paste { pane, folder } => { let w = a.work(pane); a.works[w].ops.paste(mut a.history, paths, cut, folder) },
         .Look => a.holds(Clip { window: a.wins[i].id, paths, cut }),
+        .Late => {},
     }
 }
 

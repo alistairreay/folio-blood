@@ -24,26 +24,27 @@ missing.
 
 |                                                |     Qt original |      This port |
 |------------------------------------------------|----------------:|---------------:|
-| Program, stripped                              |          5.8 MiB |         4.9 MiB |
+| Program, stripped                              |          5.8 MiB |         5.1 MiB |
 | Libraries only it uses, besides                |  108 MiB, 69 files |         none |
 | Memory it wrote, just started                  |         18.2 MiB |         1.1 MiB |
-| the same after scrolling and a rest            |         39.6 MiB |         2.8 MiB |
-| Everything that is there only for it, then     |         89.8 MiB |         7.5 MiB |
-| Most memory at any time                        |        100.4 MiB |        29.6 MiB |
-| Start to a window with contents                |          331 ms |           9 ms |
-| the same, nothing in memory yet                |          423 ms |          14 ms |
-| Opening a folder with 10,000 files             |          108 ms |          19 ms |
-| Processor time for a frame scrolled            |          3.1 ms |         0.5 ms |
-| the compositor's for the same frame            |          1.3 ms |         1.6 ms |
-| Frames shown for 300 steps, longest wait       |      294, 34 ms |     287, 38 ms |
+| the same after scrolling and a rest            |         39.7 MiB |         2.7 MiB |
+| Everything that is there only for it, then     |         90.4 MiB |         7.5 MiB |
+| Most memory at any time                        |        100.9 MiB |        29.5 MiB |
+| Start to a window with contents                |          321 ms |           7 ms |
+| the same, nothing in memory yet                |          407 ms |          13 ms |
+| Opening a folder with 10,000 files             |          122 ms |          17 ms |
+| Processor time for a frame scrolled            |          2.4 ms |         0.5 ms |
+| the compositor's for the same frame            |          1.0 ms |         1.6 ms |
+| Frames shown for 300 steps, longest wait       |      299, 33 ms |     288, 37 ms |
 | Threads                                        |               6 |              1 |
 
 The median of three runs, and of ten for starts, in the list view, on four cores of a
 Xeon at 2.3 GHz with Sway 1.9 at 1280 by 800; both programs and the compositor drew in
 software. The original is e01caf3, built for release with Qt 6.12.1. Of its
-331 ms it waits up to 150 on purpose, for the compositor to settle the window's size.
+321 ms it waits up to 150 on purpose, for the compositor to settle the window's size.
 A scrolled list moves on surfaces of its own here, which leaves more to the compositor:
 one without a GPU, as this was, pays for that, and showed a few frames less.
+Touch mode was off, and there was no touchscreen.
 [docs/measuring.md](docs/measuring.md) says what each number means and where it
 misleads; `tools/measure` makes the table on your own machine.
 

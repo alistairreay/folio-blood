@@ -313,3 +313,27 @@ test "a finger lifts a file, closes its menu with a tap, and moves it to another
         s.done()
     }
 }
+
+test "what a clipboard that is no more had on it is never offered" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let s = stage()
+        let kind = "text/uri-list"
+        s.app.kit.touch = true
+        s.app.wins[0].reads.push((kind.clone(), .Look))
+        s.app.pasted(0, kind, "file:///one/a\r\n")
+        assert s.app.wins[0].front.halves[0].pasting
+        // It changes while a slow program still says what was on it.
+        s.app.wins[0].reads.push((kind.clone(), .Look))
+        s.app.clipboard(0)
+        assert !s.app.wins[0].front.halves[0].pasting
+        s.app.wins[0].reads.push((kind.clone(), .Look))
+        s.app.pasted(0, kind, "file:///one/a\r\n")
+        assert !s.app.wins[0].front.halves[0].pasting
+        assert s.app.clip.paths.is_empty()
+        // The answer to the next question is another one, and counts.
+        s.app.pasted(0, kind, "file:///two/b\r\n")
+        assert s.app.clip.paths == ["/two/b"]
+        assert s.app.wins[0].front.halves[0].pasting
+        s.done()
+    }
+}
