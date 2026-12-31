@@ -20,6 +20,9 @@ where this port has it, and how anyone knows that it works.
 - *beside* means that the original (built with Qt 6.12.1, drawing in software) and this port were given the same
   folder and the same keys and clicks in the same session, and their two pictures compared. "The same" there
   means that they show the same things in the same places. The edges of letters and icons differ by shades.
+- *for real* means that this port was used with the service itself, not with a stand-in: GVfs 1.54.4 with OpenSSH and
+  Samba on the same machine, UDisks 2.10.1, and mako for notifications. The drives were files on loop devices, which
+  something between UDisks and the port made look like USB sticks.
 
 None of this was done on a real GPU, a real touch screen, Hyprland or an ARM device: see
 [what nobody has seen](#what-nobody-has-seen).
@@ -74,9 +77,9 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Pins: Ctrl+P, by dropping, reordered, renamed along; taken over from GTK once | `places.cpp` | `places`, `side` | works | tests "pins are kept in Folio's own file, after GTK's were taken over", "pins move, and follow their folders"; scene dragging; beside |
 | Recents, of its own, begun with the desktop's; cleared from its menu | `backend`, `RecentMenu.qml` | `recent` | works, but | test "files used lately are taken over once, kept in order, and forgotten when cleared"; beside, when empty. Entries whose file is gone stay in the file, and aren't shown |
 | Trash, with Empty Trash above it | `FolderPane.qml` | `trash` | works | scene trash; beside |
-| Drives: mounted and not, free space, mount, unmount, eject | `places.cpp`, `DriveMenu.qml` | `drives`, `disks` | written | tests against a UDisks made for them: "drives are let go of step by step, and never the wrong one", "file systems are mounted only if they are the ones picked"; no real drive |
-| Formatting drives and burning images, and all that keeps the wrong disk safe | `disks.cpp`, `FormatDialog.qml` | `disks`, `drives` | written | tests against a UDisks made for them: "formatting erases only the disk that was picked", "the computer's own disks are never erased", "an image is written whole, and the disk let go of"; no real drive |
-| Other machines and phones through GVfs; passwords, unknown keys | `mounter.cpp`, `MountPrompt.qml` | `mounter` | written | tests against a GVfs made for them: "an address is mounted unless it is already, and questions go to the window"; the message without GVfs beside. No real server |
+| Drives: mounted and not, free space, mount, unmount, eject | `places.cpp`, `DriveMenu.qml` | `drives`, `disks` | works, but | for real: mounted and ejected; tests "drives are let go of step by step, and never the wrong one", "file systems are mounted only if they are the ones picked". If a drive is pulled out while it is shown, the path bar has its full path. No USB hardware, and no encrypted drive |
+| Formatting drives and burning images, and all that keeps the wrong disk safe | `disks.cpp`, `FormatDialog.qml` | `disks`, `drives` | works | for real: formatted as exFAT, FAT32 and ext4, and an image burned and compared byte by byte; tests "formatting erases only the disk that was picked", "the computer's own disks are never erased", "an image is written whole, and the disk let go of". No USB hardware, and no drive was pulled out during a burn |
+| Other machines through GVfs; passwords, unknown keys | `mounter.cpp`, `MountPrompt.qml` | `mounter` | works, but | for real, with SSH and Samba: an unknown and a changed key, a wrong password, login by key, as a guest, with a domain, cancelled, the connection lost, 400 MB there and back; test "an address is mounted unless it is already, and questions go to the window"; the message without GVfs beside. Escape at the question about a key says nothing, where the original says "Login dialog cancelled". In a split window the dialog covers the whole window |
 | Sections, marks and views of plugins | `plugins.cpp`, `Sidebar.qml` | `plugins`, `side` | works | tests "plugins fill their sections, marks and views", "a section can show what was opened last" |
 | Keyboard in the sidebar; menus on Alt+Return | `Sidebar.qml` | `hand` | works | test "a click in the sidebar leaves the keyboard where it is, a key takes it to the files"; beside |
 
@@ -141,7 +144,7 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | The dialog knows the window that asked | `foreignparent.cpp` | `chooser`, `wayland` | written | test "the asking window is known by its handle". X11 windows are ignored, as in the original |
 | A program's own choices in a dialog | not supported | not supported | the same | |
 | `org.freedesktop.FileManager1`: shows files and folders | `filemanager1.cpp` | `notify`, `app` | works, but | test "others have folders and files shown"; scene shown_for_others. It doesn't answer Introspect |
-| Notifications, whose click goes to their window | `notifications.cpp` | `notify` | works | test "a click reaches who sent the notification, once", against a stand-in |
+| Notifications, whose click goes to their window | `notifications.cpp` | `notify` | works | for real, with mako on Sway; test "a click reaches who sent the notification, once" |
 | Command line: a path, a URI, `chooser`, `preview`, `--help` | `main.cpp` | `main` | works | test "the command line is understood as the original does". Qt's own options, such as `-platform`, aren't known. More here: `--version`, `--renderer`, `--bench` |
 | Desktop files, portal and D-Bus services, icon | `share/`, `CMakeLists.txt` | `share/`, `pkgbuild/` | works | the same files byte for byte; the package's contents were looked at |
 
@@ -189,6 +192,13 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 - Names as long as names can be can go to the trash and be duplicated.
 - Folders with names that aren't UTF-8 in them can be deleted.
 - Settings that couldn't be read whole are never written over.
+- An image that was cut short while it was read isn't called burned.
+
+### Better than the original with other machines
+
+- A server that stops answering doesn't freeze the window.
+- A large copy to a server goes on undisturbed when someone looks into the file meanwhile.
+- A click on a notification brings the window back on Sway, too.
 
 ### Limits it shares with the original
 
@@ -204,8 +214,11 @@ Until someone tries it there, this is not known to work:
 - a third iPad, or any ARM device. The program for ARMv7 passed the tests in an emulated Cortex-A9, but for four
   that the emulator can't run, and drew the same picture there, pixel by pixel, as on x86-64;
 - aarch64: only built and tested once GitHub does it;
-- a real GPU: OpenGL ES was Mesa's imitation;
+- a real GPU. OpenGL ES was Mesa's imitation, and its pictures were only compared off the screen with those drawn in
+  software (no colour differs by more than 2 of 255). No compositor has shown one;
 - fingers on a real screen;
 - Hyprland, its round corners, its rules for windows;
-- the real xdg-desktop-portal, UDisks, GVfs, Tailscale, Dropbox and LocalSend;
+- a real USB stick, an encrypted drive, the kernel's own drivers for FAT and exFAT, a drive pulled out during a burn;
+- a server on another machine, or anything GVfs reaches in other ways than SSH and Samba, such as a phone;
+- the real xdg-desktop-portal, Tailscale, Dropbox and LocalSend;
 - how fast any of it is on slow machines.
