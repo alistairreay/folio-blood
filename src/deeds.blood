@@ -229,7 +229,6 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
             if a.wins[i].front.halves.len() < 2 {
                 let path = a.wins[i].front.halves[h].pane.path()
                 a.wins[i].front.split(mut a.desk)
-                a.wins[i].front.halves[1].pane.begin_at(path)
                 a.wins[i].front.halves[1].pane.navigate(mut a.desk, path)
                 a.wins[i].places[1] = ""
             }
@@ -313,11 +312,12 @@ fn App.show_menu(mut a: App, i: u64, pane: u64, move all: Vec<folio.popup.Entry>
 }
 /// The menu of a button under the sidebar opens above that, with nothing marked yet.
 fn App.show_above(mut a: App, i: u64, pane: u64, button: u32, move all: Vec<folio.popup.Entry>, x: f64, y: f64) needs { folio.sys.Sys } {
-    let side = if a.kit.words.mirrored { a.kit.at(26.0) } else { 0.0 }
+    let size = a.kit.at(26.0)
     let tall = folio.popup.tall(mut a.kit, all)
     a.wins[i].front.about = pane
     a.wins[i].front.opened = button
-    a.wins[i].front.pop.open(mut a.kit, move all, x + side, y - tall - 4.0, a.whole(i), false, false)
+    a.wins[i].front.pop.open(mut a.kit, move all, if a.kit.words.mirrored { x + size } else { x }, y - tall - 4.0, a.whole(i), false, false)
+    a.wins[i].front.pop.from = folio.scene.box(x, y, size, size)
 }
 /// Puts a question, unless there is one already.
 pub fn App.ask(mut a: App, i: u64, pane: u64, move d: folio.popup.Dialog) {
