@@ -324,13 +324,15 @@ class Driver:
             step(i)
             self.pause(max(0, (start + (i + 1) / hz - time.monotonic()) * 1000))
 
-    def scroll(self, distance, steps=1, hz=60, axis=0):
+    def scroll(self, distance, steps=1, hz=60, axis=0, lift=0):
+        """`lift`: how many ms the finger rests before it leaves. After a rest nothing coasts on."""
         def step(i):
             self.wire.send(self.pointer, 5, 1)
             self.wire.send(self.pointer, 3, now(), axis, fixed(distance))
             self.wire.send(self.pointer, 4)
 
         self.beat(steps, hz, step)
+        self.pause(lift)
         self.wire.send(self.pointer, 5, 1)
         self.wire.send(self.pointer, 6, now(), axis)
         self.wire.send(self.pointer, 4)
