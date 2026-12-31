@@ -258,3 +258,53 @@ test "a half that closes under the pointer leaves nothing of it" {
         s.done()
     }
 }
+
+/// Tells of a finger: 0 when it comes down, 2 when it moves and 1 when it leaves.
+priv fn Stage.finger(mut s: Stage, what: u32, x: f64 = 0.0, y: f64 = 0.0) needs { folio.sys.Sys } {
+    let touch = s.answer(s.made("wl_seat"), 2)
+    let (px, py) = ((x * 256.0).to_u32(), (y * 256.0).to_u32())
+    let words: Vec<u32> = match what { 0 => [9, s.time, s.answer(s.made("wl_compositor"), 0), 3, px, py], 1 => [9, s.time, 3], _ => [s.time, 3, px, py] }
+    s.tell(touch, what, words.view_of())
+}
+/// Goes on until that is so, for five seconds at most.
+priv fn Stage.until(mut s: Stage, so: fn(App) -> bool) -> bool needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, std.sys.Threads } {
+    for _ in 0..500 { s.turn(); s.shown(); if so(s.app) { return true }; let _ = folio.sys.wait(s.jobs.bell, 10) }
+    false
+}
+
+test "a finger lifts a file, closes its menu with a tap, and moves it to another folder" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let s = stage()
+        assert s.app.kit.touch
+        let b = s.app.wins[0].front.halves[0].pane.here.box
+        let g = s.app.wins[0].front.halves[0].pane.grid
+        let (x, y) = (b.x + g.wide / 2.0, b.y + g.high / 2.0)
+        let path = s.app.wins[0].front.halves[0].pane.here.folder.path_of(0)
+        s.finger(0, x, y)
+        assert s.until { a => a.wins[0].front.pop.menu.is_some() } && s.app.wins[0].front.lift.phase == .Lifted
+        s.finger(1)
+        for _ in 0..3 { s.turn(); s.shown() }
+        assert s.app.wins[0].front.lift.phase == .Lifted && s.app.wins[0].front.pop.menu.is_some()
+        // The tap beside it is over with that, and the next one counts again.
+        s.finger(0, 5.0, 590.0)
+        s.finger(1)
+        assert s.until { a => a.wins[0].front.lift.phase == .Nothing } && !s.app.wins[0].front.pop.is_open() && s.app.wins[0].finger == -1
+
+        s.finger(0, x, y)
+        assert s.until { a => a.wins[0].front.lift.phase == .Lifted }
+        let crumb = s.app.wins[0].front.box_of(.Bar(0, folio.bar.CRUMB, 0))
+        s.finger(2, crumb.x + 2.0, crumb.y + 2.0)
+        assert s.until { a => a.wins[0].front.lift.says == "Move to ~" } && !s.app.wins[0].front.pop.is_open()
+        s.finger(1)
+        let to = folio.text.join(s.at, folio.text.name_of(path))
+        for _ in 0..200 { s.turn(); s.shown(); if folio.sys.stat(to).is_some() && folio.sys.stat(path).is_none() { break }; let _ = folio.sys.wait(s.jobs.bell, 10) }
+        assert folio.sys.stat(to).is_some() && folio.sys.stat(path).is_none() && s.app.wins[0].front.lift.phase == .Nothing
+        // It can be undone as any drop can.
+        let pane = s.app.wins[0].front.halves[0].pane.id
+        assert s.until { a => a.works[0].ops.at_rest() }
+        s.app.act(pane, .Undo)
+        for _ in 0..200 { s.turn(); s.shown(); if folio.sys.stat(path).is_some() { break }; let _ = folio.sys.wait(s.jobs.bell, 10) }
+        assert folio.sys.stat(path).is_some() && folio.sys.stat(to).is_none()
+        s.done()
+    }
+}
