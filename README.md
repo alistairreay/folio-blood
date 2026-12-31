@@ -22,23 +22,33 @@ missing.
 
 ## Compared with the original
 
-<!-- TBM = to be measured. Every one of them waits for a run of tools/measure on a quiet machine. -->
+|                                                |     Qt original |      This port |
+|------------------------------------------------|----------------:|---------------:|
+| Program, stripped                              |          5.8 MiB |         4.9 MiB |
+| Libraries only it uses, besides                |  108 MiB, 69 files |         none |
+| Memory it wrote, just started                  |         18.2 MiB |         1.1 MiB |
+| the same after scrolling and a rest            |         39.6 MiB |         2.8 MiB |
+| Everything that is there only for it, then     |         89.8 MiB |         7.5 MiB |
+| Most memory at any time                        |        100.4 MiB |        29.6 MiB |
+| Start to a window with contents                |          331 ms |           9 ms |
+| the same, nothing in memory yet                |          423 ms |          14 ms |
+| Opening a folder with 10,000 files             |          108 ms |          19 ms |
+| Processor time for a frame scrolled            |          3.1 ms |         0.5 ms |
+| the compositor's for the same frame            |          1.3 ms |         1.6 ms |
+| Frames shown for 300 steps, longest wait       |      294, 34 ms |     287, 38 ms |
+| Threads                                        |               6 |              1 |
 
-|                                     | Qt original | Port, software | Port, GPU |
-|-------------------------------------|------------:|---------------:|----------:|
-| Program, stripped                   |         TBM |            TBM |  the same |
-| Libraries only it uses              |         TBM |            TBM |       TBM |
-| Memory written by it                |         TBM |            TBM |       TBM |
-| Start to a window with contents     |         TBM |            TBM |       TBM |
-| The same, nothing in memory yet     |         TBM |            TBM |       TBM |
-| Opening a folder with 10,000 files  |         TBM |            TBM |       TBM |
-| Processor time per frame scrolled   |         TBM |            TBM |       TBM |
-| Longest wait between two frames     |         TBM |            TBM |       TBM |
-| Wake-ups when left open             |         TBM |            TBM |       TBM |
+The median of three runs, and of ten for starts, in the list view, on four cores of a
+Xeon at 2.3 GHz with Sway 1.9 at 1280 by 800; both programs and the compositor drew in
+software. The original is e01caf3, built for release with Qt 6.12.1. Of its
+331 ms it waits up to 150 on purpose, for the compositor to settle the window's size.
+A scrolled list moves on surfaces of its own here, which leaves more to the compositor:
+one without a GPU, as this was, pays for that, and showed a few frames less.
+[docs/measuring.md](docs/measuring.md) says what each number means and where it
+misleads; `tools/measure` makes the table on your own machine.
 
-TBM: which machine, which versions of Qt and of the port, which compositor, and
-who drew. [docs/measuring.md](docs/measuring.md) says what each number means and
-where it misleads; `tools/measure` makes the table on your own machine.
+At the size of the third iPad's screen, 2048 by 1536, this port needed between 0.2 and
+0.9 ms of that processor for a frame, and 14 ms for the worst one, in the grid.
 
 **What these numbers don't show.** They come from a virtual x86-64 machine without
 a screen and without a GPU: OpenGL was imitated by Mesa there. The program for
@@ -55,14 +65,8 @@ nothing about how fast it is. Nobody has seen the port yet
 
 ## Install
 
-On Omarchy, or any Arch Linux, x86-64:
-
-    curl -LO https://github.com/alistairreay/folio-blood/releases/latest/download/folio-blood-x86_64.pkg.tar.zst
-    sudo pacman -U folio-blood-x86_64.pkg.tar.zst
-
-On 32-bit ARM, ARMv7 with NEON, such as the third iPad, the same with
-`folio-blood-armv7h.pkg.tar.zst`, and on aarch64 with
-`folio-blood-aarch64.pkg.tar.zst`. To compile it yourself:
+There is no release yet, so nothing to download. On Omarchy, or any Arch Linux, on
+x86-64, and on aarch64, where nobody has tried it:
 
     git clone https://github.com/alistairreay/folio-blood
     cd folio-blood/pkgbuild
@@ -79,8 +83,7 @@ PDFs; without one of those, only what needs it is missing. To remove it again,
 
 `.github/workflows/package.yml` builds and tests the packages for all three
 architectures on GitHub. It only runs when it is started by hand or when a version
-is tagged; for a tag it adds the packages with their checksums to the
-[release](https://github.com/alistairreay/folio-blood/releases).
+is tagged; for a tag it adds the packages with their checksums to a release.
 
 ### 32-bit ARM
 

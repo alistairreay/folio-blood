@@ -38,6 +38,9 @@ pub struct Bench {
     most_sent: u64 = 0,
     most_painted: u64 = 0,
     pulls: u32 = 0,
+    /// Flicks go up again; they do from half the time on, and wherever the folder ends.
+    up: bool = false,
+    turned: bool = false,
     /// Frames that were shown before the count began.
     warm: u32 = 0,
     told: bool = false,
@@ -92,6 +95,9 @@ pub fn Bench.step(mut b: Bench, mut a: folio.app.App) -> bool needs { folio.sys.
         b.last = c
         b.last_at = now
         if r.flicks { b.flick(mut a, now) }
+    } else if r.flicks && now - b.last_at > 50 && now - b.last_at <= PATIENCE {
+        // Nothing moved, so there was no picture that asks for the next pull.
+        b.flick(mut a, now)
     } else if now - b.last_at > PATIENCE { say("The compositor asks for no pictures. Is the screen on, and the window in sight?"); return true }
     if now - b.began >= b.each {
         b.report(a, r)
@@ -129,6 +135,8 @@ priv fn Bench.prepare(mut b: Bench, mut a: folio.app.App, r: Run, now: i64) -> b
     b.first = count(a)
     b.ready = now
     b.pulls = 0
+    b.up = false
+    b.turned = false
     b.warm = 0
     true
 }
@@ -137,8 +145,11 @@ priv fn Bench.prepare(mut b: Bench, mut a: folio.app.App, r: Run, now: i64) -> b
 priv fn Bench.flick(mut b: Bench, mut a: folio.app.App, now: i64) needs { folio.sys.Sys } {
     let at = (now & 0xffff_ffff).to_u32()
     let seen = a.wins[0].window.seen_at()
-    let up = (now - b.began) * 2 > b.each
-    if a.wins[0].front.halves[0].pane.here.scroll.is_moving() { return }
+    let s = a.wins[0].front.halves[0].pane.here.scroll
+    if s.is_moving() { return }
+    if !b.turned && (now - b.began) * 2 > b.each { b.turned = true; b.up = true }
+    if s.at <= 0.0 { b.up = false } else if s.at >= s.most { b.up = true }
+    let up = b.up
     if b.pulls < PULLS { b.pulls += 1; a.wins[0].front.halves[0].pane.here.scroll.drag(if up { 0.0 - PULL } else { PULL }, at) }
     else { b.pulls = 0; a.wins[0].front.halves[0].pane.here.scroll.let_go(at, seen) }
 }

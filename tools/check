@@ -437,6 +437,20 @@ def details(s):
     s.open("plugin:facts")
 
 
+@scene
+def bench(s):
+    """Scrolling by itself, in a folder that ends soon: every view is measured to the end."""
+    work = s.fresh()
+    for n in range(40):
+        (work / f"n {n}.txt").touch()
+    r = subprocess.run([s.program, "--bench", "1", "--renderer", "software", work], env=s.env, capture_output=True, text=True, timeout=30)
+    rows = [line.split() for line in r.stdout.splitlines() if line.startswith("software")]
+    if [(view, scroll) for _, view, scroll, *_ in rows] != [(v, k) for v in ("columns", "list", "grid") for k in ("steady", "flicks")]:
+        raise Failed(f"each view is scrolled in both ways: {r.stdout}")
+    if min(int(row[3]) for row in rows) < 10:
+        raise Failed(f"pictures go on: {r.stdout}")
+
+
 def play(name, program, keep):
     """One scene in a session of its own. Answers whether it went well, and what to say of it."""
     began, s, well = time.monotonic(), None, False
