@@ -940,6 +940,19 @@ pub fn Window.put_on_clipboard(mut w: Window, move what: Parcel) {
     w.tell(.Clipboard)
 }
 
+pub fn Window.put_text(mut w: Window, text: str) { w.put_on_clipboard(Parcel.of_text(text)) }
+pub fn Parcel.of_text(text: str) -> Parcel { let p = Parcel {}; for i in 0..5u64 { p.forms.push((TEXTS[i].clone(), text.clone())) }; p }
+/// The names that text goes by.
+pub const TEXTS: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+/// Leaves nothing on the clipboard.
+pub fn Window.clear_clipboard(mut w: Window) {
+    if w.ids.board == 0 { return }
+    if w.ids.source != 0 { w.call(w.ids.source, 1, []); w.ids.source = 0 }
+    w.copied = Parcel {}
+    w.call(w.ids.board, 1, [0, w.serial])
+    w.tell(.Clipboard)
+}
+
 /// The first of these kinds that the clipboard has, or an empty string.
 pub fn Window.clipboard_as(w: Window, kinds: [str]) -> str {
     for kind in kinds {

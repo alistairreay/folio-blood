@@ -18,6 +18,11 @@ pub enum Ask {
     Plugin(folio.plugins.Ask),
     /// Something is done to files.
     File(folio.ops.Ask),
+    /// A file was opened at a time, if the list in `data` is still the one with this number.
+    Used { data: str, path: str, at: i64, generation: i64 },
+    ForgetUsed(str),
+    /// What to show of an address that was mounted, for a pane.
+    Land { pane: u64, path: str, bare: bool, home: str },
 }
 /// `size` is the thumbnail's in the cache, `most` how many pixels are shown.
 pub struct Portrait { pub key: str, pub path: str, pub mime: str, pub size: i32, pub most: i32, pub page: Option<Paper> = .None }
@@ -33,6 +38,8 @@ pub enum Answer {
     Drove(folio.drives.Answer),
     Plugged(folio.plugins.Answer),
     Filed(folio.ops.Answer),
+    Forgot(bool),
+    Landed(u64, folio.mounter.Landing),
     Done,
 }
 
@@ -44,7 +51,7 @@ pub struct Letter { pub ticket: u64, pub answer: Answer, pub last: bool }
 /// Pictures are made by two, or by one on a small processor, where one is left for the window.
 priv const LANES: [u64; 7] = [8, 1, SMALL, 4, 2, 8, 8]
 priv const SMALL: u64 = if folio.sys.WORD == 4 { 1 } else { 2 }
-priv fn lane_of(a: Ask) -> u64 { match a { .Read(_) | .Search(_) => 0, .Count(_, _) => 1, .Picture(_) => 2, .Drive(_) => 3, .Plugin(p) => if p is .Act { .. } { 5 } else { 4 }, .File(_) => FILES } }
+priv fn lane_of(a: Ask) -> u64 { match a { .Read(_) | .Search(_) | .Used { .. } | .ForgetUsed(_) | .Land { .. } => 0, .Count(_, _) => 1, .Picture(_) => 2, .Drive(_) => 3, .Plugin(p) => if p is .Act { .. } { 5 } else { 4 }, .File(_) => FILES } }
 priv const PICTURES: u64 = 2
 priv const FILES: u64 = 6
 priv const STACK: u64 = 1048576
@@ -250,6 +257,9 @@ priv fn Worker.perform(w: Worker, move ask: Ask, job: folio.work.Job, ticket: u6
         .Drive(ask) => .Drove(folio.drives.perform(move ask, folio.sys.env("DBUS_SYSTEM_BUS_ADDRESS") ?? "unix:path=/run/dbus/system_bus_socket", job)),
         .Plugin(ask) => .Plugged(folio.plugins.perform(move ask, job)),
         .File(ask) => .Filed(folio.ops.perform(move ask, job)),
+        .Used { data, path, at, generation } => { let _ = folio.recent.record(data, path, at, generation); .Done },
+        .ForgetUsed(data) => .Forgot(folio.recent.clear(data)),
+        .Land { pane, path, bare, home } => .Landed(pane, folio.mounter.land(path, bare, home)),
         .Picture(_) => .Done,
         .Count(folders, hidden) => {
             folio.listing.count_all(folders, hidden, job) { move some => w.post(ticket, .Counted(move some), false) }

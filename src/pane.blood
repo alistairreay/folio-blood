@@ -39,6 +39,8 @@ pub struct Drawn { pub version: u64 = 0, pub from: u64 = 0, pub end: u64 = 0, pu
 priv fn Column.new(mut d: folio.desk.Desk) -> Column { let c = Column { number: d.number() }; c.folder.language = d.language.clone(); c.folder.trash = d.trash.clone(); c }
 
 pub struct Pane {
+    /// Tells it from all other panes, wherever its columns go.
+    pub id: u64 = 0,
     /// The folder itself, those above it, and the one that is selected in it.
     pub here: Column = Column {},
     pub trail: Vec<Column> = [],
@@ -75,7 +77,7 @@ pub struct Pane {
     /// Whether the folder shown answers a file chooser, and so nothing in it is chosen by itself.
     pub answers: bool = false,
 }
-pub fn Pane.new(mut d: folio.desk.Desk) -> Pane { Pane { here: Column.new(mut d), inside: Column.new(mut d) } }
+pub fn Pane.new(mut d: folio.desk.Desk) -> Pane { Pane { id: d.number(), here: Column.new(mut d), inside: Column.new(mut d) } }
 
 pub fn Pane.path(p: Pane) -> str { p.here.folder.path.clone() }
 pub fn Pane.can_back(p: Pane) -> bool { p.at > 0 }

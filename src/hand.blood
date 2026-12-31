@@ -714,7 +714,11 @@ pub fn compose(mut f: folio.front.Front, d: folio.desk.Desk, text: str, pending:
 priv fn go_typed(mut f: folio.front.Front, mut d: folio.desk.Desk, text: str) -> bool needs { folio.sys.Sys } {
     let i = f.active
     let t = std.text.trim(text).clone()
-    if t.contains("://") && !t.starts_with("file://") || t.starts_with("\\\\") { d.wants.push(.Do(number(f), .Mount(t, ""))); return true }
+    if t.contains("://") && !t.starts_with("file://") || t.starts_with("\\\\") {
+        let (address, why) = folio.mounter.server_address(t)
+        if !why.is_empty() { f.halves[i].pane.say(why); return false }
+        if !address.is_empty() { d.wants.push(.Do(number(f), .Mount(address))); return true }
+    }
     if folio.folder.is_view(t) { f.halves[i].pane.navigate(mut d, t); return f.halves[i].pane.message.is_empty() }
     let to = folio.text.clean(d.expand(t, f.halves[i].pane.path()))
     if folio.sys.is_dir(to) { f.halves[i].pane.navigate(mut d, to); return true }

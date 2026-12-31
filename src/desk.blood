@@ -24,7 +24,9 @@ pub enum Deed {
     /// Shows a file large, or stops that; and shows the one the cursor is on now.
     Preview(str), Follow(str),
     /// Connects to another machine.
-    Mount(str, str),
+    Mount(str),
+    /// Goes to a place of the sidebar: the columns begin there.
+    Go(str),
     Pin(str), Unpin(str), Hide(str), ShowInHome(str), MovePin(str, str),
     /// The drive in a row of the sidebar: mount it and go there, or let go of it.
     MountDrive { volume: str, identity: str, key: str }, Release { path: str, identity: str },

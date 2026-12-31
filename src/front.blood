@@ -110,6 +110,9 @@ pub struct Front {
     pub filters: Vec<str> = [],
     pub filter: u64 = 0,
     pub cut: Vec<str> = [],
+    pub pop: folio.popup.Popup = folio.popup.Popup.new(),
+    /// The pane that a menu is about, or a question; its half is covered by the latter.
+    pub about: u64 = 0,
     drawn: [u64; 2] = [0; 2],
     /// The size of text and the direction of reading, for finding what is under the pointer.
     text: f64 = 1.0,
@@ -224,7 +227,14 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
     f.place_side(k, whole, top, left)
     for i in 0..f.halves.len() { f.draw_half(mut k, mut d, i, again, top, scale) }
     if f.halves.len() < 2 { for n in 0..EACH { f.scene.layers[layer(1, n)].shown = false } }
+    let own = whole
+    if f.pop.dialog is .Some(q) { if q.half >= 0 && q.half.to_u64() < f.halves.len() { own = f.halves[q.half.to_u64()].box } }
+    let pop = std.mem.replace(mut f.pop, folio.popup.Popup.new())
+    pop.draw(mut f.scene, TOP, mut k, whole, own, f.epoch)
+    f.pop = pop
 }
+/// The half that shows a pane, or -1.
+pub fn Front.half_of(f: Front, pane: u64) -> i64 { for i in 0..f.halves.len() { if f.halves[i].pane.id == pane { return i.to_i64() } }; -1 }
 
 priv fn Front.side_box(f: Front, k: folio.kit.Kit) -> folio.scene.Box {
     let whole = folio.scene.box(0.0, 0.0, f.wide, f.high)
