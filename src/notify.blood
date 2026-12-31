@@ -10,6 +10,11 @@ priv const AT: str = "/org/freedesktop/Notifications"
 /// One that is ready to be sent; `owner` is whoever hears of a click on it.
 struct Ready { name: str, summary: str, body: str, show: str, urgent: bool, owner: u64 }
 
+/// A click on a notification of `owner`. The compositor lets a window come forward for `token`, which
+/// is empty when the desktop gave none.
+@derive(Eq)
+pub struct Click { pub owner: u64, pub token: str }
+
 /// The notifications of this program.
 pub struct Desktop {
     /// The call that asks what the desktop can show; 0 before that.
@@ -21,6 +26,9 @@ pub struct Desktop {
     /// Those that were sent: by the number of the call, then by the number the desktop gave them.
     priv sent: Vec<(u32, u64)> = [],
     priv shown: Vec<(u32, u64)> = [],
+    /// The one that is being clicked, and the token for it. That comes right before the click.
+    priv clicked: u32 = 0,
+    priv token: str = "",
 }
 pub fn Desktop.new() -> Desktop { Desktop {} }
 
@@ -62,8 +70,8 @@ priv fn html(s: str) -> str {
     out
 }
 
-/// Takes a message from the bus; answers who sent the notification that was just clicked.
-pub fn Desktop.receive(mut s: Desktop, mut bus: folio.bus.Bus, m: folio.bus.Message) -> Option<u64> {
+/// Takes a message from the bus; answers with the click, if it is one on a notification of ours.
+pub fn Desktop.receive(mut s: Desktop, mut bus: folio.bus.Bus, m: folio.bus.Message) -> Option<Click> {
     let at: u64 = 0
     let d = m.body.view_of()
     if m.reply_to != 0 && m.reply_to == s.asked {
@@ -79,8 +87,12 @@ pub fn Desktop.receive(mut s: Desktop, mut bus: folio.bus.Bus, m: folio.bus.Mess
         return .None
     }
     if m.kind != folio.bus.SIGNAL || m.interface != DESKTOP || !m.signature.starts_with("u") { return .None }
-    let owner = take(mut s.shown, folio.bus.number(d, mut at))
-    if m.member == "ActionInvoked" && m.signature == "us" && folio.bus.text(d, mut at) == "default" { owner } else { .None }
+    let id = folio.bus.number(d, mut at)
+    let said = if m.signature == "us" { folio.bus.text(d, mut at) } else { "" }
+    if m.member == "ActivationToken" { s.clicked = id; s.token = move said; return .None }
+    let .Some(owner) = take(mut s.shown, id) else { return .None }
+    if m.member != "ActionInvoked" || said != "default" { return .None }
+    .Some(Click { owner, token: if s.clicked == id { s.token.clone() } else { "" } })
 }
 
 priv fn take(mut list: Vec<(u32, u64)>, id: u32) -> Option<u64> {
@@ -132,8 +144,13 @@ test "a click reaches who sent the notification, once" {
         assert s.receive(mut bus, signal("NotificationClosed", 13, .None)).is_none()
         assert s.receive(mut bus, signal("ActionInvoked", 13, .Some("default"))).is_none()
         assert s.receive(mut bus, signal("ActionInvoked", 12, .Some("other"))).is_none()
-        assert s.receive(mut bus, signal("ActionInvoked", 11, .Some("default"))) == .Some(1)
+        assert s.receive(mut bus, signal("ActionInvoked", 11, .Some("default"))) == .Some(Click { owner: 1, token: "" })
         assert s.receive(mut bus, signal("ActionInvoked", 11, .Some("default"))).is_none() && s.shown.is_empty()
+        // The token that some desktops give comes before the click, and is only for that notification.
+        s.shown = [(21, 1), (22, 2)]
+        assert s.receive(mut bus, signal("ActivationToken", 22, .Some("t"))).is_none() && s.shown.len() == 2
+        assert s.receive(mut bus, signal("ActionInvoked", 21, .Some("default"))) == .Some(Click { owner: 1, token: "" })
+        assert s.receive(mut bus, signal("ActionInvoked", 22, .Some("default"))) == .Some(Click { owner: 2, token: "t" })
         assert html("Tom & Jerry <USB> &amp;") == "Tom &amp; Jerry &lt;USB&gt; &amp;amp;"
     }
 }
