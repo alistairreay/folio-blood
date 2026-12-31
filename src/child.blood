@@ -120,7 +120,7 @@ pub fn drain(mut fd: i32, mut into: std.bytes.Bytes) -> bool needs { folio.sys.S
     false
 }
 
-/// The exit code once it ended, 128 and more when a signal ended it; `.None` while it runs.
+/// The exit code once it ended, 256 and more when a signal ended it; `.None` while it runs.
 pub fn Child.ended(mut c: Child, wait: bool = false) -> Option<i32> needs { folio.sys.Sys } { folio.sys.reap(c.pid, wait) }
 
 pub struct Ran { pub code: i32, pub out: str, pub err: str }
@@ -153,9 +153,10 @@ pub fn run(move argv: Vec<str>, input: str = "", ms: i64 = 10000, cwd: str = "",
 }
 
 /// Where a program is, or an empty string. A name with a slash is a path already.
-pub fn find(name: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+pub fn find(name: str) -> str needs { folio.sys.Sys, std.sys.Env } { find_in(name, std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin") }
+pub fn find_in(name: str, dirs: str) -> str needs { folio.sys.Sys } {
     if name.contains("/") { return if folio.sys.access(name, 1) && !folio.sys.is_dir(name) { name.clone() } else { "" } }
-    for dir in (std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin").split(":") {
+    for dir in dirs.split(":") {
         let path = "$dir/$name"
         if !dir.is_empty() && folio.sys.access(path, 1) && !folio.sys.is_dir(path) { return path }
     }

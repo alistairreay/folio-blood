@@ -146,6 +146,7 @@ pub struct Mounter {
     /// Where each address was mounted: only for SFTP it can be told before.
     priv known: Vec<Known> = [],
 }
+pub fn Mounter.new() -> Mounter { Mounter {} }
 
 priv const DAEMON: str = "org.gtk.vfs.Daemon"
 priv const TRACKER: str = "org.gtk.vfs.MountTracker"
@@ -396,7 +397,7 @@ priv fn asks(member: str, prompt: str, choices: [str], flags: u32) -> folio.bus.
 test "an address is mounted unless it is already, and questions go to the window" {
     provide { std.Unsafe, folio.sys.Sys } {
         let bus = folio.bus.Bus.none()
-        let s = Mounter {}
+        let s = Mounter.new()
         let w = folio.words.Words.english()
         assert s.folder("smb://nas/media/films").is_empty() && s.folder("sftp://me@nas:2222/srv") == "${root()}/sftp:host=nas,port=2222,user=me"
         s.mount(mut bus, 4, "smb://nas/media/films", "NAS", false)

@@ -1,0 +1,1130 @@
+/// The plugins: what they add to the sidebar, the menus and the views, and running their commands.
+/// What they say is read in `folio.manifest`.
+namespace folio.plugins
+
+// ---- running a command
+
+pub struct Command { pub plugin: str, pub dir: str, pub argv: Vec<str>, pub vars: Vec<str> }
+
+priv struct Run {
+    started: bool = false,
+    late: bool = false,
+    flood: bool = false,
+    code: i32 = 0,
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The last line on standard error, which can say why it failed.
+    last: str = "",
+}
+priv fn Run.ok(r: Run) -> bool { r.started && !r.late && !r.flood && r.code == 0 }
+/// Why it gave nothing that can be used, for standard error.
+priv fn Run.why(r: Run) -> str {
+    if !r.started { "couldn't be started" } else if r.late { "took too long and was ended" } else if r.flood { "printed more than $MOST bytes" }
+        else if r.code >= 256 { "crashed" } else if r.code > 0 { "exited with ${r.code}" } else { "printed something that isn't the JSON it should be" }
+}
+
+/// What is taken of its output, and of a line of its errors.
+priv const MOST: u64 = 1048576
+priv const LINE: u64 = 1000
+/// How long polls and questions about a file may take.
+priv const POLL_MS: i64 = 10000
+priv const DETAILS_MS: i64 = 2000
+/// How often it is looked whether it is to stop, while it is silent.
+priv const LOOK_MS: i64 = 200
+
+priv fn plan(c: Command) -> Option<folio.child.Plan> needs { folio.sys.Sys } {
+    let p = folio.child.plan(c.argv.clone())
+    match folio.manifest.program(c.dir, c.argv[0]) { .Ok(path) => p.argv[0] = path, .Err(why) => { folio.manifest.complain(c.plugin, why); return .None } }
+    p.cwd = c.dir.clone()
+    p.vars = c.vars.clone()
+    // It gets a group of its own, so that ending it ends all it started.
+    p.detached = true
+    .Some(p)
+}
+
+/// Runs a command to its end, but no longer than `ms`, unless that is negative.
+priv fn execute(c: Command, ms: i64, job: folio.work.Job) -> Run needs { folio.sys.Sys } {
+    let r = Run {}
+    if job.stopped() { return r }
+    let .Some(p) = plan(c) else { return r }
+    p.out = .Pipe
+    p.err = .Pipe
+    let child = match folio.child.start(p) {
+        .Ok(child) => child,
+        .Err(e) => { folio.manifest.complain(c.plugin, "${p.argv[0]} couldn't be started: ${folio.sys.reason(e)}"); return r },
+    }
+    r.started = true
+    let said = std.bytes.Bytes.new()
+    let until = folio.sys.now_ms() + ms
+    let code: Option<i32> = .None
+    let pause: i64 = 1
+    while code.is_none() {
+        let left = if ms < 0 { LOOK_MS } else { until - folio.sys.now_ms() }
+        if left <= 0 { r.late = true }
+        if r.late || r.flood || job.stopped() { let _ = folio.sys.Sys.kill(-child.pid, 9) }
+        // It mostly ends as its output does; from then on its end is looked for, ever less often.
+        let open = child.out >= 0 || child.err >= 0
+        if !open { pause = std.num.min(pause * 2, LOOK_MS) }
+        let _ = hear(mut child, mut r, mut said, c.plugin, std.num.clamp(left, 1, if open { LOOK_MS } else { pause }))
+        code = child.ended()
+    }
+    // What it left running in the background goes with it, and what is still on the way is read: no
+    // more than a pipe holds, as one may have got away and go on writing.
+    let _ = folio.sys.Sys.kill(-child.pid, 9)
+    for _ in 0..16 { if !hear(mut child, mut r, mut said, c.plugin, 0) { break } }
+    lines(mut said, mut r, c.plugin, true)
+    for fd in [child.out, child.err] { if fd >= 0 { let _ = folio.sys.Sys.close(fd) } }
+    r.code = code ?? 0
+    r
+}
+
+/// Takes what it says next. False when that is nothing.
+priv fn hear(mut child: folio.child.Child, mut r: Run, mut said: std.bytes.Bytes, plugin: str, ms: i64) -> bool needs { folio.sys.Sys } {
+    let fds: [folio.sys.PollFd; 2] = [folio.sys.PollFd { fd: child.out, events: 1, revents: 0 }, folio.sys.PollFd { fd: child.err, events: 1, revents: 0 }]
+    if folio.sys.Sys.poll(mut fds, ms.to_i32()) <= 0 { return false }
+    if fds[0].revents != 0 && !r.flood { let _ = folio.child.drain(mut child.out, mut r.out); r.flood = r.out.len() > MOST }
+    if fds[1].revents != 0 { let _ = folio.child.drain(mut child.err, mut said); lines(mut said, mut r, plugin, false) }
+    true
+}
+
+/// Passes on its errors, a line at a time. One that never ends is cut, so that it can't fill memory.
+priv fn lines(mut said: std.bytes.Bytes, mut r: Run, plugin: str, all: bool) needs { folio.sys.Sys } {
+    let d = said.view_of().to_vec()
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() && !all { break }
+        let line = std.text.trim(std.text.from_utf8_lossy(d[at..std.num.min(end, at + LINE)]))
+        if !line.is_empty() { folio.manifest.complain(plugin, line); r.last = line }
+        at = end + 1
+    }
+    said.clear()
+    if at < d.len() { said.push_bytes(d[at..std.num.min(d.len(), at + LINE)]) }
+}
+
+// ---- for threads
+
+pub enum Ask {
+    Read { number: u64, folders: Vec<str>, language: str, path: str },
+    Poll(Command),
+    /// What a plugin says about a file.
+    Describe { key: str, number: u64, command: Command },
+    /// Something the user picked, which takes as long as it takes. It needs threads that none of the
+    /// others wait for.
+    Act { number: u64, label: str, detach: bool, command: Command },
+}
+pub enum Answer {
+    Read { number: u64, manifests: Vec<folio.manifest.Manifest> },
+    Polled { command: Command, output: Option<folio.manifest.Output>, why: str },
+    Described { key: str, number: u64, rows: Option<Vec<(folio.manifest.Text, str)>>, why: str },
+    Acted { number: u64, reply: folio.manifest.Reply, failed: folio.words.Said },
+}
+
+pub fn perform(move ask: Ask, job: folio.work.Job) -> Answer needs { folio.sys.Sys } {
+    match move ask {
+        .Read { number, folders, language, path } => .Read { number, manifests: folio.manifest.read(folders, language, path) },
+        .Poll(c) => {
+            let r = execute(c, POLL_MS, job)
+            let output: Option<folio.manifest.Output> = if r.ok() { folio.manifest.output(r.out.view_of()) } else { .None }
+            if output.clone() is .Some(o) {
+                for i in mut o.items { i.icon = folio.manifest.icon(c.dir, i.icon) }
+                for m in mut o.marks { if !m.icon.is_empty() { m.icon = folio.manifest.icon(c.dir, m.icon) } }
+                output = .Some(o)
+            }
+            .Polled { command: c, output, why: r.why() }
+        },
+        .Describe { key, number, command } => {
+            let r = execute(command, DETAILS_MS, job)
+            .Described { key, number, rows: if r.ok() { folio.manifest.details(r.out.view_of()) } else { .None }, why: r.why() }
+        },
+        .Act { number, label, detach, command } => {
+            let (reply, failed) = if detach { (folio.manifest.Reply {}, launch(command, label)) } else { act(command, label, job) }
+            .Acted { number, reply, failed }
+        },
+    }
+}
+
+/// Starts a program with a window of its own, and leaves it alone.
+priv fn launch(c: Command, label: str) -> folio.words.Said needs { folio.sys.Sys } {
+    let .Some(p) = plan(c) else { return folio.words.said("%1 couldn't be started.", [label.clone()]) }
+    match folio.child.start(p) { .Ok(_) => folio.words.nothing(), .Err(e) => folio.words.said("%1 couldn't be started: %2", [label.clone(), folio.sys.reason(e)]) }
+}
+
+priv fn act(c: Command, label: str, job: folio.work.Job) -> (folio.manifest.Reply, folio.words.Said) needs { folio.sys.Sys } {
+    let r = execute(c, -1, job)
+    let reply = if r.flood { folio.manifest.Reply {} } else { folio.manifest.reply(r.out.view_of()) }
+    if r.ok() || !reply.error.is_empty() { return (reply, folio.words.nothing()) }
+    let label = label.clone()
+    (folio.manifest.Reply {}, if !r.last.is_empty() { folio.words.said("%1: %2", [label, r.last.clone()]) }
+        else if !r.started { folio.words.said("%1 couldn't be started.", [label]) }
+        else if r.flood { folio.words.said("%1 printed too much.", [label]) }
+        else if r.code >= 256 { folio.words.said("%1 crashed.", [label]) }
+        else { folio.words.said("%1 stopped with code %2.", [label, "${r.code}"]) })
+}
+
+// ---- what is shown
+
+/// An item, in the sidebar or in a view. Its `path` is `plugin:<id>/<item>`.
+@derive(Eq)
+pub struct Row {
+    pub plugin: str,
+    pub id: str,
+    pub path: str,
+    pub name: str,
+    /// The name of one of Folio's icons, or the path of an SVG to draw in the theme's color.
+    pub icon: str,
+    pub subtitle: str,
+    pub details: Vec<(str, str)>,
+    /// The folder it opens, or the address it mounts.
+    pub folder: str = "",
+    pub mount: str = "",
+    /// It is there because it was opened, and can be taken away.
+    pub forgettable: bool = false,
+}
+/// The folder in which its row is lit.
+pub fn Row.root(r: Row, m: folio.mounter.Mounter) -> str needs { folio.sys.Sys } { if r.mount.is_empty() { r.folder.clone() } else { m.folder(r.mount) } }
+
+/// The row that leads to a plugin's view.
+@derive(Eq)
+pub struct Door { pub path: str, pub name: str, pub icon: str, pub count: u64 }
+@derive(Eq)
+pub struct Section { pub id: str, pub title: str, pub rows: Vec<Row>, pub view: Option<Door> }
+/// What is said about the sidebar's row of a folder.
+@derive(Eq)
+pub struct Mark { pub path: str, pub status: str, pub tone: str, pub icon: str }
+/// All that a plugin lists. Its `path` is `plugin:<id>`.
+@derive(Eq)
+pub struct Page { pub path: str, pub title: str, pub empty: str, pub rows: Vec<Row> }
+
+/// An entry of a menu; with `targets` it is a menu of its own.
+@derive(Eq)
+pub struct Entry { pub plugin: str, pub id: str, pub label: str, pub share: bool, pub targets: Vec<(str, str)> = [] }
+
+/// Something that was begun: 0 when it wasn't. `busy` is what the status bar says until it is in `finished`.
+pub struct Started { pub number: u64 = 0, pub busy: folio.words.Said = folio.words.nothing() }
+/// How it ended, and what is to be done now. An error stands alone.
+pub struct Outcome { pub error: folio.words.Said, pub notice: str = "", pub copy: str = "", pub path: str = "" }
+
+/// The file a window shows details of.
+struct Look { window: u64, path: str, kinds: Vec<str>, modified: i64 }
+struct Acting { number: u64, key: str, plugin: str, detach: bool }
+
+pub struct Plugins {
+    pub sections: Vec<Section> = [],
+    pub marks: Vec<Mark> = [],
+    pub pages: Vec<Page> = [],
+    /// Something above is new since this was last set back, or something said about a file.
+    pub changed: bool = false,
+    pub described: bool = false,
+    pub wanted: Vec<Ask> = [],
+    pub finished: Vec<(u64, Outcome)> = [],
+    priv home: str,
+    /// Folio's settings, where it is kept what was opened.
+    priv settings: str,
+    priv folders: Vec<str>,
+    /// Where programs are looked for.
+    priv path: str,
+    priv language: str,
+    priv number: u64 = 0,
+    /// The newest reading; older ones come to nothing. Whether all are polled after it.
+    priv reading: u64 = 0,
+    priv poll_all: bool = false,
+    priv manifests: Vec<folio.manifest.Manifest> = [],
+    priv outputs: Vec<(str, folio.manifest.Output)> = [],
+    priv due: Vec<(str, i64)> = [],
+    priv polling: Vec<str> = [],
+    /// Those that were complained about, for their polls and for their details.
+    priv failing: Vec<str> = [],
+    priv silent: Vec<str> = [],
+    /// What was said about files, by plugin, path and time.
+    priv known: Map<str, Vec<(folio.manifest.Text, str)>> = Map.new(),
+    priv asking: Vec<(str, u64)> = [],
+    priv looks: Vec<Look> = [],
+    priv acting: Vec<Acting> = [],
+    /// Picked again while it still ran.
+    priv queue: Vec<(str, Ask)> = [],
+}
+
+/// Where plugins are: those that come in packages, and the user's own.
+pub fn folders(home: str) -> Vec<str> needs { folio.sys.Sys, std.sys.Env } {
+    [std.sys.Env.var_non_empty("FOLIO_PLUGINS_PATH") ?? folio.words.share("plugins"), "${std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"}/folio/plugins"]
+}
+
+/// `settings` is Folio's own file of settings, `path` is `PATH`.
+pub fn Plugins.new(home: str, settings: str, folders: Vec<str>, path: str, language: str) -> Plugins needs { folio.sys.Sys } {
+    let s = Plugins { home: home.clone(), settings: settings.clone(), folders: folders.clone(), path: path.clone(), language: language.clone() }
+    s.migrate()
+    s.refresh()
+    s
+}
+
+/// Reads and asks everything anew, about files too.
+pub fn Plugins.refresh(mut s: Plugins) {
+    s.known = Map.new()
+    s.asking = []
+    s.reload(true)
+}
+/// What plugins said is said in the new language, without asking them again.
+pub fn Plugins.speak(mut s: Plugins, language: str) {
+    if language == s.language { return }
+    s.language = language.clone()
+    s.reload(false)
+}
+priv fn Plugins.reload(mut s: Plugins, poll: bool) {
+    s.poll_all = s.poll_all || poll
+    s.reading = s.next()
+    s.wanted.push(.Read { number: s.reading, folders: s.folders.clone(), language: s.language.clone(), path: s.path.clone() })
+}
+priv fn Plugins.next(mut s: Plugins) -> u64 { s.number += 1; s.number }
+
+priv fn Plugins.manifest(s: Plugins, id: str) -> Option<folio.manifest.Manifest> { for m in s.manifests { if m.id == id { return .Some(m.clone()) } }; .None }
+priv fn Plugins.output(s: Plugins, id: str) -> Option<folio.manifest.Output> { for (o, output) in s.outputs { if o == id { return .Some(output.clone()) } }; .None }
+priv fn Plugins.command(s: Plugins, m: folio.manifest.Manifest, argv: Vec<str>) -> Command {
+    Command { plugin: m.id.clone(), dir: m.dir.clone(), argv: argv.clone(), vars: ["FOLIO_PLUGIN_DIR=${m.dir}", "FOLIO_LANGUAGE=${s.language}"] }
+}
+
+/// A plugin's text in the user's language.
+priv fn say(m: folio.manifest.Manifest, t: folio.manifest.Text) -> str { if t.is_empty() { "" } else { m.words.fill(m.words.tr(t.parts[0]), t.parts[1..].to_vec()) } }
+priv fn rows_of(m: folio.manifest.Manifest, rows: [(folio.manifest.Text, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (label, value) in rows { out.push((say(m, label), value.clone())) }
+    out
+}
+
+/// Takes back what a thread did.
+pub fn Plugins.done(mut s: Plugins, move a: Answer) needs { folio.sys.Sys } {
+    match move a {
+        .Read { number, manifests } => { if number == s.reading { s.apply(move manifests) } },
+        .Polled { command, output, why } => s.polled(command, move output, why),
+        .Described { key, number, rows, why } => s.told(key, number, move rows, why),
+        .Acted { number, reply, failed } => s.acted(number, reply, move failed),
+    }
+}
+
+priv fn Plugins.apply(mut s: Plugins, move manifests: Vec<folio.manifest.Manifest>) needs { folio.sys.Sys } {
+    let before = std.mem.replace(mut s.manifests, move manifests)
+    s.due = []
+    let ids: Vec<str> = []
+    for m in s.manifests { ids.push(m.id.clone()) }
+    for m in before {
+        let same = false
+        for n in s.manifests { if n.id == m.id && n.dir == m.dir && n.details == m.details && n.details_for == m.details_for { same = true } }
+        if !same { s.unlearn(m.id) }
+    }
+    let now = folio.sys.now_ms()
+    for m in s.manifests.clone() {
+        if m.poll.is_empty() { ids.retain { i => i != m.id }; continue }
+        s.due.push((m.id.clone(), now + m.every * 1000))
+        let known = false
+        for b in before { if b.id == m.id { known = true } }
+        if s.poll_all || !known { s.poll(m) }
+    }
+    // What those said that went away goes with them.
+    s.outputs.retain { o => ids.contains(o.0) }
+    s.poll_all = false
+    s.rebuild()
+    s.described = true
+    s.describe_all()
+}
+
+// ---- polls
+
+/// When `tick` is to be called next.
+pub fn Plugins.when(s: Plugins) -> Option<i64> {
+    let out: Option<i64> = .None
+    for (_, at) in s.due { if at < (out ?? std.i64.MAX) { out = .Some(at) } }
+    out
+}
+/// Polls those whose time has come.
+pub fn Plugins.tick(mut s: Plugins, now: i64) {
+    for i in 0..s.due.len() {
+        if s.due[i].1 > now { continue }
+        let .Some(m) = s.manifest(s.due[i].0) else { continue }
+        s.due[i].1 = now + m.every * 1000
+        s.poll(m)
+    }
+}
+/// One at a time: while the last one still runs there is no other.
+priv fn Plugins.poll(mut s: Plugins, m: folio.manifest.Manifest) {
+    if m.poll.is_empty() || s.polling.contains(m.id) { return }
+    s.polling.push(m.id.clone())
+    s.wanted.push(.Poll(s.command(m, m.poll)))
+}
+
+priv fn Plugins.polled(mut s: Plugins, c: Command, move output: Option<folio.manifest.Output>, why: str) needs { folio.sys.Sys } {
+    s.polling.retain { p => p != c.plugin }
+    let .Some(m) = s.manifest(c.plugin) else { return }
+    // Another manifest was read meanwhile: what the old one's command said is dropped, and the new one's asked.
+    if m.dir != c.dir || m.poll != c.argv { s.poll(m); return }
+    let before = if s.output(m.id) is .Some(o) { o.print } else { 0 }
+    s.outputs.retain { o => o.0 != m.id }
+    // A failed poll is an empty answer, and says why once.
+    let failed = output.is_none()
+    if failed && !s.failing.contains(m.id) { folio.manifest.complain(m.id, "its poll $why") }
+    s.failing.retain { f => f != m.id }
+    if failed { s.failing.push(m.id.clone()) }
+    let after = if output.clone() is .Some(o) { let print = o.print; s.outputs.push((m.id.clone(), o)); print } else { 0 }
+    // How a file stands can change with the plugin's state while the file doesn't, as when Dropbox is
+    // done with it.
+    if before != after && !m.details.is_empty() { s.unlearn(m.id); s.described = true; s.describe_all() }
+    s.rebuild()
+}
+
+// ---- sections, marks and views
+
+priv fn Plugins.row(s: Plugins, m: folio.manifest.Manifest, i: folio.manifest.Item) -> Row {
+    let row = Row {
+        plugin: m.id.clone(), id: i.id.clone(), path: "plugin:${m.id}/${i.id}", name: i.name.clone(), icon: i.icon.clone(), subtitle: say(m, i.subtitle), details: rows_of(m, i.details),
+        forgettable: if m.section is .Some(x) { x.opened } else { false },
+    }
+    match i.open {
+        // Only an absolute path is a folder.
+        .Path(p) => { let p = folio.text.expand(p, s.home); if p.starts_with("/") { row.folder = folio.text.clean(p) } },
+        .Mount { url, .. } => row.mount = url.clone(),
+        _ => {},
+    }
+    row
+}
+
+priv fn Plugins.rebuild(mut s: Plugins) needs { folio.sys.Sys } {
+    let sections: Vec<Section> = []
+    let marks: Vec<Mark> = []
+    let pages: Vec<Page> = []
+    for m in s.manifests {
+        let output = s.output(m.id) ?? folio.manifest.Output {}
+        let rows: Vec<Row> = []
+        for i in output.items { rows.push(s.row(m, i)) }
+        let door: Option<Door> = .None
+        if m.view is .Some(v) {
+            let path = "plugin:${m.id}"
+            door = .Some(Door { path: path.clone(), name: m.words.tr(v.label), icon: v.icon.clone(), count: rows.len() })
+            pages.push(Page { path, title: m.words.tr(v.title), empty: if v.empty.is_empty() { "" } else { m.words.tr(v.empty) }, rows: rows.clone() })
+        }
+        if m.section is .Some(x) {
+            if !rows.is_empty() {
+                if x.opened { rows = pick(rows, s.opened(m.id), x.limit) }
+                sections.push(Section { id: m.id.clone(), title: m.words.tr(x.title), rows, view: door })
+            }
+        }
+        for k in output.marks {
+            let path = folio.text.clean(folio.text.expand(k.path, s.home))
+            // Where two plugins mark the same row, the first counts.
+            let taken = false
+            for other in marks { if other.path == path { taken = true } }
+            if !taken { marks.push(Mark { path, status: say(m, k.status), tone: k.tone.clone(), icon: k.icon.clone() }) }
+        }
+    }
+    if sections == s.sections && marks == s.marks && pages == s.pages { return }
+    s.sections = sections
+    s.marks = marks
+    s.pages = pages
+    s.changed = true
+}
+/// Those rows that were opened, the latest first.
+priv fn pick(rows: [Row], opened: [str], limit: u64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for id in opened { for r in rows { if r.id == id && out.len() < limit { out.push(r.clone()) } } }
+    out
+}
+
+/// What a plugin says about an item, given its row's path.
+pub fn Plugins.item(s: Plugins, path: str) -> Option<folio.manifest.Item> {
+    let (plugin, id) = split(path)
+    let .Some(o) = s.output(plugin) else { return .None }
+    for i in o.items { if i.id == id { return .Some(i.clone()) } }
+    .None
+}
+priv fn split(path: str) -> (str, str) { if path.starts_with("plugin:") { let rest = path[7..].clone(); (folio.text.before(rest, "/"), folio.text.after(rest, "/")) } else { ("", "") } }
+
+pub fn Plugins.page(s: Plugins, path: str) -> Option<Page> { for p in s.pages { if p.path == path { return .Some(p.clone()) } }; .None }
+
+/// What a plugin calls the machine that is mounted in this folder, or an empty string.
+pub fn Plugins.name_of_mount(s: Plugins, m: folio.mounter.Mounter, folder: str) -> str needs { folio.sys.Sys } {
+    for (_, o) in s.outputs { for i in o.items { if i.open is .Mount { url, .. } { if m.folder(url) == folder { return i.name.clone() } } } }
+    ""
+}
+
+// ---- menus
+
+/// Whether a pattern with `*` and `?` fits a type.
+priv fn matches(pattern: [u8], s: [u8]) -> bool {
+    if pattern.is_empty() { return s.is_empty() }
+    if pattern[0] == '*' { return matches(pattern[1..], s) || !s.is_empty() && matches(pattern, s[1..]) }
+    !s.is_empty() && (pattern[0] == '?' || pattern[0] == s[0]) && matches(pattern[1..], s[1..])
+}
+/// Whether something is for a file, given its type and all that this is a kind of.
+priv fn Plugins.fits(s: Plugins, to: folio.manifest.Scope, path: str, kinds: [str]) -> bool {
+    let inside = to.under.is_empty()
+    for u in to.under { if path.starts_with("${folio.text.trim_slash(folio.text.clean(folio.text.expand(u, s.home)))}/") { inside = true } }
+    if !inside || to.types.is_empty() { return inside }
+    for t in to.types { for k in kinds { if matches(t, k) { return true } } }
+    false
+}
+
+/// The entries for these files. `kinds` has for each its type, by its name alone, and what this is a
+/// kind of; a folder is `inode/directory`. Plain entries come first, then menus.
+pub fn Plugins.entries(s: Plugins, paths: [str], kinds: [Vec<str>]) -> Vec<Entry> {
+    let plain: Vec<Entry> = []
+    let menus: Vec<Entry> = []
+    for m in s.manifests {
+        let output = s.output(m.id)
+        // With a poll there are entries only while that works, and then those it names, if it does.
+        if !m.poll.is_empty() && output.is_none() { continue }
+        let output = output ?? folio.manifest.Output {}
+        for a in m.actions {
+            if output.actions is .Some(ids) { if !ids.contains(a.id) { continue } }
+            let ok = !paths.is_empty() && !(a.single && paths.len() > 1)
+            for i in 0..paths.len() { if a.files && kinds[i].contains("inode/directory") || !s.fits(a.fits, paths[i], kinds[i]) { ok = false } }
+            if !ok { continue }
+            let e = Entry { plugin: m.id.clone(), id: a.id.clone(), label: m.words.tr(a.label), share: a.share }
+            if !a.to_items && a.targets.is_empty() { plain.push(e); continue }
+            if a.to_items { for i in output.items { e.targets.push((i.id.clone(), i.name.clone())) } }
+            for (id, name) in a.targets { e.targets.push((id.clone(), m.words.tr(name))) }
+            if !e.targets.is_empty() { menus.push(e) }
+        }
+    }
+    plain.append_cloned(menus)
+    plain
+}
+
+/// Does what was picked, for one of its targets if it has any.
+pub fn Plugins.act(mut s: Plugins, plugin: str, action: str, paths: [str], target: str) -> Started {
+    let .Some(m) = s.manifest(plugin) else { return Started {} }
+    for a in m.actions {
+        if a.id != action || paths.is_empty() { continue }
+        let c = s.command(m, a.command)
+        for p in paths { c.argv.push(p.clone()) }
+        let name = folio.text.name_of(paths[0])
+        if a.to_items || !a.targets.is_empty() {
+            let to = ""
+            for (id, n) in a.targets { if id == target { to = m.words.tr(n) } }
+            if a.to_items { if s.item("plugin:$plugin/$target") is .Some(i) { to = i.name } }
+            if to.is_empty() { return Started {} }
+            c.vars.push("FOLIO_TARGET=$target")
+            c.vars.push("FOLIO_TARGET_NAME=$to")
+            name = to
+        }
+        let number = s.begin("$plugin/$action", m.words.tr(a.label), c, a.detach)
+        let busy = if a.busy.is_empty() { folio.words.nothing() } else { folio.words.verbatim(m.words.fill(m.words.tr(a.busy), [name])) }
+        return Started { number, busy }
+    }
+    Started {}
+}
+
+/// Runs the command of an item that has one.
+pub fn Plugins.run(mut s: Plugins, path: str) -> Started {
+    let .Some(m) = s.manifest(split(path).0) else { return Started {} }
+    let .Some(i) = s.item(path) else { return Started {} }
+    if i.open is .Run(argv) { return Started { number: s.begin(path, i.name, s.command(m, argv), false), busy: folio.words.said("Opening %1…", [i.name.clone()]) } }
+    Started {}
+}
+
+/// Picked a second time, it waits until the first is done.
+priv fn Plugins.begin(mut s: Plugins, key: str, label: str, c: Command, detach: bool) -> u64 {
+    let number = s.next()
+    let busy = false
+    for a in s.acting { if a.key == key { busy = true } }
+    s.acting.push(Acting { number, key: key.clone(), plugin: c.plugin.clone(), detach })
+    let ask: Ask = .Act { number, label: label.clone(), detach, command: c.clone() }
+    if busy { s.queue.push((key.clone(), move ask)) } else { s.wanted.push(move ask) }
+    number
+}
+
+priv fn Plugins.acted(mut s: Plugins, number: u64, reply: folio.manifest.Reply, move failed: folio.words.Said) {
+    let at: u64 = 0
+    while at < s.acting.len() && s.acting[at].number != number { at += 1 }
+    let a = s.acting.try_remove(at) ?? return
+    let m = s.manifest(a.plugin) ?? folio.manifest.Manifest {}
+    let o = Outcome { error: failed }
+    if !reply.error.is_empty() { o.error = folio.words.verbatim(say(m, reply.error)) }
+    // A failure does nothing else it asks for.
+    if o.error.is_empty() {
+        o.notice = say(m, reply.notice)
+        o.copy = reply.copy.clone()
+        o.path = folio.text.expand(reply.path, s.home)
+    }
+    s.finished.push((number, o))
+    // What it changed shows at once.
+    if !a.detach { s.poll(m) }
+    let i: u64 = 0
+    while i < s.queue.len() && s.queue[i].0 != a.key { i += 1 }
+    if s.queue.try_remove(i) is .Some((_, ask)) { s.wanted.push(ask) }
+}
+
+// ---- what is said about files
+
+/// How many files are asked about at once. The next is the one that is shown then: those that were
+/// passed by meanwhile aren't asked about.
+priv const AT_ONCE: u64 = 8
+/// Enough for the folders gone through lately.
+priv const KEPT: u64 = 5000
+
+priv fn key_of(plugin: str, path: str, modified: i64) -> str { "$plugin\n$path\n$modified" }
+
+/// A window shows the details of this file, of these kinds, as it was changed last.
+pub fn Plugins.describe(mut s: Plugins, window: u64, path: str, kinds: [str], modified: i64) {
+    s.look_away(window)
+    s.looks.push(Look { window, path: path.clone(), kinds: kinds.to_vec(), modified })
+    s.describe_all()
+}
+/// It doesn't any longer.
+pub fn Plugins.look_away(mut s: Plugins, window: u64) { s.looks.retain { l => l.window != window } }
+
+/// The rows that are known by now; `described` says when there may be more.
+pub fn Plugins.details(s: Plugins, path: str, modified: i64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in s.manifests { if s.known.get_view(key_of(m.id, path, modified)) is .Some(rows) { out.append_cloned(rows_of(m, rows.view_of())) } }
+    out
+}
+
+priv fn Plugins.describe_all(mut s: Plugins) {
+    let asks: Vec<Ask> = []
+    for l in s.looks {
+        for m in s.manifests {
+            if m.details.is_empty() || s.asking.len() >= AT_ONCE || !s.fits(m.details_for, l.path, l.kinds) { continue }
+            let key = key_of(m.id, l.path, l.modified)
+            let asked = s.known.contains(key)
+            for a in s.asking { if a.0 == key { asked = true } }
+            if asked { continue }
+            let c = s.command(m, m.details)
+            c.argv.push(l.path.clone())
+            s.number += 1
+            s.asking.push((key.clone(), s.number))
+            asks.push(.Describe { key, number: s.number, command: c })
+        }
+    }
+    for a in move asks { s.wanted.push(move a) }
+}
+
+priv fn Plugins.told(mut s: Plugins, key: str, number: u64, move rows: Option<Vec<(folio.manifest.Text, str)>>, why: str) needs { folio.sys.Sys } {
+    let n = s.asking.len()
+    s.asking.retain { a => a.1 != number }
+    // It was forgotten meanwhile, so this may be older than what is asked for now.
+    if s.asking.len() == n { return }
+    let plugin = folio.text.before(key, "\n")
+    // One that fails has no rows for the file, and says why once.
+    if rows.is_none() && !s.silent.contains(plugin) { folio.manifest.complain(plugin, "its details command $why") }
+    s.silent.retain { p => p != plugin }
+    if rows.is_none() { s.silent.push(plugin) }
+    if s.known.len() >= KEPT { s.known = Map.new() }
+    let _ = s.known.insert(key.clone(), rows ?? [])
+    s.described = true
+    s.describe_all()
+}
+
+/// Forgets what a plugin said about files, also what is on its way.
+priv fn Plugins.unlearn(mut s: Plugins, plugin: str) {
+    let start = "$plugin\n"
+    let gone: Vec<str> = []
+    for key in s.known.keys_view() { if key.starts_with(start) { gone.push(key.clone()) } }
+    for key in gone { let _ = s.known.remove(key) }
+    s.asking.retain { a => !a.0.starts_with(start) }
+}
+
+// ---- what was opened
+
+/// The values of an array in an INI file, as the original's settings write one: `name\1\id=…`.
+priv fn array(text: str, section: str, name: str, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let here = false
+    for line in text.split("\n") {
+        if line.starts_with("[") { here = line == "[$section]"; continue }
+        let key = folio.text.before(line, "=")
+        if here && key.starts_with(name) && key.ends_with("\\$field") { out.push(unquoted(folio.text.after(line, "="))) }
+    }
+    out
+}
+priv fn unquoted(s: str) -> str {
+    if s.len() < 2 || !s.starts_with("\"") { return s.clone() }
+    let inner = s[1..s.len() - 1].clone()
+    let parts: Vec<str> = []
+    for p in inner.split("\\\\") { parts.push(std.text.replace(p, "\\\"", "\"")) }
+    std.text.join(parts, "\\")
+}
+priv fn quoted(s: str) -> str {
+    let plain = !s.is_empty()
+    for i in 0..s.len() { let c = s.byte(i); if c == '"' || c == '\\' || c == ',' || c == ';' || c == '=' || c <= ' ' { plain = false } }
+    if plain { s.clone() } else { "\"${std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\"")}\"" }
+}
+/// The settings, with these as what was opened of a plugin.
+priv fn with_opened(text: str, plugin: str, ids: [str]) -> str {
+    let new: Vec<str> = []
+    for i in 0..ids.len() { new.push("$plugin\\${i + 1}\\id=${quoted(ids[i])}") }
+    if !ids.is_empty() { new.push("$plugin\\size=${ids.len()}") }
+    let out: Vec<str> = []
+    let here = false
+    let found = ids.is_empty()
+    for line in text.split("\n") {
+        let head = line.starts_with("[")
+        if !head && here && line.starts_with("$plugin\\") { continue }
+        out.push(line.clone())
+        if head { here = line == "[opened]" }
+        if head && here { found = true; out.append_cloned(new) }
+    }
+    if found { return std.text.join(out, "\n") }
+    let rest = std.text.trim(text)
+    "$rest${if rest.is_empty() { "" } else { "\n\n" }}[opened]\n${std.text.join(new, "\n")}\n"
+}
+
+/// The items of a plugin that were opened, the latest first.
+priv fn Plugins.opened(s: Plugins, plugin: str) -> Vec<str> needs { folio.sys.Sys } { array(folio.sys.read_text(s.settings), "opened", "$plugin\\", "id") }
+priv fn Plugins.keep(mut s: Plugins, plugin: str, ids: [str]) needs { folio.sys.Sys } {
+    let _ = folio.sys.make_dirs(folio.text.parent_of(s.settings))
+    let _ = folio.sys.replace_file(s.settings, with_opened(folio.sys.read_text(s.settings), plugin, ids))
+}
+
+/// Remembers that an item was opened. To be called when it is asked for, not once it is open: a
+/// machine that is asleep is still the one to try again.
+pub fn Plugins.remember(mut s: Plugins, path: str) needs { folio.sys.Sys } {
+    let (plugin, id) = split(path)
+    let .Some(m) = s.manifest(plugin) else { return }
+    if id.is_empty() || !(if m.section is .Some(x) { x.opened } else { false }) { return }
+    let ids: Vec<str> = [id.clone()]
+    // Enough to bring back what went away for a while.
+    for other in s.opened(plugin) { if other != id && ids.len() < 20 { ids.push(other.clone()) } }
+    s.keep(plugin, ids)
+    s.rebuild()
+}
+pub fn Plugins.forget(mut s: Plugins, path: str) needs { folio.sys.Sys } {
+    let (plugin, id) = split(path)
+    let ids = s.opened(plugin)
+    if !ids.contains(id) { return }
+    s.keep(plugin, ids.filter { i => i != id })
+    s.rebuild()
+}
+
+/// Before there were plugins, Folio itself remembered the machines that were opened, by the names that
+/// the plugin has for them.
+priv fn Plugins.migrate(mut s: Plugins) needs { folio.sys.Sys } {
+    let text = folio.sys.read_text(s.settings)
+    if !text.contains("[opened-machines]") { return }
+    let old = array(text, "opened-machines", "", "host")
+    let out: Vec<str> = []
+    let here = false
+    for line in text.split("\n") {
+        if line.starts_with("[") { here = line == "[opened-machines]" }
+        if !here { out.push(line.clone()) }
+    }
+    let rest = std.text.join(out, "\n")
+    if array(rest, "opened", "tailscale\\", "id").is_empty() { rest = with_opened(rest, "tailscale", old) }
+    let _ = folio.sys.replace_file(s.settings, rest)
+}
+
+// ---- tests, with plugins in a folder below /tmp
+
+priv struct Trial { dir: str, s: Plugins }
+priv fn trial(name: str, language: str = "en") -> Trial needs { folio.sys.Sys } {
+    let dir = folio.pretend.folder("plugins-$name")
+    Trial { s: Plugins.new(dir, "$dir/folio.conf", ["$dir/plugins"], PROGRAMS, language), dir }
+}
+priv const PROGRAMS: str = "/usr/local/bin:/usr/bin:/bin"
+priv fn Trial.plugin(t: Trial, id: str, manifest: str, files: Vec<(str, str)>) needs { folio.sys.Sys } { folio.pretend.plugin("${t.dir}/plugins", id, manifest, files.view_of()) }
+priv fn Trial.end(t: Trial) needs { folio.sys.Sys } { folio.pretend.clear(t.dir) }
+/// Does what is wanted, as the threads would, until nothing is.
+priv fn Trial.work(mut t: Trial) needs { folio.sys.Sys } { while !t.s.wanted.is_empty() { let all = t.answers(); for a in move all { t.s.done(move a) } } }
+priv fn Trial.answers(mut t: Trial) -> Vec<Answer> needs { folio.sys.Sys } {
+    let job = folio.work.Job.new()
+    let out: Vec<Answer> = []
+    for a in move std.mem.replace(mut t.s.wanted, []) { out.push(perform(move a, job)) }
+    job.release()
+    out
+}
+/// What came of the last thing that was begun.
+priv fn Trial.outcome(mut t: Trial, started: Started) -> Outcome needs { folio.sys.Sys } {
+    t.work()
+    for (number, o) in t.s.finished { if number == started.number { return Outcome { error: o.error.clone(), notice: o.notice.clone(), copy: o.copy.clone(), path: o.path.clone() } } }
+    Outcome { error: folio.words.verbatim("nothing ended") }
+}
+priv fn Trial.names(t: Trial, id: str) -> Vec<str> { let out: Vec<str> = []; if t.s.page("plugin:$id") is .Some(p) { for r in p.rows { out.push(r.name.clone()) } }; out }
+priv fn Trial.shown(t: Trial, id: str) -> Vec<str> { let out: Vec<str> = []; for x in t.s.sections { if x.id == id { for r in x.rows { out.push(r.name.clone()) } } }; out }
+priv fn lines_of(path: str) -> Vec<str> needs { folio.sys.Sys } { std.text.trim(folio.sys.read_text(path)).split("\n").filter { l => !l.is_empty() } }
+priv fn english(s: folio.words.Said) -> str { folio.words.Words.english().say(s) }
+
+/// Runs a command of the plugin in `dir`.
+priv fn run(dir: str, argv: Vec<str>, ms: i64 = 5000, vars: Vec<str> = []) -> Run needs { folio.sys.Sys } {
+    let job = folio.work.Job.new()
+    let r = execute(Command { plugin: "trial", dir: dir.clone(), argv: argv.clone(), vars: vars.clone() }, ms, job)
+    job.release()
+    r
+}
+priv fn Run.said(r: Run) -> str { std.text.trim(std.text.from_utf8_lossy(r.out.view_of())) }
+/// Whether a process ended, if only just.
+priv fn gone(pid: i64) -> bool needs { folio.sys.Sys } {
+    for _ in 0..200 { let s = folio.sys.read_text("/proc/$pid/stat"); if s.is_empty() || s.contains(") Z ") { return true }; let _ = folio.sys.wait(-1, 10) }
+    false
+}
+
+test "a command runs in its plugin's folder, and ends whole" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let dir = folio.pretend.folder("commands")
+        folio.pretend.plugin(dir, "slow", "{}", [
+            ("where", "#!/bin/sh\necho \"$$PWD $$FOLIO_LANGUAGE $$*\"\necho first >&2\necho 'last words' >&2\nread line && echo stdin >&2\nexit 3\n"),
+            ("hang", "#!/bin/sh\nsleep 30 &\necho $$! > \"$$1\"\nwait\n"), ("leave", "#!/bin/sh\nsleep 30 &\necho $$! > \"$$1\"\necho left\n"),
+            ("shut", "#!/bin/sh\nexec >/dev/null 2>&1\nsleep 0.1\nexit 200\n"),
+        ])
+        let at = "$dir/slow"
+        let r = run(at, ["./where", "a b"], 5000, ["FOLIO_LANGUAGE=da"])
+        assert r.started && r.code == 3 && !r.ok() && r.said() == "$at da a b" && r.last == "last words"
+        let since = folio.sys.now_ms()
+        let hung = run(at, ["./hang", "$dir/child"], 300)
+        assert hung.late && !hung.ok() && gone(folio.text.number(std.text.trim(folio.sys.read_text("$dir/child"))) ?? 0)
+        // It is done when it ends, though what it left still holds its output.
+        let left = run(at, ["./leave", "$dir/child"])
+        assert left.ok() && left.said() == "left" && gone(folio.text.number(std.text.trim(folio.sys.read_text("$dir/child"))) ?? 0)
+        assert folio.sys.now_ms() - since < 3000
+        // An exit code is told from a signal.
+        assert run(at, ["./shut"]).why() == "exited with 200" && run(at, ["sh", "-c", "kill -9 $$$$"]).why() == "crashed"
+        assert !run(at, ["folio-no-such-program"]).started
+        let job = folio.work.Job.new()
+        job.stop()
+        assert !execute(Command { plugin: "slow", dir: at, argv: ["./leave", "$dir/never"], vars: [] }, 5000, job).started && !folio.sys.exists("$dir/never")
+        job.release()
+        folio.pretend.clear(dir)
+    }
+}
+
+test "a command that floods is held to little memory" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let r = run("/", ["sh", "-c", "exec cat /dev/zero"])
+        assert r.flood && !r.ok() && r.out.len() < 2 * MOST
+        let e = run("/", ["sh", "-c", "exec head -c 3000000 /dev/zero | tr '\\0' x >&2"])
+        assert e.ok() && e.last.len() <= LINE && !e.last.is_empty()
+    }
+}
+
+test "plugins fill their sections, marks and views" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("shows", "da")
+        let home = t.dir.clone()
+        t.plugin("servers", "{\"folio\": 1, \"poll\": {\"command\": [\"./servers\"]}, \"section\": {\"title\": \"Servers\"}, \"view\": {\"title\": \"All servers\", \"label\": \"Everything\", \"icon\": \"server.svg\", \"empty\": \"No servers\"}}", [
+            ("servers", """
+                #!/bin/sh
+                echo poll >> polls
+                cat <<EOF
+                {"items": [{"id": "b", "name": "beta", "icon": "server.svg", "subtitle": "SFTP", "details": [["Address", "sftp://beta/"]], "open": {"path": "$home"}},
+                           {"id": "a/b", "name": "alpha", "icon": "missing.svg", "open": {"mount": "sftp://alpha/"}}, {"id": "r", "name": "relative", "open": {"path": "."}}],
+                 "places": [{"path": "$home/Dropbox/", "icon": "server.svg", "status": ["%1 left", 3], "tone": "warning"}]}
+                EOF
+
+                """),
+            ("server.svg", "<svg/>"), ("i18n/da.json", "{\"Servers\": \"Servere\", \"Everything\": \"Alle\", \"Address\": \"Adresse\", \"%1 left\": \"%1 tilbage\"}"),
+        ])
+        // One that prints nonsense shows nothing, and the first that marks a folder counts.
+        t.plugin("garbage", "{\"folio\": 1, \"poll\": {\"command\": [\"echo\", \"garbage\"]}, \"section\": {\"title\": \"Garbage\"}}", [])
+        t.plugin("zeta", "{\"folio\": 1, \"poll\": {\"command\": [\"echo\", \"{\\\"places\\\": [{\\\"path\\\": \\\"~/Dropbox\\\"}]}\"]}, \"section\": {\"title\": \"Zeta\"}}", [])
+        t.work()
+        assert t.s.changed && t.s.sections.len() == 1
+        let x = t.s.sections[0]
+        assert x.id == "servers" && x.title == "Servere" && t.shown("servers") == ["beta", "alpha", "relative"]
+        assert x.view == Option.Some(Door { path: "plugin:servers", name: "Alle", icon: "$home/plugins/servers/server.svg", count: 3 })
+        assert x.rows[0].path == "plugin:servers/b" && x.rows[0].icon == "$home/plugins/servers/server.svg" && x.rows[0].folder == home && !x.rows[0].forgettable
+        assert x.rows[0].subtitle == "SFTP" && x.rows[0].details == [("Adresse", "sftp://beta/")]
+        assert x.rows[1].icon == "file" && x.rows[1].mount == "sftp://alpha/" && x.rows[1].folder.is_empty() && x.rows[2].folder.is_empty()
+        assert t.s.marks == [Mark { path: "$home/Dropbox", status: "3 tilbage", tone: "warning", icon: "$home/plugins/servers/server.svg" }]
+        if t.s.page("plugin:servers") is .Some(p) { assert p.title == "All servers" && p.empty == "No servers" && p.rows == x.rows } else { assert false }
+        assert t.s.page("plugin:garbage").is_none() && t.s.item("plugin:servers/nope").is_none()
+        if t.s.item("plugin:servers/a/b") is .Some(i) { assert i.name == "alpha" } else { assert false }
+        let m = folio.mounter.Mounter.new()
+        assert x.rows[1].root(m).ends_with("/gvfs/sftp:host=alpha") && t.s.name_of_mount(m, x.rows[1].root(m)) == "alpha" && x.rows[0].root(m) == home
+
+        // Another language changes the text without another poll.
+        t.s.speak("en")
+        t.work()
+        assert t.s.sections[0].title == "Servers" && lines_of("$home/plugins/servers/polls") == ["poll"]
+        // Each has its turn when it is due, and no second one while it runs.
+        let now = folio.sys.now_ms()
+        assert (t.s.when() ?? 0) > now + 10000 && (t.s.when() ?? 0) <= now + 15000
+        t.s.tick(now)
+        assert t.s.wanted.is_empty()
+        t.s.tick(now + 20000)
+        t.s.tick(now + 40000)
+        assert t.s.wanted.len() == 3 && t.s.when() == Option.Some(now + 55000)
+        t.s.changed = false
+        t.work()
+        assert !t.s.changed
+        t.end()
+    }
+}
+
+test "a section can show what was opened last" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("opened")
+        let conf = "${t.dir}/folio.conf"
+        let items: Vec<str> = []
+        for i in 0..10 { items.push("{\"id\": \"m$i\", \"name\": \"machine$i\"}") }
+        t.plugin("tailscale", "{\"folio\": 1, \"poll\": {\"command\": [\"cat\", \"items\"]}, \"section\": {\"title\": \"Tailnet\", \"rows\": \"opened\"}, \"view\": {\"title\": \"Tailnet\"}}",
+            [("items", "{\"items\": [${std.text.join(items, ", ")}]}")])
+        // What older versions remembered of the tailnet is taken over, and the rest of the file stays.
+        let _ = folio.sys.replace_file(conf, "[General]\nview=list\n\n[opened-machines]\n1\\host=m3\n1\\when=2026-11-01T10:00:00\n2\\host=gone\n2\\when=2026-11-01T09:00:00\nsize=2\n\n[window]\nwidth=9\n")
+        t.s = Plugins.new(t.dir, conf, ["${t.dir}/plugins"], PROGRAMS, "en")
+        assert t.s.opened("tailscale") == ["m3", "gone"]
+        let text = folio.sys.read_text(conf)
+        assert !text.contains("machines") && !text.contains("host") && text.contains("[General]\nview=list\n") && text.contains("[window]\nwidth=9\n")
+        t.work()
+        assert t.shown("tailscale") == ["machine3"] && t.s.sections[0].rows[0].forgettable
+        if t.s.sections[0].view is .Some(v) { assert v.count == 10 } else { assert false }
+        t.s.remember("plugin:tailscale/m1")
+        t.s.remember("plugin:tailscale/m3")
+        assert t.shown("tailscale") == ["machine3", "machine1"]
+        for i in 0..10 { t.s.remember("plugin:tailscale/m$i") }
+        assert t.shown("tailscale") == ["machine9", "machine8", "machine7", "machine6", "machine5", "machine4"]
+        t.s.forget("plugin:tailscale/m9")
+        assert t.shown("tailscale")[0] == "machine8"
+        for i in 0..25 { t.s.remember("plugin:tailscale/x$i") }
+        t.s.remember("plugin:tailscale/smb://a b/\"c\\d\"")
+        let kept = t.s.opened("tailscale")
+        assert kept.len() == 20 && kept[0] == "smb://a b/\"c\\d\"" && kept[1] == "x24" && t.shown("tailscale").is_empty()
+        // When the plugin goes away, so does its section, but not what was opened.
+        let _ = folio.sys.unlink("${t.dir}/plugins/tailscale/manifest.json")
+        t.s.refresh()
+        t.work()
+        assert t.s.sections.is_empty() && t.s.pages.is_empty() && t.s.opened("tailscale") == kept
+        t.end()
+    }
+}
+
+/// The entries for files, as "menu:label".
+priv fn Trial.menu(t: Trial, files: [(str, str)]) -> Vec<str> {
+    let paths: Vec<str> = []
+    let kinds: Vec<Vec<str>> = []
+    // C is a kind of plain text.
+    for (path, kind) in files { paths.push("${t.dir}/$path"); kinds.push(if kind == "text/x-csrc" { [kind.clone(), "text/plain"] } else { [kind.clone()] }) }
+    let out: Vec<str> = []
+    for e in t.s.entries(paths, kinds) { out.push("${if e.share { "share" } else { "main" }}:${e.label}") }
+    out
+}
+
+test "menus have the actions for what is selected" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("menus")
+        t.plugin("git", "{\"folio\": 1, \"actions\": [{\"id\": \"link\", \"label\": \"Copy Git Link\", \"under\": [\"~/repo/\"], \"types\": [\"text/plain\"], \"single\": true, \"command\": [\"true\"]},
+            {\"id\": \"thumb\", \"label\": \"Make Thumbnail\", \"types\": [\"image/*\", \"application/pdf\"], \"files\": true, \"command\": [\"true\"]},
+            {\"id\": \"mail\", \"label\": \"Mail\", \"menu\": \"share\", \"command\": [\"true\"]}]}", [])
+        t.plugin("hosts", "{\"folio\": 1, \"poll\": {\"command\": [\"cat\", \"items\"]}, \"actions\": [{\"id\": \"copy\", \"label\": \"Copy To\", \"to\": \"items\", \"files\": true, \"command\": [\"true\"]},
+            {\"id\": \"off\", \"label\": \"Off\", \"command\": [\"true\"]}]}", [("items", "{\"items\": [{\"id\": \"nas\", \"name\": \"NAS\"}], \"actions\": [\"copy\"]}")])
+        // Entries wait for their plugin's poll.
+        let polls = t.answers()
+        for a in move polls { t.s.done(move a) }
+        assert t.menu([("a", "text/plain")]) == ["share:Mail"]
+        t.work()
+        // Plain ones come first, by plugin, then those with targets; of those the poll names.
+        assert t.menu([("repo/a.txt", "text/plain")]) == ["main:Copy Git Link", "share:Mail", "main:Copy To"]
+        assert t.menu([("repo/main.c", "text/x-csrc")]) == ["main:Copy Git Link", "share:Mail", "main:Copy To"]
+        assert t.menu([("else.txt", "text/plain")]) == ["share:Mail", "main:Copy To"] && t.menu([("repo", "inode/directory")]) == ["share:Mail"]
+        assert t.menu([("repo/p.png", "image/png"), ("repo/r.pdf", "application/pdf")]) == ["main:Make Thumbnail", "share:Mail", "main:Copy To"]
+        // Every one of them has to fit.
+        assert t.menu([("repo/p.png", "image/png"), ("repo/a.txt", "text/plain")]) == ["share:Mail", "main:Copy To"]
+        assert t.menu([("repo/a.txt", "text/plain"), ("repo/b.txt", "text/plain")]) == ["share:Mail", "main:Copy To"] && t.menu([]).is_empty()
+        for e in t.s.entries(["/x"], [["text/plain"]]) { if e.id == "copy" { assert e.targets == [("nas", "NAS")] } }
+        assert matches("image/*", "image/png") && !matches("image/*", "text/image/") && matches("*/x?ml", "text/xhml") && !matches("a", "ab")
+        // A poll that fails takes them away.
+        let _ = folio.sys.unlink("${t.dir}/plugins/hosts/items")
+        t.s.refresh()
+        t.work()
+        assert t.menu([("else.txt", "text/plain")]) == ["share:Mail"]
+        t.end()
+    }
+}
+
+test "an action gets its files and target, and says what came of it" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("acts", "da")
+        t.plugin("send", "{\"folio\": 1, \"poll\": {\"command\": [\"./poll\"]}, \"view\": {\"title\": \"Send\"}, \"actions\": [
+            {\"id\": \"send\", \"label\": \"Send\", \"to\": \"items\", \"command\": [\"./send\"], \"busy\": \"Sending to %1…\"},
+            {\"id\": \"export\", \"label\": \"Export\", \"command\": [\"./send\"], \"busy\": \"Exporting to %1…\", \"targets\": [{\"id\": \"low\", \"name\": \"JPG (Low)\"}]},
+            {\"id\": \"note\", \"label\": \"Note\", \"command\": [\"./send\"], \"busy\": \"Working on %1…\"}, {\"id\": \"fail\", \"label\": \"Link\", \"command\": [\"./fail\"]},
+            {\"id\": \"big\", \"label\": \"Big\", \"command\": [\"./big\"]}, {\"id\": \"code\", \"label\": \"Code\", \"command\": [\"sh\", \"-c\", \"exit 4\"]},
+            {\"id\": \"crash\", \"label\": \"Crash\", \"command\": [\"sh\", \"-c\", \"kill -9 $$$$\"]}, {\"id\": \"flood\", \"label\": \"Flood\", \"command\": [\"sh\", \"-c\", \"cat /dev/zero\"]},
+            {\"id\": \"none\", \"label\": \"None\", \"command\": [\"folio-no-such-program\"]}, {\"id\": \"away\", \"label\": \"Away\", \"detach\": true, \"command\": [\"./away\"]},
+            {\"id\": \"lost\", \"label\": \"Lost\", \"detach\": true, \"command\": [\"folio-no-such-program\"]}]}", [
+            ("poll", "#!/bin/sh\necho poll >> polls\necho '{\"items\": [{\"id\": \"s.example\", \"name\": \"studio\"}, {\"id\": \"run\", \"name\": \"Quick\", \"open\": {\"run\": [\"./send\", \"it\"]}}]}'\n"),
+            ("send", "#!/bin/sh\nprintf '%s|' \"$$FOLIO_TARGET\" \"$$FOLIO_TARGET_NAME\" \"$$@\" > sent\necho \"{\\\"notice\\\": [\\\"Sent to %1.\\\", \\\"$$FOLIO_TARGET_NAME\\\"], \\\"copy\\\": \\\"c\\\", \\\"path\\\": \\\"~/x\\\"}\"\n"),
+            ("fail", "#!/bin/sh\necho \"no link for $$1\" >&2\nexit 1\n"), ("away", "#!/bin/sh\necho away > gone\n"),
+            ("big", "#!/bin/sh\necho '{\"copy\": \"x\", \"notice\": \"Copied.\", \"error\": [\"%1 is too big\", \"x\"]}'\n"),
+            ("i18n/da.json", "{\"Export\": \"Eksportér\", \"Exporting to %1…\": \"Eksporterer til %1…\", \"JPG (Low)\": \"JPG (Lav)\", \"Sent to %1.\": \"Sendt til %1.\"}"),
+        ])
+        t.work()
+        let at = "${t.dir}/plugins/send"
+        let files: Vec<str> = ["/home/me/a b.txt", "/c"]
+        let a = t.s.act("send", "send", files, "s.example")
+        assert english(a.busy) == "Sending to studio…"
+        let o = t.outcome(a)
+        assert o.error.is_empty() && o.notice == "Sendt til studio." && o.copy == "c" && o.path == "${t.dir}/x" && folio.sys.read_text("$at/sent") == "s.example|studio|/home/me/a b.txt|/c|"
+        // What an action changed shows at once.
+        assert lines_of("$at/polls").len() == 2
+        let e = t.s.act("send", "export", files, "low")
+        assert english(e.busy) == "Eksporterer til JPG (Lav)…" && t.outcome(e).notice == "Sendt til JPG (Lav)." && folio.sys.read_text("$at/sent").starts_with("low|JPG (Lav)|")
+        assert english(t.s.act("send", "note", files, "").busy) == "Working on a b.txt…"
+        for (action, why) in [
+            ("fail", "Link: no link for /home/me/a b.txt"), ("code", "Code stopped with code 4."), ("crash", "Crash crashed."), ("flood", "Flood printed too much."),
+            ("none", "None couldn't be started."), ("lost", "Lost couldn't be started: No such file or directory"), ("big", "x is too big"),
+        ] {
+            let s = t.s.act("send", action, files, "")
+            let o = t.outcome(s)
+            assert english(o.error) == why && o.copy.is_empty() && o.notice.is_empty()
+        }
+        // What isn't there does nothing.
+        for (plugin, action, target) in [("send", "missing", ""), ("nobody", "send", ""), ("send", "send", "nowhere"), ("send", "export", "")] { assert t.s.act(plugin, action, files, target).number == 0 }
+
+        // An item can have a command too. Picked twice, it runs twice, one after the other.
+        let polls = lines_of("$at/polls").len()
+        let first = t.s.run("plugin:send/run")
+        let second = t.s.run("plugin:send/run")
+        assert english(first.busy) == "Opening Quick…" && second.number > first.number && t.s.wanted.len() == 1 && t.s.run("plugin:send/s.example").number == 0
+        assert t.outcome(first).notice == "Sendt til ." && t.outcome(second).error.is_empty() && lines_of("$at/polls").len() > polls
+        // One that is let go of isn't waited for, nor polled after.
+        let polls = lines_of("$at/polls").len()
+        assert t.outcome(t.s.act("send", "away", files, "")).error.is_empty() && lines_of("$at/polls").len() == polls
+        for _ in 0..200 { if folio.sys.exists("$at/gone") { break }; let _ = folio.sys.wait(-1, 10) }
+        assert folio.sys.exists("$at/gone")
+        t.end()
+    }
+}
+
+test "what a manifest's command said is dropped once there is another" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("swap")
+        let manifest = "{\"folio\": 1, \"poll\": {\"command\": [\"cat\", \"FILE\"]}, \"view\": {\"title\": \"Swap\"}}"
+        t.plugin("swap", std.text.replace(manifest, "FILE", "old"), [("old", "{\"items\": [{\"id\": \"old\", \"name\": \"old\"}]}"), ("new", "{\"items\": [{\"id\": \"new\", \"name\": \"new\"}]}")])
+        let read = t.answers()
+        for a in move read { t.s.done(move a) }
+        let old = t.answers()
+        t.plugin("swap", std.text.replace(manifest, "FILE", "new"), [])
+        t.s.refresh()
+        let read = t.answers()
+        for a in move read { t.s.done(move a) }
+        assert t.s.wanted.is_empty()
+        for a in move old { t.s.done(move a) }
+        assert t.names("swap").is_empty() && t.s.wanted.len() == 1
+        t.work()
+        assert t.names("swap") == ["new"]
+        t.end()
+    }
+}
+
+test "plugins are asked once about a file, and again when it may have changed" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("details", "da")
+        let at = "${t.dir}/plugins/notes"
+        t.plugin("notes", "{\"folio\": 1, \"poll\": {\"command\": [\"cat\", \"state\"]}, \"details\": {\"command\": [\"./describe\"], \"under\": [\"~/\"], \"types\": [\"text/*\"]}}", [
+            ("describe", "#!/bin/sh\necho \"$$1\" >> asked\ncase \"$$1\" in *broken*) echo 'not json' ;; *) echo '[[\"Lines\", 3], [\"Kind\", \"Lines\"], \"not a row\"]' ;; esac\n"),
+            ("state", "{}"), ("i18n/da.json", "{\"Lines\": \"Linjer\"}"),
+        ])
+        t.plugin("alpha", "{\"folio\": 1, \"details\": {\"command\": [\"sh\", \"-c\", \"echo '[[\\\"First\\\", true]]'\"]}}", [])
+        t.work()
+        let file = "${t.dir}/a.txt"
+        let text: Vec<str> = ["text/plain"]
+        // A label is translated and a value isn't, in the order of the plugins.
+        t.s.describe(1, file, text, 7)
+        assert t.s.details(file, 7).is_empty() && t.s.wanted.len() == 2
+        t.s.described = false
+        t.work()
+        let rows: Vec<(str, str)> = [("First", "true"), ("Linjer", "3"), ("Kind", "Lines")]
+        assert t.s.described && t.s.details(file, 7) == rows
+        // Coming back to it asks nothing. Once it was changed, or for another window, that is asked once.
+        t.s.describe(1, file, text, 7)
+        assert t.s.wanted.is_empty()
+        t.s.describe(1, file, text, 8)
+        t.s.describe(2, file, text, 8)
+        assert t.s.wanted.len() == 2
+        t.work()
+        assert lines_of("$at/asked") == [file.clone(), file.clone()]
+        t.s.look_away(2)
+        // Only what the manifest is for, and one that prints nonsense has no rows and isn't asked again.
+        t.s.describe(1, "${t.dir}/p.png", ["image/png"], 7)
+        t.s.describe(1, "/elsewhere.txt", text, 7)
+        t.s.describe(1, "${t.dir}/broken.txt", text, 7)
+        t.work()
+        t.s.describe(1, "${t.dir}/broken.txt", text, 7)
+        assert t.s.wanted.is_empty() && lines_of("$at/asked").len() == 3 && t.s.details("${t.dir}/broken.txt", 7) == [("First", "true")] && t.s.details("${t.dir}/p.png", 7).len() == 1
+
+        // A plugin whose state changed is asked again, and an answer that was on its way is dropped; the
+        // other plugin's still count.
+        t.s.describe(1, "${t.dir}/late.txt", text, 7)
+        let late = t.answers()
+        let _ = folio.sys.replace_file("$at/state", "{\"places\": []}", 0o644)
+        t.s.tick(folio.sys.now_ms() + 20000)
+        let poll = t.answers()
+        for a in move poll { t.s.done(move a) }
+        assert t.s.wanted.len() == 1
+        for a in move late { t.s.done(move a) }
+        assert t.s.details("${t.dir}/late.txt", 7) == [("First", "true")]
+        t.work()
+        assert t.s.details("${t.dir}/late.txt", 7) == rows && t.s.details(file, 7) == [("First", "true")]
+
+        // Only so many are asked about at once, and those that were passed by aren't.
+        for i in 0..20 { t.s.describe(1, "${t.dir}/$i.txt", text, 7) }
+        assert t.s.wanted.len() == AT_ONCE
+        t.work()
+        assert t.s.details("${t.dir}/19.txt", 7) == rows && t.s.details("${t.dir}/12.txt", 7).is_empty()
+
+        // All is asked anew when told to, and what the shown file's plugins say now takes the place of it.
+        t.s.refresh()
+        assert t.s.details("${t.dir}/19.txt", 7).is_empty()
+        t.work()
+        assert t.s.details("${t.dir}/19.txt", 7) == rows
+        // Another command forgets what the old one said, and one that is gone takes its rows with it.
+        t.plugin("notes", "{\"folio\": 1, \"details\": {\"command\": [\"sh\", \"-c\", \"echo '[[\\\"Mark\\\", 2]]'\"]}}", [])
+        t.s.speak("en")
+        t.work()
+        assert t.s.details("${t.dir}/19.txt", 7) == [("First", "true"), ("Mark", "2")]
+        t.plugin("notes", "{\"folio\": 1}", [])
+        t.s.refresh()
+        t.work()
+        assert t.s.details("${t.dir}/19.txt", 7) == [("First", "true")]
+        t.end()
+    }
+}
+
+test "the plugins that come with Folio work" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = trial("bundled")
+        let _ = folio.child.run(["cp", "-r", "share/folio/plugins", t.dir.clone()])
+        let _ = folio.child.run(["chmod", "-R", "go-w", "${t.dir}/plugins"])
+        let bin = "${t.dir}/bin"
+        folio.pretend.plugin(t.dir, "bin", "{}", [
+            ("tailscale", "#!/bin/sh\ncase \"$$*\" in *offline*) echo 'no such peer: offline' >&2; exit 1 ;; 'status --json') cat \"$$HOME/tailnet\" ;; *) printf '%s|' \"$$@\" > \"$$HOME/sent\" ;; esac\n"),
+            ("dropbox-cli", "#!/bin/sh\ncase \"$$1\" in status) echo 'Up to date' ;; filestatus) echo \"$$2: syncing\" ;; *) echo 'https://www.dropbox.com/s/x' ;; esac\n"),
+            ("localsend", "#!/bin/sh\n"), ("magick", "#!/bin/sh\n"), ("ffmpeg", "#!/bin/sh\n"),
+        ])
+        // Each is there only with the programs it needs.
+        let without = folio.manifest.read(t.s.folders, "en", "/nowhere")
+        assert without.len() == 1 && without[0].id == "dropbox"
+        let path = "$bin:$PROGRAMS"
+        // The machines' plugin needs jq, which not every computer has that this is tested on.
+        let jq = !folio.child.find_in("jq", PROGRAMS).is_empty()
+        t.s = Plugins.new(t.dir, "${t.dir}/folio.conf", t.s.folders, path, "da")
+        let read = t.answers()
+        for a in move read { t.s.done(move a) }
+        assert t.s.manifests.len() == (if jq { 4 } else { 3 })
+        for m in t.s.manifests { for a in m.actions { if a.id == "transcode-image" { assert m.words.tr("Transcoded.") != "Transcoded." && a.targets.len() == 6 } } }
+        // Commands are found by this program's PATH, and what they call by their own.
+        let vars: Vec<str> = ["PATH=$path", "HOME=${t.dir}", "FOLIO_TARGET=studio.ts.net", "FOLIO_TARGET_NAME=studio"]
+        let dropbox = "${t.dir}/plugins/dropbox"
+        if folio.manifest.output(run(dropbox, ["./status"], 5000, vars).out.view_of()) is .Some(o) { assert o.marks.is_empty() } else { assert false }
+        let _ = folio.sys.make_dirs("${t.dir}/Dropbox")
+        if folio.manifest.output(run(dropbox, ["./status"], 5000, vars).out.view_of()) is .Some(o) {
+            assert o.marks.len() == 1 && folio.manifest.icon(dropbox, o.marks[0].icon) == "$dropbox/dropbox.svg" && o.actions == Option.Some(["link"])
+        } else { assert false }
+        let linked = folio.manifest.reply(run(dropbox, ["./link", "/d/a \"b\".pdf"], 5000, vars).out.view_of())
+        assert linked.copy == "https://www.dropbox.com/s/x" && linked.notice.parts == ["Dropbox link for %1 copied.", "a \"b\".pdf"]
+        if folio.manifest.details(run(dropbox, ["./filestatus", "/d/a: b"], 5000, vars).out.view_of()) is .Some(rows) { assert rows.len() == 1 && rows[0].1 == "syncing" } else { assert false }
+
+        if jq {
+            let peer = "\"OS\": \"linux\", \"Online\": true"
+            let _ = folio.sys.replace_file("${t.dir}/tailnet", """
+                {"BackendState": "Running", "Self": {"Online": true}, "Peer": {
+                 "a": {"HostName": "studio", "DNSName": "studio.ts.net.", $peer}, "b": {"HostName": "Build", "DNSName": "build.ts.net.", $peer},
+                 "c": {"HostName": "old", "DNSName": "old.ts.net.", $peer, "Expired": true}, "d": {"HostName": "phone", "DNSName": "phone.ts.net.", "OS": "iOS", "Online": true}}}
+                """)
+            let tailscale = "${t.dir}/plugins/tailscale"
+            if folio.manifest.output(run(tailscale, ["./machines"], 5000, vars).out.view_of()) is .Some(o) {
+                assert o.items.len() == 2 && o.items[0].name == "Build" && o.items[1].open == folio.manifest.Open.Mount { url: "sftp://studio.ts.net/", verified: true }
+            } else { assert false }
+            assert run(tailscale, ["./send", "/a b.txt"], 5000, vars).ok() && folio.sys.read_text("${t.dir}/sent") == "file|cp|/a b.txt|studio.ts.net:|"
+            vars[2] = "FOLIO_TARGET=offline"
+            let failed = run(tailscale, ["./send", "/c"], 5000, vars)
+            assert failed.code == 1 && folio.manifest.reply(failed.out.view_of()).error.parts == ["Couldn't send to %1: %2", "studio", "no such peer: offline"]
+        }
+        t.end()
+    }
+}

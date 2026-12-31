@@ -58,15 +58,22 @@ pub fn picked(home: str) -> str needs { folio.sys.Sys, std.sys.Env } {
     line
 }
 
-/// The words of a language. `dates` names the locale of dates, if that is another.
-pub fn Words.load(language: str) -> Words needs { folio.sys.Sys, std.sys.Env } {
+/// What the files in a folder, such as `de.json`, say in a language, and nothing else about it.
+pub fn catalog(dir: str, language: str) -> Words needs { folio.sys.Sys } {
     let w = Words { language: language.clone() }
     let base = folio.text.before(language, "-")
-    w.mirrored = base == "ar" || base == "fa" || base == "he" || base == "ur"
     if language != "en" {
-        w.read(folio.sys.read_file(share("i18n/$base.json")).view_of(), false)
-        if base != language { w.read(folio.sys.read_file(share("i18n/$language.json")).view_of(), true) }
+        w.read(folio.sys.read_file("$dir/$base.json").view_of(), false)
+        if base != language { w.read(folio.sys.read_file("$dir/$language.json").view_of(), true) }
     }
+    w
+}
+
+/// The words of a language. `dates` names the locale of dates, if that is another.
+pub fn Words.load(language: str) -> Words needs { folio.sys.Sys, std.sys.Env } {
+    let w = catalog(share("i18n"), language)
+    let base = folio.text.before(language, "-")
+    w.mirrored = base == "ar" || base == "fa" || base == "he" || base == "ur"
     // Omarchy's own table says which country's formats go with a language.
     let name = ""
     if std.sys.Env.var_non_empty("OMARCHY_PATH") is .Some(omarchy) {

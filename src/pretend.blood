@@ -179,3 +179,26 @@ pub fn Disks.ask(mut d: Disks, c: folio.disks.Call) -> folio.bus.Message needs {
     }
     answer("", o.bytes())
 }
+
+// ---- plugins
+
+/// An empty folder below /tmp, for one test.
+pub fn folder(name: str) -> str needs { folio.sys.Sys } {
+    let dir = "/tmp/folio-$name-${folio.sys.Sys.getpid()}"
+    clear(dir)
+    let _ = folio.sys.make_dirs(dir)
+    let _ = folio.sys.chmod(dir, 0o755)
+    dir
+}
+pub fn clear(dir: str) needs { folio.sys.Sys } { let _ = folio.child.run(["rm", "-rf", dir.clone()]) }
+
+/// Writes a plugin into a folder of them. What begins as a script can be run.
+pub fn plugin(folder: str, id: str, manifest: str, files: [(str, str)]) needs { folio.sys.Sys } {
+    let dir = "$folder/$id"
+    let _ = folio.sys.make_dirs(dir)
+    let _ = folio.sys.replace_file("$dir/manifest.json", manifest, 0o644)
+    for (name, text) in files {
+        let _ = folio.sys.make_dirs(folio.text.parent_of("$dir/$name"))
+        let _ = folio.sys.replace_file("$dir/$name", text, if text.starts_with("#!") { 0o755 } else { 0o644 })
+    }
+}
