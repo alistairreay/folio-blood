@@ -202,6 +202,9 @@ pub struct Window {
     /// Pixels that were painted in software so far, and those that were only moved; for `--bench`.
     pub painted: u64 = 0,
     pub moved: u64 = 0,
+    /// Frames shown so far, and times that the screen could have shown another one in between.
+    pub frames: u64 = 0,
+    pub missed: u64 = 0,
     /// A frame was given and not yet shown.
     pub waiting: bool = false,
     /// When the compositor last asked for a frame, by its own clock and by ours, and the
@@ -214,6 +217,8 @@ pub struct Window {
     /// The buffer with the frame after that, which the surface has but does not show yet; 0 for
     /// none.
     priv next: u32 = 0,
+    /// What moves did not come far enough to look different, so that the next frame is for later.
+    priv skipped: bool = false,
     /// The compositor went away, or refused something.
     pub broken: bool = false,
     pub error: str = "",
@@ -528,10 +533,13 @@ priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { foli
     } else if object == i.frame {
         w.ids.frame = 0
         w.waiting = false
+        w.skipped = false
         // One refresh is what most frames are apart; pauses and doubled ones say nothing.
         let at = get(d, 0)
         let gone = (at.to_i64() - w.frame_at.to_i64()).to_f64()
         if gone >= 3.0 && gone < w.beat * 1.5 { w.beat += (gone - w.beat) * 0.1 }
+        w.frames += 1
+        w.missed += std.num.clamp((gone / w.beat + 0.5).floor() - 1.0, 0.0, 1000.0).to_u64()
         w.frame_at = at
         w.asked_at = folio.sys.now_ms()
     } else if object == i.wm {
@@ -1238,7 +1246,7 @@ priv fn Window.attach(mut w: Window, mut sheet: Sheet, n: u64, s: folio.scene.Sc
 /// Whether a frame can be drawn. While one waits to be shown, the next can be drawn: then that is
 /// ready as soon as the compositor asks, and a slow machine does not miss every other picture of
 /// the screen. Not while the size changes, which would make that a waste.
-pub fn Window.room(w: Window) -> bool { !w.waiting || w.settled && w.next == 0 }
+pub fn Window.room(w: Window) -> bool { !w.waiting || w.settled && w.next == 0 && !w.skipped }
 
 /// When a frame that is drawn now will be seen, in milliseconds by this program's clock. What moves
 /// is drawn where it is then, so that it moves evenly however long the drawing takes.
@@ -1275,8 +1283,9 @@ priv fn Window.commit(mut w: Window) {
 }
 
 /// Shows a scene, if it differs from what is shown. `wide` by `high` is the window's size in
-/// interface pixels. While the last one waits to be shown, this one becomes the next.
-pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) needs { folio.sys.Sys, folio.gpu.Gl } {
+/// interface pixels. While the last one waits to be shown, this one becomes the next. With `more`
+/// to come the compositor is asked when, even if this one looks like the last.
+pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32, more: bool) needs { folio.sys.Sys, folio.gpu.Gl } {
     let sheet = std.mem.replace(mut w.sheet, Sheet {})
     let new = false
     if w.hard { new = w.paint_hard(mut sheet, s, mut ink, mut gpu, wide, high) }
@@ -1285,12 +1294,15 @@ pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.In
         if new && w.turned { w.call(w.ids.surface, 7, [0]); w.turned = false }
     }
     w.sheet = move sheet
-    if new && !w.waiting { w.commit() }
+    if w.waiting { w.skipped = !new && more } else if new || more { w.commit() }
 }
+
+/// Whether pictures of the last frame are still to be sent to the graphics processor.
+pub fn Window.is_late(w: Window, gpu: Option<folio.gpu.Gpu>) -> bool { if gpu is .Some(g) { w.hard && g.is_late(w.number) } else { false } }
 
 /// The same with the graphics processor. When that has no memory left, the software goes on.
 priv fn Window.paint_hard(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
-    let late = if gpu is .Some(g) { g.is_late(w.number) } else { false }
+    let late = w.is_late(gpu)
     let damage = s.changes(sheet.shown, false).areas
     if late && damage.is_empty() { damage.push(s.whole()) }
     if damage.is_empty() { return false }

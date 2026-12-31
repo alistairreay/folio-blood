@@ -595,6 +595,14 @@ pub fn Popup.wheel(mut p: Popup, y: f64, clicks: i32, at: u32, seen: f64) {
     p.dialog = .Some(d)
 }
 priv fn turn(mut s: folio.scroll.Scroll, y: f64, clicks: i32, at: u32, seen: f64) { if clicks != 0 { let _ = s.wheel(clicks, seen) } else { s.drag(y, at) } }
+/// Fingers let go: what they scrolled goes on.
+pub fn Popup.let_go(mut p: Popup, at: u32, seen: f64) {
+    if p.help { p.help_scroll.let_go(at, seen); return }
+    let .Some(found) = p.take() else { return }
+    let d = found
+    d.scroll.let_go(at, seen)
+    p.dialog = .Some(d)
+}
 /// Moves what glides. Answers whether something still does.
 pub fn Popup.tick(mut p: Popup, seen: f64) -> bool {
     let more = false
