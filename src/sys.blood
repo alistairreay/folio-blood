@@ -147,6 +147,8 @@ pub shareable extern service Sys {
     priv fn getpwuid_c(uid: u32) -> std.ffi.CSize = "getpwuid"
     priv fn gethostname_c(@ptr mut out: [u8], n: std.ffi.CSize) -> i32 = "gethostname"
     fn umask(mode: u32) -> u32 = "umask"
+    /// Ends the program at once, whatever its threads are doing.
+    fn exit(code: i32) = "_exit"
     // HarfBuzz and FreeType.
     @indirect priv fn with_text_c(fp: u64, buffer: std.ffi.CSize, @ptr text: [u8], n: i32, from: u32, len: i32) -> std.ffi.CSize
     @indirect priv fn with_words_c(fp: u64, a: std.ffi.CSize, n: u32, @ptr words: [u8]) -> std.ffi.CSize
@@ -381,6 +383,22 @@ pub fn each_name(fd: i32, visit: |str, u8| -> ()) -> i64 needs { Sys } {
             at = next
         }
     }
+    0
+}
+
+/// Reads entries of the open directory `fd` as the system has them: inode u64, offset u64, length
+/// u16, kind u8, name with a zero after it. Answers how many bytes, 0 at the end, or `-errno`.
+pub fn entries(fd: i32, mut b: [u8]) -> i64 needs { Sys } { Sys.getdents_c(fd, mut b).to_i64() catch { std.os.Errno { code } => bad(code) } }
+
+/// Mode, size, time changed in ms and device of a file in the open directory `dir`, whose name in
+/// `path` has a zero after it. Answers 0 or `-errno`. For lists of thousands.
+pub fn glance(dir: i32, path: [u8], follow: bool, mut mode: u32, mut bytes: i64, mut modified: i64, mut device: u64) -> i64 needs { Sys } {
+    let b: [u8; 256] = [0; 256]
+    let _ = Sys.statx_c(dir, path, if follow { 0x800 } else { 0x900 }, 0x243, mut b) catch { std.os.Errno { code } => return bad(code) }
+    mode = b[28].to_u32() | b[29].to_u32() << 8
+    bytes = u64_at(b, 40).cast_signed()
+    modified = u64_at(b, 112).cast_signed() * 1000 + (u32_at(b, 120) / 1_000_000).to_i64()
+    device = u32_at(b, 136).to_u64() << 32 | u32_at(b, 140).to_u64()
     0
 }
 

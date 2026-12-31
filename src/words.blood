@@ -6,7 +6,8 @@ namespace folio.words
 
 /// A sentence that is not yet put into a language: what works off the window's thread says, for
 /// example. `%1` to `%9` in `key` stand for `args`; `%Ln` for `count`, `%L1` for a number.
-pub struct Said { pub key: str, pub args: Vec<str> = [], pub count: i64 = -1 }
+/// `inner` is a sentence of its own that goes in last.
+pub struct Said { pub key: str, pub args: Vec<str> = [], pub count: i64 = -1, pub inner: str = "" }
 pub fn said(key: str, move args: Vec<str> = []) -> Said { Said { key: key.clone(), args } }
 /// Nothing to say.
 pub fn nothing() -> Said { Said { key: "" } }
@@ -211,7 +212,9 @@ pub fn Words.fill(w: Words, text: str, args: [str]) -> str {
 
 pub fn Words.say(w: Words, s: Said) -> str {
     if s.key.is_empty() { return "" }
-    w.fill(if s.count >= 0 { w.many(s.key, s.count) } else { w.tr(s.key) }, s.args)
+    let args = s.args.clone()
+    if !s.inner.is_empty() { args.push(w.tr(s.inner)) }
+    w.fill(if s.count >= 0 { w.many(s.key, s.count) } else { w.tr(s.key) }, args)
 }
 
 // ---- numbers and dates
