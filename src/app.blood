@@ -318,7 +318,8 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
         },
         .Button { button, down, x, y } => {
-            if button != folio.wayland.LEFT && button != folio.wayland.RIGHT { return true }
+            // Other buttons only close a menu, by a press beside it.
+            if button != folio.wayland.LEFT && !(down && a.wins[i].front.top_aside(x, y)) { return true }
             if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
             a.wins[i].front.top_release(x, y)
         },
@@ -370,7 +371,7 @@ priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { f
 priv fn App.button(mut a: App, i: u64, button: u32, down: bool, x: f64, y: f64) needs { folio.sys.Sys } {
     match button {
         folio.wayland.LEFT => if down { folio.hand.press(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y) } else { folio.hand.release(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk) },
-        folio.wayland.RIGHT => if down { folio.hand.menu(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y) },
+        folio.wayland.RIGHT => folio.hand.right(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, down),
         folio.wayland.BACK => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, true) },
         folio.wayland.FORWARD => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, false) },
         _ => {},

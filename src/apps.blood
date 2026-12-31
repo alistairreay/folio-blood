@@ -579,7 +579,8 @@ pub fn Apps.set_default(mut a: Apps, types: folio.mime.Types, path: str, id: str
     let .Some(e) = a.usable(id) else { return folio.words.nothing() }
     let mime = type_of(types, path)
     let file = "${a.configs[0]}/mimeapps.list"
-    let text = folio.sys.read_text(file)
+    let r: i64 = 0
+    let text = std.text.from_utf8_lossy(folio.sys.read_whole(file, mut r).view_of())
     let added: Vec<str> = []
     let removed: Vec<str> = []
     each_key(text, ADDED) { key, value => if key == mime { added = items(value) } }
@@ -589,8 +590,9 @@ pub fn Apps.set_default(mut a: Apps, types: folio.mime.Types, path: str, id: str
     text = edited(text, DEFAULTS, mime, .Some(id.clone()))
     text = edited(text, ADDED, mime, .Some("${joined(added)};"))
     text = edited(text, REMOVED, mime, if removed.is_empty() { .None } else { .Some("${joined(removed)};") })
-    let r = folio.sys.make_dirs(a.configs[0])
-    if r == 0 { r = folio.sys.replace_file(file, text) }
+    // Written without having been read, it would lose every other choice.
+    if r == 0 { r = folio.sys.make_dirs(a.configs[0]) }
+    if r == 0 { r = folio.sys.replace_file(file, text, 0o600, true) }
     a.stamp = ""
     if r == 0 { return folio.words.nothing() }
     folio.words.said("Couldn't make %1 the default app for %2: %3", [e.name.clone(), types.title(mime, language), folio.sys.reason(r)])

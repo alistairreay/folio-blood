@@ -1,0 +1,99 @@
+# Builds the package from this checkout. As a normal user:
+#
+#   cd pkgbuild && makepkg -si
+#
+# The Blood compiler is fetched for the build only; nothing of it is installed.
+pkgname=folio-blood
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Omarchy's file manager, without a toolkit"
+arch=('x86_64' 'aarch64')
+url='https://github.com/alistairreay/folio-blood'
+license=('MIT')
+# The program links the C library alone. The other libraries are loaded, and the
+# programs started, when there is something for them to do.
+depends=('glibc' 'libxkbcommon' 'fontconfig' 'freetype2' 'harfbuzz' 'shared-mime-info')
+makedepends=('clang' 'lld' 'git')
+checkdepends=('ttf-dejavu' 'libarchive')
+optdepends=('mesa: drawing with the GPU'
+            'libarchive: archives: making, unpacking and looking into them'
+            'gvfs: other machines, over SFTP, WebDAV and FTP'
+            'gvfs-smb: Windows shares'
+            'gvfs-mtp: phones and cameras'
+            'udisks2: mounting, formatting and ejecting drives'
+            'ffmpeg: playing video and audio in the preview, and transcoding'
+            'alsa-lib: sound'
+            'pipewire-alsa: sound through PipeWire'
+            'poppler-glib: PDFs'
+            'librsvg: drawings with text or filters'
+            'libwebp: moving WebP pictures'
+            'ffmpegthumbnailer: thumbnails of videos'
+            'noto-fonts-emoji: emoji in names'
+            'xdg-terminal-exec: opening a terminal in a folder'
+            'xdg-desktop-portal: being the file dialog of other programs'
+            'tailscale: the machines of a tailnet in the sidebar'
+            'jq: the machines of a tailnet, too'
+            'dropbox-cli: links to files in Dropbox, and whether they are synced'
+            'localsend: sending files with LocalSend'
+            'imagemagick: transcoding pictures')
+provides=('folio')
+conflicts=('folio')
+options=('!debug')
+
+_blood=0.0.28
+_from="https://github.com/anomalyco/blood/releases/download/v$_blood"
+source_x86_64=("$_from/blood-$_blood-linux-x86_64.tar.gz")
+source_aarch64=("$_from/blood-$_blood-linux-arm64.tar.gz")
+sha256sums_x86_64=('6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b')
+sha256sums_aarch64=('657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce')
+
+_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+# The compiler from the archive, building for any processor of the architecture
+# and not only recent ones. Its cache is in ~/.cache/blood: it accepts none
+# inside a git checkout, which this directory is.
+_blood() { PATH="$(_blood_dir):$PATH" BLOOD_TOOLCHAIN=local BLOOD_CPU=generic blood "$@"; }
+_blood_dir() { dirname "$(find "$srcdir" -maxdepth 3 -name blood -type f -perm -u+x -print -quit)"; }
+
+prepare() {
+    rm -rf "$srcdir/folio"
+    mkdir "$srcdir/folio"
+    cd "$_root"
+    cp -r package.blood package.lock src share docs README.md LICENSE THIRD_PARTY_NOTICES.md "$srcdir/folio"
+    # What the compiler's own library is made of, for the licences.
+    mkdir "$srcdir/folio/blood"
+    cp "$(_blood_dir)"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$srcdir/folio/blood"
+    cd "$srcdir/folio"
+    _blood pkg fetch
+}
+
+build() {
+    cd "$srcdir/folio"
+    _blood build -o folio --opt 2 --lto full --strip-blame
+}
+
+check() {
+    cd "$srcdir/folio"
+    [ "$(./folio --version)" = "folio $pkgver" ]
+    _blood test
+}
+
+package() {
+    local at
+    cd "$srcdir/folio"
+    install -Dm755 folio -t "$pkgdir/usr/bin"
+    install -Dm644 share/folio.desktop share/folio-chooser.desktop -t "$pkgdir/usr/share/applications"
+    install -Dm644 share/folio.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+    # File dialogs for other programs, and showing them a file in its folder.
+    # D-Bus starts both, by the full path these files name.
+    install -Dm644 share/folio.portal -t "$pkgdir/usr/share/xdg-desktop-portal/portals"
+    install -Dm644 share/*.service -t "$pkgdir/usr/share/dbus-1/services"
+    # Languages, formats of dates and numbers, and the plugins. Those only run
+    # when nobody but root can write to them, whatever the checkout allowed.
+    while IFS= read -r at; do
+        if [ -x "$at" ]; then install -Dm755 "$at" "$pkgdir/usr/$at"; else install -Dm644 "$at" "$pkgdir/usr/$at"; fi
+    done < <(find share/folio -type f)
+    install -Dm644 README.md docs/plugins.md -t "$pkgdir/usr/share/doc/$pkgname"
+    install -Dm644 LICENSE THIRD_PARTY_NOTICES.md -t "$pkgdir/usr/share/licenses/$pkgname"
+    install -Dm644 blood/* -t "$pkgdir/usr/share/licenses/$pkgname/blood"
+}

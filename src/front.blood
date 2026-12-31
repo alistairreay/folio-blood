@@ -269,6 +269,7 @@ pub fn Front.top_press(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole
     f.pop.press(f.scene, TOP, mut k, x, y, whole, now, shift)
 }
 pub fn Front.top_release(mut f: Front, x: f64, y: f64) { f.pop.release(f.scene, TOP, x, y) }
+pub fn Front.top_aside(f: Front, x: f64, y: f64) -> bool { f.pop.is_beside(f.scene, TOP, x, y) }
 /// Where text is typed, if a field takes any.
 pub fn Front.caret(f: Front) -> Option<folio.scene.Box> {
     if f.pop.is_open() { return f.pop.caret(f.scene, TOP) }

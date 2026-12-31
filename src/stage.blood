@@ -77,7 +77,7 @@ priv fn View.draw_head(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys 
     l.fill(l.area(folio.scene.box(0.0, high - 1.0, v.wide, 1.0)), folio.theme.over(t.ground, t.ink, 0.12))
 
     let size = k.at(36.0)
-    let y = ((high - 1.0 - size) / 2.0).floor()
+    let y = ((high - size) / 2.0).floor()
     let x = v.wide - 12.0 - 4.0 * size - 36.0
     let end = x - 12.0
     for (what, icon) in [(PREVIOUS, k.backward()), (NEXT, k.onward()), (OPEN, .Open), (CLOSE, .Close)] {
@@ -93,12 +93,12 @@ priv fn View.draw_head(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys 
         let w = k.ink.width(count, small).ceil()
         if v.item.count() > 1 && w + 4.0 * size + 160.0 <= v.wide - 36.0 {
             l.part()
-            let _ = k.ink.label(mut l, k.side(folio.scene.box(end - w, 0.0, w, high - 1.0), whole), count, small, k.near())
+            let _ = k.ink.label(mut l, k.side(folio.scene.box(end - w, 0.0, w, high), whole), count, small, k.near())
             end -= w + 12.0
         }
         let name = k.bold(15.0, t.bright)
         let (first, second) = (k.ink.line_height(name.size), k.ink.line_height(small.size))
-        let top = ((high - 1.0 - first - 2.0 - second) / 2.0).floor()
+        let top = ((high - first - 2.0 - second) / 2.0 + 0.5).floor()
         let wide = std.num.max(end - 24.0, 0.0)
         l.part()
         let _ = k.ink.label(mut l, k.side(folio.scene.box(24.0, top, wide, first), whole), folio.text.name_of(v.path), name, k.near(), true)
@@ -132,7 +132,7 @@ priv fn View.draw_plays(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys
     let high = plays_high(k)
     let top = v.high - high
     // The knob stays within.
-    let track = folio.scene.box(from + 8.0, top, std.num.max(to - from - 16.0, 1.0), high)
+    let track = folio.scene.box(from + 13.0, top, std.num.max(to - from - 26.0, 1.0), high)
     v.drawn.track = track
     let part = if now.duration > 0 { std.num.clamp(now.position.to_f64() / now.duration.to_f64(), 0.0, 1.0) } else { 0.0 }
     let hover = v.over == PLAY && v.hand.finger < 0
@@ -154,12 +154,12 @@ priv fn View.draw_plays(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys
     let _ = k.ink.label(mut l, folio.scene.box(to + 12.0, top, v.wide - to, high), all, k.style(12.0, t.second), .Left)
     l.part()
     let on = now.duration > 0
-    let color = if on { t.accent } else { folio.theme.over(t.ground, t.ink, 0.3) }
+    let color = if on { t.accent } else { folio.theme.over(t.ground, t.ink, 0.42) }
     let middle = top + (high / 2.0).floor()
     let x = track.x + track.w * part
-    l.round(mut k.ink.masks, l.area(folio.scene.box(track.x, middle - 2.0, track.w, 4.0)), 2.0 * v.scale, folio.theme.over(t.ground, color, 0.33))
+    l.round(mut k.ink.masks, l.area(folio.scene.box(from + 6.0, middle - 2.0, to - from - 12.0, 4.0)), 2.0 * v.scale, if on { folio.theme.over(t.ground, color, 0.33) } else { color })
     l.lift()
-    if x > track.x { l.round(mut k.ink.masks, l.area(folio.scene.box(track.x, middle - 2.0, x - track.x, 4.0)), 2.0 * v.scale, color) }
+    if on { l.round(mut k.ink.masks, l.area(folio.scene.box(from + 6.0, middle - 2.0, x - from - 6.0, 4.0)), 2.0 * v.scale, color) }
     l.lift()
     let r = if held { 9.0 } else { 7.0 }
     l.round(mut k.ink.masks, l.area(folio.scene.box(x - r, middle - r, 2.0 * r, 2.0 * r)), r * v.scale, color)

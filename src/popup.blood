@@ -466,6 +466,9 @@ priv fn find(s: folio.scene.Scene, first: u64, x: f64, y: f64) -> On {
         _ => On {},
     }
 }
+priv fn beside(at: On) -> bool { at.at < MENUS || at.at >= TIP }
+/// Whether a menu is open, and this is a place beside it.
+pub fn Popup.is_beside(p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: f64) -> bool { p.menu.is_some() && beside(find(s, first, x, y)) }
 /// Whether the pointer is on text that can be edited.
 pub fn Popup.is_text(p: Popup) -> bool { p.over.what == INPUT && p.menu.is_none() }
 
@@ -527,7 +530,7 @@ pub fn Popup.press(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.
     p.last_press = now
     if p.menu.is_some() {
         let at = find(s, first, x, y)
-        if at.at < MENUS || at.at >= TIP { p.menu = .None; p.version += 1; return p.dialog.is_some() || p.help || p.from.has(x, y) }
+        if beside(at) { p.menu = .None; p.version += 1; return p.dialog.is_some() || p.help || p.from.has(x, y) }
         p.motion(s, first, mut k, x, y, now)
         let _ = p.tend(mut k, whole, now + RESTS)
         p.pressed = at
@@ -563,8 +566,7 @@ pub fn Popup.release(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: 
     p.pressed = On {}
     if p.selecting >= 0 { p.selecting = -1; return }
     if std.mem.replace(mut p.menu, .None) is .Some(m) {
-        // Let go over an entry chooses it, also when the press was what opened the menu.
-        if at.at >= MENUS && at.at < MENUS + m.levels.len() && at.what == ENTRY {
+        if same && at.at >= MENUS && at.at < MENUS + m.levels.len() && at.what == ENTRY {
             let e = m.levels[at.at - MENUS].entries[at.which.to_u64()].clone()
             if !e.off && e.below.is_empty() { p.picked.push(seen(e, m.shifted).pick.clone()); p.version += 1; return }
         }
@@ -1005,7 +1007,7 @@ priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
     let all = if p.preview { previews(k.words) } else { groups(k.words) }
     let gap = k.at(40.0)
     let room = std.num.max(whole.w - 96.0, 0.0)
-    let n = std.num.clamp(((room + gap) / (k.at(520.0) + gap)).floor().to_i64(), 1, 3).to_u64()
+    let n = std.num.min(std.num.clamp(((room + gap) / (k.at(520.0) + gap)).floor().to_i64(), 1, 3).to_u64(), all.len())
     let columns = spread(all, n)
     let st = k.style(13.0, t.ink)
     let small = k.style(11.0, t.second)

@@ -52,6 +52,8 @@ pub struct Hand {
     pub shift: bool = false,
     pub ctrl: bool = false,
     pub alt: bool = false,
+    /// Where the right button went down.
+    right: Option<(f64, f64)> = .None,
     /// Where the pointer was when a key was pressed.
     anchor: Option<(f64, f64)> = .None,
     /// Turned with Control and not used yet, in 120ths.
@@ -339,7 +341,7 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
                 f.halves[i].pane.version += 1
                 return
             }
-            if w == .Here { f.halves[i].pane.here.folder.click(row, h.shift, h.ctrl || h.alt); f.halves[i].pane.moved() }
+            if w == .Here { f.halves[i].pane.click(row, h.shift, h.ctrl || h.alt) }
             else { f.halves[i].pane.show(mut d, path) }
             h.path = if plain(h) { path } else { "" }
             h.clicked = d.now
@@ -449,15 +451,21 @@ pub fn thumb(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f
     for i in 0..f.halves.len() { if f.halves[i].box.has(x, y) { if back { f.halves[i].pane.back(mut d) } else { f.halves[i].pane.forward(mut d) } } }
 }
 
+/// The right button. Its menu opens once it's up again: opened before, the menu would take that
+/// for a click on the entry that came to lie under the pointer.
+pub fn right(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f64, y: f64, down: bool) needs { folio.sys.Sys } {
+    if down { h.right = .Some((x, y)); return }
+    if std.mem.replace(mut h.right, .None) is .Some((x0, y0)) { if (x - x0).abs() < FAR && (y - y0).abs() < FAR { menu(mut f, mut h, mut d, x, y) } }
+}
 /// The right button, or a finger that rests: the menu for what is there.
-pub fn menu(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f64, y: f64) needs { folio.sys.Sys } {
+priv fn menu(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: f64, y: f64) needs { folio.sys.Sys } {
     let over = f.under(x, y)
     points(mut f, mut h)
     match over {
         .File(i, w, row, _) => {
             activate(mut f, i)
             to_files(mut f, mut d)
-            if w == .Here && !f.halves[i].pane.here.folder.is_selected(row) { f.halves[i].pane.here.folder.click(row, false, false); f.halves[i].pane.moved() }
+            if w == .Here && !f.halves[i].pane.here.folder.is_selected(row) { f.halves[i].pane.click(row, false, false) }
             let c = f.column(i, w).folder
             d.wants.push(.Do(number(f), .Menu { path: c.path_of(row.to_u64()), folder: c.path.clone(), x, y, shift: false }))
         },

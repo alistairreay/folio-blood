@@ -153,6 +153,20 @@ pub fn View.new(types: folio.mime.Types) -> View {
 pub fn View.whole(v: View) -> folio.scene.Box { folio.scene.box(0.0, 0.0, v.wide, v.high) }
 pub fn View.resize(mut v: View, wide: f64, high: f64) { if wide != v.wide || high != v.high { v.wide = wide; v.high = high; v.renew() } }
 pub fn View.rescale(mut v: View, scale: f64) { if scale != v.scale { v.scale = scale; v.renew() } }
+pub fn View.size(v: View) -> (i32, i32) { (v.wide.to_i32(), v.high.to_i32()) }
+/// How large the pictures of what plays may come, in the screen's pixels.
+pub fn View.fits(v: View) -> (i32, i32) {
+    let b = v.space()
+    let (w, h) = if v.reel == .Some(.Moving) { (std.num.max(v.own_w * v.zoom, b.w - 48.0), std.num.max(v.own_h * v.zoom, b.h - 48.0)) } else { (b.w, b.h) }
+    (std.num.min(w * v.scale, LONGEST).to_i32(), std.num.min(h * v.scale, LONGEST).to_i32())
+}
+/// Another language was chosen: folders and types go by it.
+pub fn View.speak(mut v: View, language: str) {
+    v.item.language = language.clone()
+    v.item.relist()
+    v.titles = Map.new()
+    if v.item.count() > 0 { v.wanted.push(.Ask(.Title(v.item.mime()), .Title(v.item.mime(), language.clone()))) }
+}
 /// Everything has to be drawn again.
 pub fn View.renew(mut v: View) { v.epoch += 1; v.dirty = true }
 
@@ -312,6 +326,7 @@ priv fn placed(mut store: folio.pictures.Pictures, old: Shown, move i: folio.thu
 pub fn View.played(mut v: View, mut k: folio.kit.Kit, now: folio.media.Now, mut picture: folio.thumbs.Image, new: bool) {
     let Some(how) = v.reel else { return }
     let first = v.playing.w == 0
+    if now.title != v.playing.title || now.artist != v.playing.artist || now.problem.is_empty() != v.playing.problem.is_empty() { v.fresh += 1 }
     v.playing = now.clone()
     v.dirty = true
     if how == .Moving && !now.problem.is_empty() {
@@ -320,7 +335,7 @@ pub fn View.played(mut v: View, mut k: folio.kit.Kit, now: folio.media.Now, mut 
         v.ask_still()
         return
     }
-    if !new || picture.is_empty() { if !now.problem.is_empty() { v.fresh += 1 }; return }
+    if !new || picture.is_empty() { return }
     v.fresh += 1
     v.frames += 1
     if first && how == .Moving { v.own_w = now.w.to_f64(); v.own_h = now.h.to_f64() }
@@ -336,7 +351,7 @@ pub fn View.say(mut v: View, text: str) { v.note = text.clone(); v.note_until = 
 fn View.head_high(k: folio.kit.Kit) -> f64 {
     std.num.max(k.at(60.0), std.num.max(k.ink.line_height(k.style(15.0, 0).size) + 2.0 + k.ink.line_height(k.style(12.0, 0).size), k.at(36.0)).ceil() + 12.0)
 }
-priv fn plays_high(k: folio.kit.Kit) -> f64 { std.num.max(k.at(52.0), k.at(36.0) + 8.0) }
+priv fn plays_high(k: folio.kit.Kit) -> f64 { std.num.max(k.at(52.0), std.num.max(k.at(36.0), 48.0) + 8.0) }
 
 /// The room for the contents. Before the first frame it is that of the window that is about to open.
 fn View.space(v: View) -> folio.scene.Box { if v.room.w > 0.0 { v.room } else { folio.scene.box(0.0, 60.0, v.wide, v.high - 60.0) } }
@@ -421,26 +436,29 @@ priv fn View.page_by(mut v: View, by: i32, seen: f64) {
 
 /// Zooms so that what is at a place of the window stays there.
 priv fn View.zoom_by(mut v: View, by: f64, x: f64, y: f64) {
-    let (cx, cy) = (x - v.room.x, y - v.room.y)
-    if std.mem.take(mut v.pages) is .Some(found) {
-        let p = found
-        if p.count() > 0 {
-            let was = p.scale
-            let (left, _) = v.page_left(p)
-            p.zoom(by)
-            let k = p.scale / was
-            let (now, wide) = v.page_left(p)
-            v.across.fit(wide, v.room.w)
-            v.across.jump(now + (v.across.at + cx - left) * k - cx)
-            v.down.fit(p.extent().1, v.room.h)
-            v.down.jump((v.down.at + cy) * k - cy)
-        }
-        v.pages = .Some(p)
-    } else if v.is_picture() && v.own_w > 0.0 { v.zoom_to(v.zoom * by, x, y) }
+    if v.is_pdf() { v.zoom_pages(by, x, y) } else if v.is_picture() && v.own_w > 0.0 { v.zoom_to(v.zoom * by, x, y) }
+}
+/// The same for a PDF; by 0 it is as wide as fits again.
+priv fn View.zoom_pages(mut v: View, by: f64, x: f64, y: f64) {
+    let .Some(found) = std.mem.take(mut v.pages) else { return }
+    let p = found
+    if p.count() > 0 {
+        let (cx, cy) = (x - v.room.x, y - v.room.y)
+        let was = p.scale
+        let (left, _) = v.page_left(p)
+        if by == 0.0 { p.fit() } else { p.zoom(by) }
+        let k = p.scale / was
+        let (now, wide) = v.page_left(p)
+        v.across.fit(wide, v.room.w)
+        v.across.jump(now + (v.across.at + cx - left) * k - cx)
+        v.down.fit(p.extent().1, v.room.h)
+        v.down.jump((v.down.at + cy) * k - cy)
+    }
+    v.pages = .Some(p)
     v.fresh += 1
 }
 /// Where the widest page begins, and how wide the contents are.
-priv fn View.page_left(v: View, p: folio.pages.Pages) -> (f64, f64) { let wide = p.extent().0; ((wide - p.wide()) / 2.0, wide) }
+priv fn View.page_left(v: View, p: folio.pages.Pages) -> (f64, f64) { let wide = std.num.max(p.extent().0, v.room.w); ((wide - p.wide()) / 2.0, wide) }
 priv fn View.zoom_to(mut v: View, to: f64, x: f64, y: f64) {
     let (cx, cy) = (x - v.room.x, y - v.room.y)
     let b = v.picture_box()
@@ -457,7 +475,7 @@ priv fn View.zoom_to(mut v: View, to: f64, x: f64, y: f64) {
 priv fn View.fit(mut v: View) {
     v.zoomed = false
     v.fresh += 1
-    if std.mem.take(mut v.pages) is .Some(found) { let p = found; if p.count() > 0 { p.fit() }; v.pages = .Some(p) }
+    v.zoom_pages(0.0, v.room.x + v.room.w / 2.0, v.room.y)
 }
 priv fn View.seek(mut v: View, by: i64) { if v.is_media() && v.playing.duration > 0 { v.wanted.push(.Seek(std.num.clamp(v.playing.position + by, 0, v.playing.duration))) } }
 priv fn View.take_text(mut v: View) {
@@ -505,6 +523,9 @@ pub fn View.key(mut v: View, s: folio.keyboard.Stroke, mirrored: bool, seen: f64
     }
 }
 pub fn View.hold(mut v: View, shift: bool, ctrl: bool) { v.hand.shift = shift; v.hand.ctrl = ctrl; if !ctrl { v.hand.turned = 0.0 } }
+
+/// A mouse's buttons for back and forward.
+pub fn View.thumb(mut v: View, by: i32) needs { folio.sys.Sys } { if !v.pop.help { v.go(by); v.dirty = true } }
 
 /// What a button does.
 priv fn View.act(mut v: View, what: u32) needs { folio.sys.Sys } {
@@ -576,7 +597,7 @@ pub fn View.motion(mut v: View, mut k: folio.kit.Kit, x: f64, y: f64) needs { fo
     let (dx, dy) = (x - v.hand.x, y - v.hand.y)
     v.hand.x = x
     v.hand.y = y
-    if v.pop.help { let whole = v.whole(); v.pop.motion(v.scene, TOP, mut k, x, y, whole); v.dirty = true; return }
+    if v.pop.help { v.pop.motion(v.scene, TOP, mut k, x, y, v.now); v.dirty = true; return }
     let far = (x - v.hand.x0).abs() + (y - v.hand.y0).abs()
     match v.hand.doing {
         .Nothing => { let over = v.under(x, y); v.point_at(over) },

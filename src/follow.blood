@@ -24,6 +24,8 @@ pub struct Previews {
     priv list: Vec<Preview> = [],
     /// This program, which is the preview's too.
     priv program: str = "",
+    /// Who draws, if that was said.
+    pub renderer: str = "",
 }
 pub fn Previews.new() -> Previews needs { folio.sys.Sys } { Previews { program: folio.sys.read_link("/proc/self/exe") } }
 
@@ -39,6 +41,7 @@ pub fn Previews.toggle(mut a: Previews, p: folio.pane.Pane) needs { folio.sys.Sy
     let argv: Vec<str> = [a.program.clone(), "preview", "--follow", "--sort", f.sort.name()]
     if f.folders_first { argv.push("--folders-first") }
     if f.hidden { argv.push("--hidden") }
+    if !a.renderer.is_empty() { argv.push("--renderer"); argv.push(a.renderer.clone()) }
     argv.push("--")
     argv.push(path.clone())
     let plan = folio.child.plan(move argv)

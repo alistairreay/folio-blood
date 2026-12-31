@@ -1,0 +1,333 @@
+/// `folio preview`: its options, and the loop that gives its window what it wants.
+namespace folio.viewer
+
+priv const USAGE: str = "usage: folio preview [--hidden] [--folders-first] [--sort name|kind|modified|oldest|size] [--follow] FILE\n"
+
+struct Options { path: str = "", hidden: bool = false, folders_first: bool = false, follow: bool = false, sort: folio.listing.Sort = .Name, renderer: str = "" }
+
+/// Makes sense of the command line; or answers what is wrong with it, or nothing if only the usage
+/// was asked for.
+priv fn parse(args: [str]) -> Result<Options, str> {
+    let o = Options {}
+    let plain = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if plain || a.len() < 2 || !a.starts_with("-") { o.path = if a.starts_with("file://") { folio.text.path_of(a) } else { a }; continue }
+        match a {
+            "--" => plain = true,
+            "-h" | "--help" => return .Err(""),
+            "--hidden" => o.hidden = true,
+            "--folders-first" => o.folders_first = true,
+            "--follow" => o.follow = true,
+            "--sort" | "--renderer" => {
+                if i == args.len() { return .Err("option requires an argument: $a") }
+                let value = args[i].clone()
+                i += 1
+                if a == "--renderer" { o.renderer = value; continue }
+                let .Some(sort) = folio.listing.sort_named(value) else { return .Err("invalid sort mode: $value") }
+                o.sort = sort
+            },
+            _ => return .Err("unknown option: $a"),
+        }
+    }
+    .Ok(o)
+}
+
+/// Runs the preview until it is closed. `args` are those after the program's name and "preview".
+pub fn main(args: [str], session: folio.wayland.Session, prefers_gpu: bool) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, std.sys.Threads } {
+    let o = match parse(args) {
+        .Ok(o) => o,
+        .Err(why) => {
+            if why.is_empty() { let _ = folio.sys.write_all(1, USAGE); return 0 }
+            let _ = folio.sys.write_all(2, "folio: $why\n$USAGE")
+            return 1
+        },
+    }
+    if !folio.preview.can_preview(o.path) {
+        let _ = folio.sys.write_all(2, if o.path.is_empty() { USAGE.clone() } else { "folio: no such file: ${o.path}\n$USAGE" })
+        return 1
+    }
+    let path = folio.text.clean(if o.path.starts_with("/") { o.path.clone() } else { folio.text.join(folio.sys.here(), o.path) })
+    // Folio may be gone before a line for it is written.
+    folio.sys.Sys.ignore_pipes()
+    let gpu_wanted = if o.renderer.is_empty() { prefers_gpu } else { o.renderer == "gpu" }
+    if gpu_wanted { folio.sys.set_env(folio.gpu.NO_TURN.0, folio.gpu.NO_TURN.1) }
+    let looks = folio.looks.Looks.new(session.home)
+    let kit = folio.kit.Kit.new()
+    kit.home = session.home.clone()
+    looks.read(mut kit)
+    let wish = folio.wayland.Wish { number: 1, title: folio.text.name_of(path), app: "folio-preview", least: (480, 360), token: std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") ?? "", parent: "" }
+    let .Some(window) = folio.wayland.Window.open(session, wish) else {
+        let _ = folio.sys.write_all(2, "folio: no Wayland display to show a window on\n")
+        return 1
+    }
+    let w = window
+    let own = measure(w.screen())
+    let v = View.new(folio.mime.Types.load(folio.mime.data_dirs()))
+    v.now = folio.sys.now_ms()
+    v.resize(own.0.to_f64(), own.1.to_f64())
+    v.item.follows = o.follow
+    v.item.hidden = o.hidden
+    v.item.folders_first = o.folders_first
+    v.item.sort = o.sort
+    v.item.language = looks.language.clone()
+    v.item.show(path, v.types)
+    // What the file is shown with is read while the rest gets ready.
+    let r = Room { looks, kit, window: w, own, view: v, follows: o.follow, name: folio.text.name_of(path), fits: (0, 0) }
+    let jobs = folio.jobs.Jobs.new(folio.mime.data_dirs())
+    let players = Vec.new_linear()
+    let _ = r.serve(mut jobs, mut players)
+    let _ = r.looks.take_fonts(mut r.kit)
+    let _ = r.looks.ask_hyprland(mut r.kit)
+    r.run(mut jobs, mut players, gpu_wanted)
+    // What plays closes its device before the program ends.
+    players.drain_with { move p => p.stop(); p.release() }
+    r.window.close(mut r.gpu)
+    jobs.quit(300)
+    0
+}
+
+/// As large as is good to look at, and never the whole screen.
+priv fn measure(screen: (i32, i32)) -> (i32, i32) {
+    if screen.0 <= 0 || screen.1 <= 0 { return (1100, 760) }
+    (std.num.max(std.num.min(1100, screen.0 * 85 / 100), 480), std.num.max(std.num.min(760, screen.1 * 85 / 100), 360))
+}
+
+/// A key that is held down, and when it comes again.
+struct Held { code: u32, stroke: folio.keyboard.Stroke, at: i64 }
+
+/// All that the loop works with.
+struct Room {
+    looks: folio.looks.Looks,
+    kit: folio.kit.Kit,
+    window: folio.wayland.Window,
+    view: View,
+    /// The window's size when the screen does not dictate one.
+    own: (i32, i32),
+    /// Lines come from Folio, and go to it.
+    follows: bool,
+    name: str,
+    gpu: Option<folio.gpu.Gpu> = .None,
+    /// It has a size, and may be drawn.
+    shown: bool = false,
+    held: Option<Held> = .None,
+    asked: Vec<(u64, For)> = [],
+    /// Memory for the next picture of what plays.
+    spare: folio.thumbs.Image = folio.thumbs.Image {},
+    fits: (i32, i32),
+    done: bool = false,
+}
+
+/// How long after the last change the memory for drawing is given back.
+priv const REST: i64 = 2000
+priv fn readable(fd: i32) -> folio.sys.PollFd { folio.sys.PollFd { fd, events: folio.sys.POLLIN, revents: 0 } }
+
+priv fn Room.run(mut r: Room, mut jobs: folio.jobs.Jobs, mut players: Vec<folio.media.Player>, gpu_wanted: bool) needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, std.sys.Threads } {
+    let rest_at: i64 = 0
+    let settled = false
+    while !r.done && !r.window.broken {
+        let now = folio.sys.now_ms()
+        r.view.now = now
+        if r.looks.tend(now, mut r.kit) != .Nothing { r.speak() }
+        let due = folio.front.soon(r.looks.due(), r.repeat(now))
+        due = folio.front.soon(due, r.serve(mut jobs, mut players))
+        r.window.show_next()
+        if r.draws() {
+            r.draw()
+            rest_at = now + REST
+            // Drawing asks for what is about to be seen.
+            let _ = r.serve(mut jobs, mut players)
+            r.fit(players)
+        }
+        r.window.flush()
+        if !settled && rest_at != 0 && !r.window.waiting {
+            // What the first frame does not wait for.
+            settled = true
+            if gpu_wanted {
+                let why = r.window.use_gpu(mut r.gpu)
+                if !why.is_empty() { let _ = folio.sys.write_all(2, "folio: drawing in software: $why\n") }
+            }
+            r.looks.watch_fonts()
+        }
+
+        let until = folio.front.soon(due, rest_at)
+        let wait: i32 = if r.done || r.draws() { 0 } else if until == 0 { -1 } else { std.num.clamp(until - folio.sys.now_ms(), 0, 60000).to_i32() }
+        let fds: Vec<folio.sys.PollFd> = [readable(jobs.bell), readable(r.window.fd), readable(if r.follows { 0 } else { -1 })]
+        for fd in r.looks.fds() { fds.push(readable(fd)) }
+        for (fd, events) in r.window.pipes() { fds.push(folio.sys.PollFd { fd, events, revents: 0 }) }
+        let _ = folio.sys.Sys.poll(mut fds.view_of_mut(), wait)
+        r.view.now = folio.sys.now_ms()
+
+        if fds[1].revents != 0 { r.receive() }
+        for n in 8..fds.len() { if fds[n].revents != 0 { r.window.pump() } }
+        if fds[2].revents != 0 { r.hear() }
+        if fds[0].revents != 0 { r.deliver(mut jobs, players) }
+        for n in 0..5u64 { if fds[3 + n].revents != 0 { if r.looks.notice(n, r.view.now, mut r.kit) != .Nothing { r.speak() } } }
+        if rest_at != 0 && r.view.now >= rest_at {
+            rest_at = 0
+            r.window.rest(r.gpu)
+            r.kit.ink.rest()
+            folio.sys.Sys.trim()
+        }
+    }
+    if !r.window.error.is_empty() { let _ = folio.sys.write_all(2, "folio: the compositor refused: ${r.window.error}\n") }
+}
+
+priv fn Room.draws(r: Room) -> bool { r.shown && r.view.dirty && r.window.room() }
+priv fn Room.draw(mut r: Room) needs { folio.sys.Sys, folio.gpu.Gl } {
+    r.view.dirty = r.view.tick(r.window.seen_at())
+    r.view.draw(mut r.kit)
+    let (wide, high) = r.view.size()
+    r.window.present(r.view.scene, mut r.kit.ink, mut r.gpu, wide, high, r.view.dirty)
+    if r.window.is_late(r.gpu) { r.view.dirty = true }
+}
+
+/// The theme, the fonts or the language are others now.
+priv fn Room.speak(mut r: Room) {
+    r.view.renew()
+    if r.view.item.language == r.looks.language { return }
+    r.view.speak(r.looks.language)
+}
+
+/// Works a key again that is held down.
+priv fn Room.repeat(mut r: Room, now: i64) -> i64 needs { folio.sys.Sys } {
+    let .Some(h) = r.held.clone() else { return 0 }
+    if now < h.at { return h.at }
+    let seen = r.window.seen_at()
+    r.view.key(h.stroke, r.kit.words.mirrored, seen)
+    let next = std.num.max(h.at + 1000 / std.num.max(r.window.keys.rate, 1).to_i64(), now)
+    r.held = .Some(Held { code: h.code, stroke: h.stroke, at: next })
+    next
+}
+
+// ---- wishes and answers
+
+/// Has done what the view wants, and answers when it wants to be asked again.
+priv fn Room.serve(mut r: Room, mut jobs: folio.jobs.Jobs, mut players: Vec<folio.media.Player>) -> i64 needs { folio.sys.Sys, std.sys.Env, std.sys.Threads } {
+    let due = r.view.tend(mut r.kit)
+    if !r.name_is_right() { r.window.title(r.name) }
+    for line in std.mem.replace(mut r.view.item.said, []) { let _ = folio.sys.write_all(1, "$line\n") }
+    let wishes = std.mem.replace(mut r.view.wanted, [])
+    for w in move wishes {
+        match move w {
+            .Ask(what, ask) => r.asked.push((jobs.ask(move ask), what)),
+            .Stop(what) => r.asked.retain { a => if a.1 == what { jobs.stop(a.0); false } else { true } },
+            .Forget => {
+                r.asked.retain { a => if a.1 is .List(_) || a.1 is .Title(_) { true } else { jobs.stop(a.0); false } }
+                hush(mut players)
+                r.spare = folio.thumbs.Image {}
+            },
+            .Play(path, how) => {
+                hush(mut players)
+                r.fits = r.view.fits()
+                let p = folio.media.Player.new(jobs.bell, r.fits.0, r.fits.1)
+                jobs.play(p, path, how)
+                players.push_linear(p)
+            },
+            .Toggle => for p in players.view_linear() { p.toggle() },
+            .Seek(to) => for p in players.view_linear() { p.seek(to) },
+            .Copy(text) => r.window.put_text(text),
+            .Open(path) => r.open(path),
+            .Link(to) => { let _ = folio.child.launch(["xdg-open", to]) },
+            .Close => r.done = true,
+        }
+    }
+    due
+}
+priv fn hush(mut players: Vec<folio.media.Player>) needs { folio.sys.Sys } { while players.try_pop() is .Some(p) { p.stop(); p.release() } }
+
+/// Keeps the window's title, and says whether it was right.
+priv fn Room.name_is_right(mut r: Room) -> bool {
+    let name = folio.text.name_of(r.view.item.path())
+    if name.is_empty() { name = "Files" }
+    if name == r.name { return true }
+    r.name = name
+    false
+}
+
+/// Opens the file in its program, and makes room for that.
+priv fn Room.open(mut r: Room, path: str) needs { folio.sys.Sys, std.sys.Env } {
+    let why = folio.apps.Apps.new(r.looks.language).open(r.view.types, path)
+    if why.is_empty() { r.done = true; return }
+    let text = r.kit.words.say(why)
+    let _ = folio.sys.write_all(2, "folio: $text\n")
+    r.view.say(text)
+}
+
+/// Pictures of a film are made as large as they are seen, and no larger.
+priv fn Room.fit(mut r: Room, players: Vec<folio.media.Player>) {
+    let new = r.view.fits()
+    if new == r.fits { return }
+    r.fits = new
+    for p in players.view_linear() { p.fit(new.0, new.1) }
+}
+
+/// Hands on what was read or made, and what plays.
+priv fn Room.deliver(mut r: Room, mut jobs: folio.jobs.Jobs, players: Vec<folio.media.Player>) needs { folio.sys.Sys } {
+    let letters = jobs.take()
+    for l in move letters {
+        let folio.jobs.Letter { ticket, answer, last } = move l
+        let .Some(i) = r.asked.find_index({ a => a.0 == ticket }) else { continue }
+        let what = r.asked[i].1.clone()
+        if last { let _ = r.asked.try_remove(i) }
+        r.view.came(mut r.kit, what, move answer, last)
+    }
+    for p in players.view_linear() {
+        let new = p.take(mut r.spare)
+        r.view.played(mut r.kit, p.now(), mut r.spare, new)
+    }
+}
+
+/// Reads what Folio says. When it is gone the preview stays.
+priv fn Room.hear(mut r: Room) needs { folio.sys.Sys } {
+    let fd: i32 = 0
+    let all = std.bytes.Bytes.new()
+    if !folio.child.drain(mut fd, mut all) { r.follows = false }
+    r.view.item.hear(all.view_of(), r.view.types)
+}
+
+// ---- the window
+
+priv fn Room.receive(mut r: Room) needs { folio.sys.Sys, folio.gpu.Gl } {
+    r.window.receive()
+    for e in std.mem.replace(mut r.window.events, []) { r.event(e) }
+}
+priv fn Room.event(mut r: Room, e: folio.wayland.Event) needs { folio.sys.Sys } {
+    let seen = r.window.seen_at()
+    match e {
+        .Configure { w, h } => {
+            let size = (if w > 0 { w } else { r.own.0 }, if h > 0 { h } else { r.own.1 })
+            if r.window.floating() { r.own = size }
+            r.view.resize(size.0.to_f64(), size.1.to_f64())
+            r.shown = true
+            r.view.dirty = true
+        },
+        .Redraw => r.view.dirty = true,
+        .Scale { scale } => if scale > 0.0 { r.view.rescale(scale) },
+        .Close => r.done = true,
+        .Active { on } => if !on { r.held = .None },
+        .Motion { x, y } => { r.view.motion(mut r.kit, x, y); r.window.point(r.view.shape(mut r.kit)) },
+        .Leave => r.view.leave(),
+        .Button { button, down, x, y } => match button {
+            folio.wayland.LEFT => { if down { r.view.press(mut r.kit, x, y) } else { r.view.release(mut r.kit) }; r.window.point(r.view.shape(mut r.kit)) },
+            folio.wayland.BACK => if down { r.view.thumb(-1) },
+            folio.wayland.FORWARD => if down { r.view.thumb(1) },
+            _ => {},
+        },
+        .Scroll { x, y, clicks_x, clicks_y, stop, at } => r.view.scroll(x, y, clicks_x, clicks_y, stop, at, seen),
+        .TouchDown { id, x, y, at } => r.view.touch_down(mut r.kit, id, x, y, at),
+        .TouchMove { id, x, y, at } => r.view.touch_move(mut r.kit, id, x, y, at),
+        .TouchUp { id, at } => r.view.touch_up(mut r.kit, id, at, seen),
+        .TouchCancel => r.view.touch_cancel(),
+        .Key { code, stroke } => {
+            r.view.key(stroke, r.kit.words.mirrored, seen)
+            if stroke.repeats && r.window.keys.rate > 0 { r.held = .Some(Held { code, stroke, at: r.view.now + r.window.keys.delay.to_i64() }) }
+        },
+        .KeyUp { code } => if r.held is .Some(h) { if h.code == code { r.held = .None } },
+        .KeyboardLeave => r.held = .None,
+        .Held { shift, ctrl, .. } => r.view.hold(shift, ctrl),
+        _ => {},
+    }
+}

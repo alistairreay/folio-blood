@@ -1,4 +1,8 @@
-/build/
-/.blood/
-/folio
 *.pkg.tar.zst
+/.blood/
+/build/
+/dist/
+/folio
+/pkgbuild/blood-*.tar.gz
+/pkgbuild/pkg/
+/pkgbuild/src/
