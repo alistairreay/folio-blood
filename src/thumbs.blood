@@ -570,23 +570,23 @@ pub fn Thumbs.keep(t: Thumbs, made: Made) needs { folio.sys.Sys } {
 
 // ---- text
 
-/// The first lines of a text file, or nothing when it only claims to be text.
-pub fn text_head(path: str) -> str needs { folio.sys.Sys } {
+/// The first lines of a text file, or `.None` when it can't be read or only claims to be text.
+pub fn text_head(path: str) -> Option<str> needs { folio.sys.Sys } {
     // Only a file: reading a pipe that is named like text would wait for someone to write to it.
-    if !(folio.sys.stat(path) is .Some(s) && s.is_file()) { return "" }
+    let .Some(s) = folio.sys.stat(path) else { return .None }
+    if !s.is_file() { return .None }
     let head = folio.sys.read_file(path, 4096)
     let d = head.view_of()
-    if std.bytes.find_byte(d, 0, d.len(), 0) < d.len() { return "" }
+    if d.is_empty() && s.size > 0 || std.bytes.find_byte(d, 0, d.len(), 0) < d.len() { return .None }
     // A cut through a character at the very end is fine.
-    if d.len() < 4096 { return std.text.from_utf8_slice(d) catch { _ => "" } }
-    std.text.from_utf8_lossy(d)
+    if d.len() < 4096 { return .Some(std.text.from_utf8_slice(d) ?? return .None) }
+    .Some(std.text.from_utf8_lossy(d))
 }
 
 /// A text file's first lines on a page in the theme's colours: as many as fit, not wrapped. `ink`
 /// has a font whose letters are all as wide. Never kept, since the colours follow the theme.
 pub fn text_page(path: str, size: u64, paper: u32, color: u32, mut ink: folio.ink.Ink) -> Image needs { folio.sys.Sys } {
-    let text = text_head(path)
-    if text.is_empty() { return Image {} }
+    let .Some(text) = text_head(path) else { return Image {} }
     // A little narrower than tall, so that it still looks like a page.
     let s = folio.scene.Scene.new(1)
     s.w = (size.to_f64() * 0.85 + 0.5).floor().to_i32()
@@ -807,7 +807,10 @@ test "pictures are turned as the camera noted, and icons and text have pages" {
         put("$at/blob.txt", b"abc\0def")
         put("$at/bad.txt", b"abc\xffdef")
         put("$at/notes.md", "# Packing\n\n- passport\n")
-        assert text_head("$at/blob.txt") == "" && text_head("$at/bad.txt") == "" && text_head(at) == "" && text_head("$at/notes.md") == "# Packing\n\n- passport\n"
+        assert text_head("$at/blob.txt").is_none() && text_head("$at/bad.txt").is_none() && text_head(at).is_none() && text_head("$at/notes.md") == .Some("# Packing\n\n- passport\n")
+        // An empty one is an empty page.
+        put("$at/empty.txt", "")
+        assert text_head("$at/empty.txt") == .Some("")
         put("$at/turned.jpg", d.view_of())
         assert size_of("$at/turned.jpg", "image/jpeg") == (400, 800) && size_of("$at/notes.md", "text/markdown") == (0, 0)
     } }
