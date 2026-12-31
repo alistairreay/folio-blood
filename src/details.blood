@@ -502,7 +502,7 @@ priv fn Details.draw_icon(d: Details, mut l: folio.scene.Layer, mut k: folio.kit
     let icon = if i.own is .Some(own) { folio.icon.named(own.icon) } else { folio.kit.icon_of(kind) }
     let color = if kind == .Folder && i.own.is_none() { k.theme.accent } else { k.theme.second }
     // Its line is no thicker than on a small one.
-    k.icon(mut l, icon, b, 72.0, color, 1.2 * 24.0 / 72.0)
+    k.icon(mut l, icon, b, 72.0, color, 1.2)
 }
 
 // ---- tests

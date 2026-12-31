@@ -952,9 +952,8 @@ priv fn spread(all: [Group], n: u64) -> Vec<Vec<u64>> {
     let out: Vec<Vec<u64>> = []
     let long: Vec<u64> = []
     for _ in 0..n { out.push([]); long.push(0) }
-    let order: Vec<u64> = []
-    for i in 0..all.len() { order.push(i) }
-    if n > 1 { std.slice.sort_by(mut order.view_of_mut(), { a, b => let by = all[b].shorts.len().cmp(all[a].shorts.len()); if by == .Equal { a.cmp(b) } else { by } }) }
+    // The longest are dealt out first. Of two that are equally long this is the original's order.
+    let order: [u64; 5] = if n > 1 { [2, 0, 3, 1, 4] } else { [0, 1, 2, 3, 4] }
     for g in order {
         let least: u64 = 0
         for i in 1..n { if long[i] < long[least] { least = i } }
@@ -1040,7 +1039,7 @@ priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
             if y > head + 16.0 { y += 14.0 }
             s.layers[l].part()
             let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(x, y, wides[c], line), area), std.text.upper(k.tr(all[g].title)), folio.ink.Style { size: small.size, color: t.second, spacing: 1.3 }, k.near())
-            y += line + 4.0
+            y += line + 6.0
             for e in all[g].shorts {
                 let keys = ways_width(mut k, e.ways)
                 let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(x, y, wides[c] - keys - 16.0, row), area), k.tr(e.text), st, k.near())
@@ -1064,6 +1063,7 @@ priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
                 }
                 y += row + 2.0
             }
+            y -= 2.0
         }
         x += wides[c] + gap
     }
@@ -1074,10 +1074,8 @@ test "groups are spread over columns as evenly as they can be" {
     let all = groups(folio.words.Words.english())
     assert spread(all, 1) == [[0, 1, 2, 3, 4]]
     let two = spread(all, 2)
-    assert two.len() == 2 && two[0][0] == 0
-    let seen: u64 = 0
-    for c in two { for g in c { seen += 1 << g }; for i in 1..c.len() { assert c[i - 1] < c[i] } }
-    assert seen == 31
+    assert two == [[0, 1, 4], [2, 3]]
+    assert spread(all, 3) == [[0], [1, 3], [2, 4]]
 }
 
 test "lines in a menu only stand between entries, and the arrows pass over them" {
