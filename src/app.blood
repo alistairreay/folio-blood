@@ -93,6 +93,7 @@ pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, mo
     desk.settings = folio.settings.Settings.new(session.home)
     desk.settings.refresh()
     desk.data = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "${session.home}/.local/share"
+    desk.machines = folio.mounter.root()
     let home = folio.ops.Home { trash: folio.ops.home_trash(desk.data) }
     desk.trashes = .Some(home.clone())
     let a = App { desk, looks, session: session.clone(), places, drives: folio.drives.Drives.new(session.home), eyes: folio.sys.inotify(), history: folio.ops.History.new(home), apps: folio.apps.Apps.new("en") }
@@ -160,6 +161,7 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
         })
     }
     if a.plugins is .Some(p) {
+        a.desk.mounts.append_move(p.machines(a.mounter))
         for s in p.sections {
             for r in s.rows {
                 let root = r.root(a.mounter)

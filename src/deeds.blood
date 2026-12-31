@@ -172,7 +172,7 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         .Executable(paths, on) => a.works[w].ops.set_executable(a.history, paths, on),
         .Terminal(folder) => { let why = folio.apps.open_terminal(folder); if !why.is_empty() { a.say(pane, why) } },
         .Preview(_) | .Follow(_) => {},
-        .Mount(url) => a.connect(pane, url, folio.mounter.label(url), false),
+        .Mount(url) => a.connect(pane, url, folio.mounter.host(url), false),
         .Go(path) => a.go(pane, path),
         .Pin(path) => { if a.places.is_pinned(path) { a.places.unpin(path) } else { a.places.pin(path) }; a.complain(pane) },
         .Unpin(path) => { a.places.unpin(path); a.complain(pane) },
