@@ -83,6 +83,7 @@ pub fn shape(f: folio.front.Front, h: Hand) -> folio.wayland.Shape {
     match f.over {
         .Side(folio.side.HOME, _) => .Hand,
         .Banner(_, folio.front.FOLD, _) => .Hand,
+        .Ask(folio.foot.NAME) => .Beam,
         .Bar(_, folio.bar.PATH, _) | .Bar(_, folio.bar.SEARCH, _) => .Beam,
         .Bar(i, folio.bar.CRUMB, n) => if n + 1 == f.halves[i].bar.crumbs { .Beam } else { .Hand },
         _ => .Arrow,
@@ -186,7 +187,8 @@ priv fn hold(mut f: folio.front.Front, i: u64, w: folio.front.Which, on: bool) {
 priv fn mark(mut f: folio.front.Front, mut k: folio.kit.Kit, x: f64) needs { folio.sys.Sys } {
     let i = f.active
     let (a, b) = f.halves[i].bar.fields
-    if f.halves[i].bar.on == .Path { let at = f.halves[i].bar.path.place(mut k, x - a.x, 14.0); f.halves[i].bar.path.press(at, true) }
+    if is_naming(f) { let at = f.ask.name.place(mut k, x - f.ask.place.x, 13.0); f.ask.name.press(at, true) }
+    else if f.halves[i].bar.on == .Path { let at = f.halves[i].bar.path.place(mut k, x - a.x, 14.0); f.halves[i].bar.path.press(at, true) }
     else if f.halves[i].bar.on == .Search { let at = f.halves[i].bar.search.place(mut k, x - b.x, 14.0); f.halves[i].bar.search.press(at, true) }
     f.touch()
 }
@@ -227,6 +229,7 @@ pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
             if w == .Here { to_files(mut f, mut d) }
             if h.adds && w == .Here { let folder = f.halves[i].pane.here.folder; for r in 0..folder.count() { if folder.is_selected(r.to_i64()) { h.before.push(r.to_i64()) } } }
         },
+        .Ask(folio.foot.NAME) => foot_press(mut f, mut h, mut k, d.now),
         .Bar(i, what, _) if what == folio.bar.PATH || what == folio.bar.SEARCH => {
             activate(mut f, i)
             let (a, b) = f.halves[i].bar.fields
@@ -356,6 +359,7 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
             _ => {},
         },
         .Foot(what) if now == h.over => foot(mut f, mut d, what),
+        .Ask(what) if now == h.over => foot_click(mut f, mut d, what),
         .Side(what, n) if now == h.over => side_click(mut f, mut d, what, n.to_u64()),
         _ => {},
     }
@@ -693,6 +697,7 @@ priv fn search_typed(mut f: folio.front.Front, d: folio.desk.Desk) {
 /// Text from the clipboard or an input method goes into the field that is written into.
 pub fn type_text(mut f: folio.front.Front, mut d: folio.desk.Desk, text: str) {
     let i = f.active
+    if is_naming(f) { f.ask.name.insert(text); f.touch(); return }
     match f.halves[i].bar.on {
         .Path => f.halves[i].bar.path.insert(text),
         .Search => { f.halves[i].bar.search.insert(text); search_typed(mut f, d) },
@@ -702,6 +707,7 @@ pub fn type_text(mut f: folio.front.Front, mut d: folio.desk.Desk, text: str) {
 }
 pub fn compose(mut f: folio.front.Front, d: folio.desk.Desk, text: str, pending: str, before: u64, after: u64) {
     let i = f.active
+    if is_naming(f) { let _ = f.ask.name.compose(text, pending, before, after); f.touch(); return }
     match f.halves[i].bar.on {
         .Path => { let _ = f.halves[i].bar.path.compose(text, pending, before, after) },
         .Search => if f.halves[i].bar.search.compose(text, pending, before, after) == .Changed { search_typed(mut f, d) },
@@ -743,10 +749,11 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
         if !f.keyboard { f.keyboard = true; h.anchor = .Some((h.x, h.y)); f.touch() }
     }
     h.path = ""
+    if f.chooser { if asked_key(mut f, mut d, s) { return } }
     let i = f.active
     let sym = folio.keys.plain(s.sym)
-    let typing = f.halves[i].bar.on != .Nothing
-    if typing { if bar_key(mut f, mut d, s) { return } }
+    let typing = f.halves[i].bar.on != .Nothing || is_naming(f)
+    if f.halves[i].bar.on != .Nothing { if bar_key(mut f, mut d, s) { return } }
     let me = number(f)
     let bare = !s.ctrl && !s.other && !s.logo
 
@@ -826,11 +833,12 @@ pub fn step_sort(mut f: folio.front.Front, mut d: folio.desk.Desk, by: i64) need
 pub fn order_tip(s: folio.listing.Sort) -> str { match s { .Name => "Sorted by name", .Kind => "Sorted by kind", .Newest => "Newest first", .Oldest => "Oldest first", .Size => "Biggest first" } }
 priv fn say_order(mut f: folio.front.Front, d: folio.desk.Desk, icon: folio.icon.Icon, key: str) { f.halves[f.active].said = .Some((icon, folio.words.said(key))); f.halves[f.active].said_at = d.now; f.touch() }
 
-/// Tab moves the keyboard from the sidebar over the panes, and round again.
+/// Tab moves the keyboard from the sidebar over the panes to a dialog's bar, and round again.
 priv fn move_keyboard(mut f: folio.front.Front, mut d: folio.desk.Desk, step: i64) {
-    let n = f.halves.len().to_i64() + 1
-    let here = if f.focus == .Side { 0 } else { f.active.to_i64() + 1 }
-    let next = (here + step).rem_floor(n)
+    let panes = f.halves.len().to_i64()
+    let here = if f.focus == .Side { 0 } else if f.focus == .Chooser { panes + 1 } else { f.active.to_i64() + 1 }
+    let next = (here + step).rem_floor(panes + (if f.chooser { 2 } else { 1 }))
+    if next > panes { to_foot(mut f); return }
     if next == 0 { let row = f.side.active(f.halves[f.active].pane.path()); f.side.cursor = std.num.max(row, 0); f.focus = .Side; f.touch() }
     else { activate(mut f, (next - 1).to_u64()); to_files(mut f, mut d) }
 }
@@ -889,7 +897,7 @@ priv fn files_key(mut f: folio.front.Front, mut d: folio.desk.Desk, s: folio.key
         else if !f.halves[i].pane.message.is_empty() { f.halves[i].pane.say(folio.words.nothing()) }
         else if folder.selected > 1 { f.halves[i].pane.here.folder.select_only(folder.cursor); f.halves[i].pane.version += 1 }
         else if !folder.query.is_empty() || !folder.narrow.is_empty() { end_search(mut f, mut d) }
-        else if f.chooser { d.wants.push(.Do(me, .Cancel)) }
+        else if f.chooser { f.ask.outcomes.push(.Cancel) }
         return
     }
     if !view && bare {

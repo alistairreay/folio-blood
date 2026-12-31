@@ -104,7 +104,7 @@ fn App.open_path(mut a: App, pane: u64, path: str) needs { folio.sys.Sys, std.sy
     if folio.folder.is_view(path) || folio.sys.is_dir(path) { a.wins[i].front.halves[h].pane.navigate(mut a.desk, path); a.wins[i].front.touch(); a.wins[i].dirty = true; return }
     let problem = folio.ops.link_problem(path)
     if !problem.is_empty() { a.say(pane, problem); return }
-    if a.wins[i].front.chooser { a.wins[i].front.chosen = true; return }
+    if a.wins[i].front.chooser { folio.hand.opened(mut a.wins[i].front, mut a.desk, path); return }
     if folio.ops.can_extract([path.clone()]) && !folio.ops.in_trash(a.history.home, path) { let w = a.work(pane); a.works[w].ops.extract(mut a.history, [path.clone()]); return }
     a.know()
     let why = a.apps.open(a.types, path)
@@ -319,7 +319,7 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
             a.desk.settings.set("General", "foldersFirst", if on { "true" } else { "false" })
             for w in 0..a.wins.len() { for n in 0..a.wins[w].front.halves.len() { a.wins[w].front.halves[n].pane.resort(mut a.desk) }; a.wins[w].dirty = true }
         },
-        .Filter(n) => a.wins[i].front.filter = n,
+        .Filter(n) => a.pick_filter(i, n),
         .System(n) => if n < a.drives.kinds.len() { let most = a.drives.kinds[n].most; a.wins[i].front.pop.set_system(n, most) },
     }
     a.wins[i].front.touch()
@@ -381,7 +381,7 @@ fn App.answer(mut a: App, i: u64, pane: u64, id: u32) needs { folio.sys.Sys, std
             let name = d.typed(0)
             a.write(pane) { mut s => s.format(identity, name, kind) }
         },
-        .Replace(_) => a.wins[i].front.replaces = yes,
+        .Replace(paths) => if yes { a.accept(i, paths) } else { folio.hand.to_files(mut a.wins[i].front, mut a.desk) },
     }
     if !problem.is_empty() {
         let d = d

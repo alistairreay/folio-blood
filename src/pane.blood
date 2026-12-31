@@ -204,6 +204,8 @@ pub fn Pane.speak(mut p: Pane, d: folio.desk.Desk) {
     for i in 0..p.trail.len() { speak(mut p.trail[i], d) }
 }
 priv fn speak(mut c: Column, d: folio.desk.Desk) { c.folder.language = d.language.clone(); c.folder.home = d.trashes.clone(); if c.folder.loading || c.folder.count() > 0 { c.folder.reload(d.now) } }
+/// Whether the list of the folder shown is there.
+pub fn Pane.is_loaded(p: Pane) -> bool { p.here.folder.path == p.loaded }
 /// The pane goes, and nothing it asked for is needed.
 pub fn Pane.close(mut p: Pane, mut d: folio.desk.Desk) { for i in 0..p.trail.len() { drop(mut d, p.trail[i]) }; drop(mut d, p.here); drop(mut d, p.inside) }
 
@@ -224,6 +226,12 @@ pub fn Pane.resort(mut p: Pane, mut d: folio.desk.Desk) needs { folio.sys.Sys } 
     if !p.inside.folder.path.is_empty() { p.inside.folder.set_sort(d.settings.sort_of(p.inside.folder.path), ff, d.now) }
     for i in 0..p.trail.len() { if p.trail[i].folder.loading || p.trail[i].folder.count() > 0 { p.trail[i].folder.set_sort(d.settings.sort_of(p.trail[i].folder.path), ff, d.now) } }
     p.version += 1
+}
+/// Only files that match are listed; see `folio.mime.Types.accepts`.
+pub fn Pane.set_filter(mut p: Pane, mut d: folio.desk.Desk, patterns: Vec<str>) {
+    p.here.folder.set_filter(patterns, d.now)
+    p.inside.folder.set_filter(patterns, d.now)
+    for i in 0..p.trail.len() { p.trail[i].folder.set_filter(patterns, d.now) }
 }
 pub fn Pane.set_hidden(mut p: Pane, mut d: folio.desk.Desk, on: bool) {
     p.here.folder.set_hidden(on, d.now)

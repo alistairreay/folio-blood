@@ -27,7 +27,7 @@ pub struct Request {
     /// What the button says that answers; empty for the usual word.
     pub accept: str = "",
     several: bool = false,
-    pub folder: str,
+    pub folder: str = "",
     /// The name that is suggested for the file.
     pub name: str = "",
     files: Vec<str> = [],
@@ -35,6 +35,9 @@ pub struct Request {
     /// Which of them holds, or -1 when there is none.
     pub filter: i64 = -1,
 }
+
+/// No request.
+pub fn nothing() -> Request { Request {} }
 
 /// An option as it came. Its type is kept, since any program can send anything.
 struct Given { name: str, kind: str, value: folio.bus.Value }
@@ -142,11 +145,15 @@ pub fn Request.patterns(r: Request) -> Vec<str> {
     // No file is of the type of a folder.
     if r.mode == .Folder { return ["inode/directory"] }
     let out: Vec<str> = []
-    if r.filter < 0 { return out }
+    let .Some(now) = r.current() else { return out }
     // The slash tells a type from a pattern for names, which can't match one.
-    for f in r.filters[r.filter.to_u64()].rules { if f.kind == 0 && !f.pattern.contains("/") || f.kind == 1 && f.pattern.contains("/") { out.push(f.pattern.clone()) } }
+    for f in now.rules { if f.kind == 0 && !f.pattern.contains("/") || f.kind == 1 && f.pattern.contains("/") { out.push(f.pattern.clone()) } }
     out
 }
+
+/// Another filter is picked, if there is one with this number.
+pub fn Request.set_filter(mut r: Request, n: u64) { if n < r.filters.len() { r.filter = n.to_i64() } }
+pub fn Request.current(r: Request) -> Option<Filter> { if r.filter < 0 { .None } else { .Some(r.filters[r.filter.to_u64()].clone()) } }
 
 /// Whether the user writes the name.
 pub fn Request.names(r: Request) -> bool { r.mode == .Save }
@@ -190,28 +197,39 @@ priv fn parent_of(handle: str) -> str { if handle.starts_with("wayland:") { std.
 // ---- the dialogs that are open
 
 /// A request that is not answered yet. Its window goes when it is gone from the list.
-pub struct Ask {
-    pub number: u64,
-    pub request: Request,
-    /// The window it belongs to.
-    pub parent: str,
+struct Ask {
+    number: u64,
     /// Where the program finds the request, to take it back.
     handle: str,
     call: folio.bus.Message,
 }
 
-pub struct Portal {
-    pub asks: Vec<Ask> = [],
-    numbers: u64 = 0,
-    /// Since when nothing was asked.
-    pub idle: i64,
+/// A window that is to be opened for a request.
+pub struct Wanted {
+    pub number: u64,
+    pub request: Request,
+    /// The window of the asking program it belongs to.
+    pub parent: str,
 }
-pub fn Portal.new(now: i64) -> Portal { Portal { idle: now } }
 
-pub fn Portal.find(p: Portal, number: u64) -> Option<u64> { for i in 0..p.asks.len() { if p.asks[i].number == number { return .Some(i) } }; .None }
+pub struct Portal {
+    priv asks: Vec<Ask> = [],
+    pub wanted: Vec<Wanted> = [],
+    priv numbers: u64 = 0,
+    /// Since when nothing was asked.
+    pub idle: i64 = 0,
+}
+pub fn Portal.new() -> Portal { Portal {} }
 
-/// Takes a call from the bus. False when it was meant for someone else. A new request is the last
-/// one in the list and wants a window.
+/// Whether a request still waits for its answer.
+pub fn Portal.has(p: Portal, number: u64) -> bool { for a in p.asks { if a.number == number { return true } }; false }
+
+/// How long the program waits for the next request.
+priv const LINGERS: i64 = 60000
+/// When it has waited long enough, or 0 while a dialog is open.
+pub fn Portal.ends(p: Portal) -> i64 { if p.asks.is_empty() { p.idle + LINGERS } else { 0 } }
+
+/// Takes a call from the bus. False when it was meant for someone else.
 pub fn Portal.receive(mut p: Portal, mut bus: folio.bus.Bus, m: folio.bus.Message, home: str, now: i64) -> bool needs { folio.sys.Sys } {
     if m.interface == REQUEST || m.interface.is_empty() && m.member == "Close" {
         for i in 0..p.asks.len() {
@@ -248,7 +266,8 @@ priv fn Portal.open(mut p: Portal, mut bus: folio.bus.Bus, mode: Mode, m: folio.
     if !wrong.is_empty() { bus.fail(m, WRONG, wrong); return }
     for a in p.asks { if a.handle == handle { respond(mut bus, m, FAILED, [], .None); return } }
     p.numbers += 1
-    p.asks.push(Ask { number: p.numbers, request, parent: parent_of(window), handle, call: folio.bus.Message { kind: m.kind, flags: m.flags, serial: m.serial, sender: m.sender.clone() } })
+    p.wanted.push(Wanted { number: p.numbers, request, parent: parent_of(window) })
+    p.asks.push(Ask { number: p.numbers, handle, call: folio.bus.Message { kind: m.kind, flags: m.flags, serial: m.serial, sender: m.sender.clone() } })
 }
 
 const DONE: u32 = 0
@@ -271,25 +290,21 @@ priv fn respond(mut bus: folio.bus.Bus, call: folio.bus.Message, how: u32, paths
     o.close(all)
     bus.answer(call, "ua{sv}", o)
 }
-priv fn Portal.end(mut p: Portal, mut bus: folio.bus.Bus, number: u64, how: u32, paths: [str], now: i64) {
-    let i = p.find(number) ?? return
-    let Ask { request, call, .. } = p.asks.try_remove(i) ?? return
-    let filter: Option<Filter> = if how == DONE && request.filter >= 0 { .Some(request.filters[request.filter.to_u64()].clone()) } else { .None }
-    respond(mut bus, call, how, paths, filter)
-    p.idle = now
+priv fn Portal.end(mut p: Portal, mut bus: folio.bus.Bus, number: u64, how: u32, paths: [str], filter: Option<Filter>, now: i64) {
+    for i in 0..p.asks.len() {
+        if p.asks[i].number != number { continue }
+        respond(mut bus, p.asks[i].call, how, paths, filter)
+        let _ = p.asks.try_remove(i)
+        p.idle = now
+        return
+    }
 }
-/// The files were chosen. No files are no answer.
-pub fn Portal.accept(mut p: Portal, mut bus: folio.bus.Bus, number: u64, paths: [str], now: i64) { if !paths.is_empty() { p.end(mut bus, number, DONE, paths, now) } }
+/// The files were chosen, while this filter held. No files are no answer.
+pub fn Portal.accept(mut p: Portal, mut bus: folio.bus.Bus, number: u64, paths: [str], filter: Option<Filter>, now: i64) { if !paths.is_empty() { p.end(mut bus, number, DONE, paths, filter, now) } }
 /// The user, or the program, wants it no more. Does nothing to a request that is answered.
-pub fn Portal.cancel(mut p: Portal, mut bus: folio.bus.Bus, number: u64, now: i64) { p.end(mut bus, number, CANCELLED, [], now) }
+pub fn Portal.cancel(mut p: Portal, mut bus: folio.bus.Bus, number: u64, now: i64) { p.end(mut bus, number, CANCELLED, [], .None, now) }
 /// There can't be a window for it.
-pub fn Portal.fail(mut p: Portal, mut bus: folio.bus.Bus, number: u64, now: i64) { p.end(mut bus, number, FAILED, [], now) }
-
-/// Another filter is picked.
-pub fn Portal.set_filter(mut p: Portal, number: u64, filter: u64) {
-    let i = p.find(number) ?? return
-    if filter < p.asks[i].request.filters.len() { p.asks[i].request.filter = filter.to_i64() }
-}
+pub fn Portal.fail(mut p: Portal, mut bus: folio.bus.Bus, number: u64, now: i64) { p.end(mut bus, number, FAILED, [], .None, now) }
 
 // ---- tests
 
@@ -459,18 +474,19 @@ priv fn told(m: folio.bus.Message) -> (u32, Vec<Given>) { let d = m.body.view_of
 test "every request is answered once" {
     provide { std.Unsafe, folio.sys.Sys } {
         let (us, them) = folio.bus.ends()
-        let p = Portal.new(5)
+        let p = Portal.new()
         let handle = "$AT/request/1_7/t"
         assert p.receive(mut us, call(AT, CHOOSER, "OpenFile", ":1.7", 21, "osssa{sv}", opening(handle)), "/usr", 10)
-        assert p.asks.len() == 1 && p.asks[0].parent == "their-window" && p.asks[0].request.title == "Pick"
-        let n = p.asks[0].number
-        p.accept(mut us, n, [], 11)
-        p.set_filter(n, 1)
-        p.set_filter(n, 5)
-        p.accept(mut us, n, ["/tmp/a b#.png", "/tmp/é"], 12)
-        p.accept(mut us, n, ["/tmp/again"], 13)
+        let Wanted { number: n, request, parent } = p.wanted.try_pop() ?? return
+        let r = request
+        assert p.has(n) && p.ends() == 0 && parent == "their-window" && r.title == "Pick"
+        p.accept(mut us, n, [], r.current(), 11)
+        r.set_filter(1)
+        r.set_filter(5)
+        p.accept(mut us, n, ["/tmp/a b#.png", "/tmp/é"], r.current(), 12)
+        p.accept(mut us, n, ["/tmp/again"], .None, 13)
         p.cancel(mut us, n, 14)
-        assert p.asks.is_empty() && p.idle == 12
+        assert !p.has(n) && p.ends() == 60012
         us.flush()
         let said = them.receive()
         assert said.len() == 1 && said[0].reply_to == 21 && said[0].signature == "ua{sv}"
