@@ -196,6 +196,33 @@ def clipboard(s):
 
 
 @scene
+def dragging(s):
+    """Files dragged onto a folder, into one that springs open, to another window, the trash and the pins."""
+    work = s.fresh()
+    s.open(work)
+    s.do("move", 300, 123, "down", "move", 300, 140, "move", 300, 155, "wait", 1300, "move", 600, 500, "wait", 100, "up")
+    s.until(lambda: "sub/b.txt" in names(work), "the folder opens under the file")
+    s.do("wait", 300, "drag", 600, 123, 300, 500)
+    s.until(lambda: names(work) == PLAIN, "the column before takes it back")
+    s.quit()
+    s.open(work)
+    s.do("key", "Ctrl+n")
+    s.until(lambda: s.windows() == 2, "a second window opens")
+    # Below the home folders there is room for a pin as soon as files are over the sidebar.
+    s.do("wait", 300, "move", 300, 123, "down", "move", 320, 130, "move", 700, 250, "wait", 100, "move", 700, 303, "wait", 100, "up")
+    s.until(lambda: "b.txt" not in names(work) and (s.home / ".local/share/Trash/files/b.txt").exists(), "the other window's trash takes one")
+    s.do("wait", 300, "move", 300, 123, "down", "move", 320, 130, "move", 700, 250, "wait", 100, "move", 700, 196, "wait", 100, "up")
+    s.until(lambda: f"{work}/sub" in (s.home / ".config/folio/bookmarks.json").read_text(), "a folder is pinned")
+    if names(work) != ["a.txt", "sub", "sub/a.txt"]:
+        raise Failed("a pinned folder stays where it is")
+    s.do("wait", 200, "drag", 300, 91, 300, 123, "wait", 300)
+    if names(work) != ["a.txt", "sub", "sub/a.txt"]:
+        raise Failed("a clash is asked about first")
+    s.do("key", "Return")
+    s.until(lambda: names(work) == ["sub", "sub/a (copy).txt", "sub/a.txt"], "both are kept")
+
+
+@scene
 def archives(s):
     """Packed from the menu, unpacked by opening."""
     if not shutil.which("bsdtar"):

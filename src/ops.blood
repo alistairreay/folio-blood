@@ -146,14 +146,11 @@ pub struct Ops {
     /// The number of the work that is to stop: the main loop stops its job. 0 for none.
     pub stop: u64 = 0,
     /// What letting go of the files dragged over a folder would do, "Copy to Pictures".
-    pub hint: folio.words.Said = folio.words.nothing(),
     doing: Vec<Doing> = [],
     pending: Option<Pending> = .None,
     queue: Vec<Queued> = [],
-    hover: Hover = Hover {},
     closed: bool = false,
 }
-struct Hover { paths: Vec<str> = [], folder: str = "", unkeyed: DropAction = .Copies }
 
 priv const WAIT: str = "Try again once the work under way is done."
 
@@ -643,17 +640,6 @@ pub fn drop_action(paths: Vec<str>, folder: str, mode: Mode) -> DropAction needs
 pub fn drop_hint(action: DropAction, folder: str) -> folio.words.Said {
     folio.words.said(match action { .Moves => "Move to %1", .Copies => "Copy to %1", .Both => "Move some and copy others to %1" }, [title(folio.text.clean(folder))])
 }
-/// Files are held over `folder`: `hint` says what a drop would do with these keys. To be called
-/// again when a key goes down or up.
-pub fn Ops.hover_drop(mut o: Ops, paths: Vec<str>, folder: str, mode: Mode) needs { folio.sys.Sys } {
-    if folder.is_empty() { o.end_hover(); return }
-    // Worked out once for each folder.
-    if folder != o.hover.folder || paths != o.hover.paths { o.hover = Hover { paths: paths.clone(), folder: folder.clone(), unkeyed: drop_action(paths, folder, .Drop) } }
-    o.hint = drop_hint(if mode == .Drop { o.hover.unkeyed } else if mode == .Move { .Moves } else { .Copies }, folder)
-}
-/// They left that folder; what another folder said meanwhile stays.
-pub fn Ops.leave_drop(mut o: Ops, folder: str) { if folder == o.hover.folder { o.end_hover() } }
-pub fn Ops.end_hover(mut o: Ops) { o.hover = Hover {}; o.hint = folio.words.nothing() }
 
 // ---- the clipboard
 

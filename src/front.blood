@@ -104,6 +104,8 @@ pub struct Front {
     /// The keyboard was used last, and so the cursor shows, not what the pointer is on.
     pub keyboard: bool = true,
     pub over: Over = .Nothing,
+    /// Since when it is there, for the words about buttons.
+    pub rest: folio.tips.Rest = folio.tips.Rest.new(),
     /// Goes up when everything has to be drawn anew: another scale, theme or language.
     pub epoch: u64 = 1,
     /// Goes up when something in the bars or the sidebar changed.
@@ -396,6 +398,15 @@ priv fn Common.of(c: Common, w: Which, over: Over, half: u64, next: str, keyboar
     folio.rows.Look { zoom: c.zoom, detailed: c.mode == .List, tree: false, chevron: c.mode == .Columns, trail: next.clone(), cursor: c.cursor && w == .Here, hover, hover_arrow: arrow, now: c.now, cut: c.cut.clone() }
 }
 
+/// How a list is drawn with the pointer on one of its rows.
+pub fn Front.look_of(f: Front, k: folio.kit.Kit, d: folio.desk.Desk, i: u64, w: Which, row: i64) -> folio.rows.Look {
+    let next = if w is .Trail(t) { f.halves[i].pane.trail[t].next.clone() } else { "" }
+    let look = f.look(k, d, i).of(w, .File(i, w, row, false), i, next, false)
+    look.cursor = false
+    look.tree = f.halves[i].pane.mode == .List && f.column(i, w).folder.expandable()
+    look
+}
+
 /// The bar, what is said under it, and the lines around.
 priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, i: u64, top: f64, scale: f64) needs { folio.sys.Sys } {
     let t = k.theme.clone()
@@ -680,8 +691,20 @@ priv fn Front.in_list(f: Front, i: u64, w: Which, x: f64, y: f64) -> Over {
     }
     .File(i, w, row, arrow)
 }
-/// The row at a place within the contents of a list, or -1.
-pub fn Front.row_at(f: Front, i: u64, w: Which, x: f64, y: f64) -> i64 {
+/// Where in the window a button is that `under` answered.
+pub fn Front.box_of(f: Front, over: Over) -> folio.scene.Box {
+    let (n, what, which): (u64, u32, u32) = match over { .Side(a, b) => (SIDE, a, b), .Foot(a) => (FOOT, a, 0), .Bar(i, a, b) => (layer(i, FRAME), a, b), .Banner(i, a, b) => (layer(i, FRAME), a, b), _ => return nowhere() }
+    let l = f.scene.layers[n]
+    for h in l.hits {
+        if h.what != what || h.which != which { continue }
+        let a = h.area.moved(l.at)
+        return folio.scene.box(a.x0.to_f64() / l.scale, a.y0.to_f64() / l.scale, a.wide().to_f64() / l.scale, a.high().to_f64() / l.scale)
+    }
+    nowhere()
+}
+/// The row at a place within the contents of a list, or -1. A tile's middle is what can be pressed;
+/// `whole` counts all of its cell.
+pub fn Front.row_at(f: Front, i: u64, w: Which, x: f64, y: f64, whole: bool = false) -> i64 {
     let g = f.halves[i].pane.grid
     let n = f.column(i, w).folder.count().to_i64()
     if y < 0.0 { return -1 }
@@ -691,9 +714,8 @@ pub fn Front.row_at(f: Front, i: u64, w: Which, x: f64, y: f64) -> i64 {
         let x = if f.mirrored { f.halves[i].pane.here.box.w - x } else { x }
         let c = (x / g.wide).floor().to_i64()
         if c >= g.columns || x < 0.0 { return -1 }
-        // Only a tile's middle belongs to it.
         let (dx, dy) = (x - c.to_f64() * g.wide, y - line.to_f64() * g.high)
-        if dx < 14.0 || dx > g.wide - 14.0 || dy < 12.0 || dy > g.high - 12.0 { return -1 }
+        if !whole && (dx < 14.0 || dx > g.wide - 14.0 || dy < 12.0 || dy > g.high - 12.0) { return -1 }
         row = line * g.columns + c
     }
     if row < n { row } else { -1 }
