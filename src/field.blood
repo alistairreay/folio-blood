@@ -12,6 +12,8 @@ pub struct Field {
     pub pending: str = "",
     /// How far the text is moved to the left to keep the cursor in sight.
     pub shift: f64 = 0.0,
+    /// Where the cursor was drawn, in its layer.
+    pub caret: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
     priv before: Vec<(str, u64)> = [],
     priv after: Vec<(str, u64)> = [],
     priv typing: bool = false,
@@ -170,6 +172,7 @@ pub fn Field.draw(mut f: Field, mut k: folio.kit.Kit, mut l: folio.scene.Layer, 
     // Only as much is drawn as fits; what sticks out on either side is cut off by the clip.
     let _ = k.ink.clipped(mut l, b, b.x - f.shift, y, s, st)
     if on {
+        f.caret = folio.scene.box(b.x + here - f.shift, y, 1.0, line)
         let x = l.px(b.x + here - f.shift)
         l.lift()
         l.fill(folio.scene.Area { x0: x, y0: l.px(y), x1: x + l.hair(), y1: l.px(y + line) }, k.theme.accent)

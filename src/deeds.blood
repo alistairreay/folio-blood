@@ -21,8 +21,14 @@ pub struct Work {
     shows: bool = false,
     /// Until when the last words stay for the next copy to begin.
     until: i64 = 0,
+    /// Something of it is on the banner, if only what waits.
+    told: bool = false,
     closed: bool = false,
 }
+
+/// Whether there is nothing to say of it, and nothing said that has to go. This is asked for every
+/// frame.
+fn Work.is_quiet(w: Work) -> bool { w.since == 0 && !w.shows && w.until == 0 && w.plugins.is_empty() && w.runs.is_empty() && !w.told && w.ops.at_rest() }
 
 /// Why something was read from the clipboard.
 pub enum Purpose { Type, Paste { pane: u64, folder: str }, Look }
@@ -100,7 +106,7 @@ fn App.speak(mut a: App) needs { std.sys.Env } {
 /// Opens what a row, a tile or a menu stands for.
 fn App.open_path(mut a: App, pane: u64, path: str) needs { folio.sys.Sys, std.sys.Env } {
     let .Some((i, h)) = a.half_of(pane) else { return }
-    if folio.folder.is_plugin_view(path) && path.contains("/") { a.open_item(pane, path); return }
+    if path.starts_with("plugin:") && path.contains("/") { a.open_item(pane, path); return }
     if folio.folder.is_view(path) || folio.sys.is_dir(path) { a.wins[i].front.halves[h].pane.navigate(mut a.desk, path); a.wins[i].front.touch(); a.wins[i].dirty = true; return }
     let problem = folio.ops.link_problem(path)
     if !problem.is_empty() { a.say(pane, problem); return }
@@ -138,6 +144,8 @@ fn App.started(mut a: App, pane: u64, run: folio.plugins.Started) { if run.numbe
 fn App.connect(mut a: App, pane: u64, url: str, name: str, verified: bool) needs { folio.sys.Sys, std.sys.Env } {
     a.connect_bus()
     if a.bus.fd < 0 { a.say(pane, folio.words.said("Couldn't connect to %1.", [name.clone()])); return }
+    // The banner says so with the pane's other work.
+    let _ = a.work(pane)
     a.mounter.mount(mut a.bus, pane, url, name, verified)
 }
 
@@ -254,9 +262,17 @@ fn App.show_cut(mut a: App) {
     let cut: Vec<str> = if a.clip.cut { a.clip.paths.map { p => folio.text.clean(p) } } else { [] }
     for i in 0..a.wins.len() { if a.wins[i].front.cut != cut { a.wins[i].front.cut = cut.clone(); a.wins[i].front.renew(); a.wins[i].dirty = true } }
 }
+/// Offers what a closed window had on the clipboard, unless something else is on it by now.
+fn App.inherit(mut a: App, i: u64) {
+    let .Some(p) = std.mem.take(mut a.legacy) else { return }
+    if a.wins[i].window.owns_clipboard() || a.wins[i].window.has_clipboard() { return }
+    a.wins[i].window.put_on_clipboard(move p)
+    a.clip.window = a.wins[i].id
+}
 /// Something else is on the clipboard, as one of the windows was told.
 fn App.clipboard(mut a: App, i: u64) needs { folio.sys.Sys } {
     for w in a.wins { if w.window.owns_clipboard() && w.id == a.clip.window { return } }
+    if a.legacy.is_some() { if !a.wins[i].window.has_clipboard() { return }; a.legacy = .None }
     a.clip = Clip {}
     a.show_cut()
     // Whether another program cut files is only said in this form.
@@ -324,7 +340,7 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
         .FoldersFirst => {
             let on = !a.desk.settings.folders_first()
             a.desk.settings.set("General", "foldersFirst", if on { "true" } else { "false" })
-            for w in 0..a.wins.len() { for n in 0..a.wins[w].front.halves.len() { a.wins[w].front.halves[n].pane.resort(mut a.desk) }; a.wins[w].dirty = true }
+            a.same_order()
         },
         .Filter(n) => a.pick_filter(i, n),
         .System(n) => if n < a.drives.kinds.len() { let most = a.drives.kinds[n].most; a.wins[i].front.pop.set_system(n, most) },
@@ -401,10 +417,20 @@ fn App.answer(mut a: App, i: u64, pane: u64, id: u32) needs { folio.sys.Sys, std
 
 // ---- what comes of it
 
+/// Goes where the pane used last is, so that what is started from here begins there.
+fn App.stay_near(mut a: App) needs { folio.sys.Sys } {
+    let .Some((i, h)) = a.current() else { return }
+    let path = a.wins[i].front.halves[h].pane.path()
+    // A machine far away would hold up everything that looks at the working directory.
+    if path == a.place || folio.folder.is_view(path) || path.starts_with("${folio.mounter.root()}/") { return }
+    a.place = path.clone()
+    folio.sys.go(path)
+}
 /// Hands on what the parts want of each other, until none wants anything.
 pub fn App.settle(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.sys.Env, std.sys.Threads } {
     for i in 0..a.wins.len() { a.answers(i) }
     a.tidings()
+    a.stay_near()
     a.servers()
     a.programs()
     let asks = std.mem.replace(mut a.drives.wanted, [])
@@ -462,6 +488,7 @@ fn App.tidings(mut a: App) needs { folio.sys.Sys, std.sys.Env } {
         match t {
             .Changed => a.rows = true,
             .Leave(root) => {
+                if folio.text.inside(folio.sys.here(), root) { a.place = a.desk.home.clone(); folio.sys.go(a.place) }
                 for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() {
                     if folio.text.inside(a.wins[i].front.halves[h].pane.path(), root) { let id = a.wins[i].front.halves[h].pane.id; a.go(id, a.desk.home.clone()) }
                 } }
@@ -587,6 +614,7 @@ fn App.report(mut a: App, j: folio.jobs.Jobs) -> i64 {
     let now = a.desk.now
     let due: i64 = 0
     for n in 0..a.works.len() {
+        if a.works[n].is_quiet() && !a.mounter.is_busy(a.works[n].pane) { continue }
         for (id, ticket) in a.works[n].runs { if j.progress(ticket) is .Some(p) { a.works[n].ops.told(id, p, a.kit.words) } }
         let pane = a.works[n].pane
         let .Some((i, h)) = a.half_of(pane) else { continue }
@@ -613,6 +641,7 @@ fn App.report(mut a: App, j: folio.jobs.Jobs) -> i64 {
             a.works[n].since = 0
         } else { a.works[n].shows = false; a.works[n].since = 0; a.works[n].until = 0 }
         if !a.works[n].shows { busy.text = ""; busy.progress = -1.0 }
+        a.works[n].told = !busy.text.is_empty() || !busy.queue.is_empty()
         let old: view folio.front.Busy = a.wins[i].front.halves[h].busy
         if old.text == busy.text && old.progress == busy.progress && old.files == busy.files && old.queue == busy.queue { continue }
         a.wins[i].front.halves[h].busy = move busy

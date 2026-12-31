@@ -29,6 +29,8 @@ pub struct Win {
     /// The finger that an open menu or dialog follows, and where it was.
     finger: i32 = -1,
     touched: f64 = 0.0,
+    /// Where an input method was told that text is typed.
+    typing: Option<(i32, i32, i32, i32)> = .None,
 }
 
 /// What a letter is about: a column's folder and its own number for it.
@@ -60,6 +62,10 @@ pub struct App {
     pub history: folio.ops.History,
     pub works: Vec<Work> = [],
     pub clip: Clip = Clip {},
+    /// What a window that closed had on the clipboard. The next one that is used offers it.
+    legacy: Option<folio.wayland.Parcel> = .None,
+    /// The folder this program is in: that of the pane used last, for what is started from here.
+    place: str = "",
     bound: Vec<Bound> = [],
     writing: Option<Writing> = .None,
     /// The pane that had the list of files used lately cleared.
@@ -207,6 +213,11 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     a.wins[i].front.arrange(mut a.kit, mut a.desk, a.wins[i].wide.to_f64(), a.wins[i].high.to_f64(), a.wins[i].scale)
     a.wins[i].front.draw(mut a.kit, mut a.desk)
     a.wins[i].show(mut a.kit.ink, mut a.gpu)
+    let typing: Option<(i32, i32, i32, i32)> = if a.wins[i].front.caret() is .Some(b) { .Some((b.x.to_i32(), b.y.to_i32(), b.w.to_i32(), b.h.to_i32())) } else { .None }
+    if typing != a.wins[i].typing || typing.is_some() && !a.wins[i].window.takes_input() {
+        a.wins[i].window.take_input(typing.is_some(), typing ?? (0, 0, 0, 0))
+        a.wins[i].typing = typing
+    }
     if !a.kit.missing.is_empty() { let more = std.mem.replace(mut a.kit.missing, []); for m in move more { a.pictures.push(move m) } }
 }
 
@@ -219,6 +230,7 @@ pub fn App.receive(mut a: App, i: u64) needs { folio.sys.Sys } {
 
 priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.Sys } {
     a.wins[i].dirty = true
+    if a.legacy.is_some() { match e { .Key { .. } | .Button { .. } | .TouchDown { .. } => a.inherit(i), _ => {} } }
     if a.on_top(i, e) { return }
     match e {
         .Configure { w, h } => {
@@ -230,7 +242,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .Redraw => {},
         .Scale { scale } => if scale > 0.0 { a.wins[i].scale = scale },
         .Close => a.wins[i].closing = true,
-        .Active { on } => { a.wins[i].active = on; if on { a.last = a.wins[i].id; a.wins[i].front.touch() } else { a.wins[i].held = .None } },
+        .Active { on } => { a.wins[i].active = on; if on { a.last = a.wins[i].id; a.wins[i].front.touch(); a.desk.settings.refresh(); a.same_order() } else { a.wins[i].held = .None } },
         .Motion { x, y } => { folio.hand.motion(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y); a.wins[i].window.point(folio.hand.shape(a.wins[i].front, a.wins[i].hand)) },
         .Leave => folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand),
         .Button { button, down, .. } => a.button(i, button, down),
@@ -241,6 +253,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .TouchCancel => folio.hand.cancel(mut a.wins[i].front, mut a.wins[i].hand),
         .Key { code, stroke } => {
             folio.hand.key(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, stroke, false)
+            if stroke.ctrl { a.same_order() }
             let keys = a.wins[i].window.keys
             // A key that doesn't repeat leaves the one that does alone.
             if stroke.repeats && keys.rate > 0 { a.wins[i].held = .Some(Held { code, stroke, at: a.desk.now + keys.delay.to_i64() }) }
@@ -353,6 +366,14 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
 }
 priv fn collect(mut d: folio.desk.Desk, mut c: folio.pane.Column) { if c.folder.wanted.is_empty() { return }; let all = std.mem.replace(mut c.folder.wanted, []); for w in move all { d.wants.push(.Work(c.number, move w)) } }
 
+/// Folders come first in all panes or in none. Another Folio, such as a file chooser, may have
+/// changed that.
+pub fn App.same_order(mut a: App) needs { folio.sys.Sys } {
+    let on = a.desk.settings.folders_first()
+    for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() {
+        if a.wins[i].front.halves[h].pane.here.folder.folders_first != on { a.wins[i].front.halves[h].pane.resort(mut a.desk); a.wins[i].dirty = true }
+    } }
+}
 /// Takes note of what a pane's folders say, and of where it went.
 priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
     let news = std.mem.replace(mut a.wins[i].front.halves[h].pane.here.folder.news, [])
@@ -367,6 +388,7 @@ priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
     if path == a.wins[i].places[h] { return }
     a.wins[i].places[h] = path.clone()
     a.wins[i].dirty = true
+    a.same_order()
     folio.hand.moved_on(mut a.wins[i].front, h)
     a.wins[i].front.touch()
     if h == a.wins[i].front.active {
@@ -542,6 +564,7 @@ pub fn App.sweep(mut a: App) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
     while i < a.wins.len() {
         if !a.wins[i].closing && !a.wins[i].window.broken { i += 1; continue }
         if !a.wins[i].window.error.is_empty() { let _ = folio.sys.write_all(2, "folio: the compositor refused: ${a.wins[i].window.error}\n") }
+        if a.wins.len() > 1 { if a.wins[i].window.keep_clipboard() is .Some(p) { a.legacy = .Some(p) } }
         a.wins[i].window.close(mut a.gpu)
         // One that was closed without an answer takes its request back.
         a.portal.cancel(mut a.bus, a.wins[i].front.ask.number, a.desk.now)

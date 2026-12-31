@@ -245,6 +245,11 @@ pub fn Front.draw(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk) ne
 pub fn Front.top_motion(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box) needs { folio.sys.Sys } { f.pop_x = x; f.pop.motion(f.scene, TOP, mut k, x, y, whole) }
 pub fn Front.top_press(mut f: Front, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box, now: i64, shift: bool) -> bool needs { folio.sys.Sys } { f.keyboard = false; f.pop_x = x; f.pop.press(f.scene, TOP, mut k, x, y, whole, now, shift) }
 pub fn Front.top_release(mut f: Front, x: f64, y: f64) { f.pop.release(f.scene, TOP, x, y) }
+/// Where text is typed, if a field takes any.
+pub fn Front.caret(f: Front) -> Option<folio.scene.Box> {
+    if f.pop.is_open() { return f.pop.caret(f.scene, TOP) }
+    match f.halves[f.active].bar.on { .Path => .Some(f.halves[f.active].bar.path.caret), .Search => .Some(f.halves[f.active].bar.search.caret), .Nothing => .None }
+}
 /// Where a dialog lists the filesystems.
 pub fn Front.system_spot(f: Front) -> (f64, f64) { f.pop.system_spot(f.scene, TOP) }
 /// Puts a second pane beside the first, that shows files the same way.
@@ -405,9 +410,10 @@ priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, 
     let wide = c.box.w
     look.tree = mode == .List && c.folder.expandable()
     look.drop = c.drop
+    let shape = stir((high * 64.0).to_u64(), stir((g.zoom * 64.0).to_u64(), g.columns.to_u64()))
     let state = folio.pane.Drawn {
         version: c.folder.version, from: c.drawn.from, end: c.drawn.end, hover: look.hover, arrow: look.hover_arrow, drop: c.drop,
-        look: stir(stir(stir(epoch, if look.cursor { 1 } else { 0 }), look.cut.len()), k.fresh) | 1, wide: (wide * 8.0).to_i32(),
+        look: stir(stir(stir(stir(epoch, shape), if look.cursor { 1 } else { 0 }), look.cut.len()), k.fresh) | 1, wide: (wide * 8.0).to_i32(),
     }
     if fresh || state != c.drawn || first < c.drawn.from || last > c.drawn.end {
         // As many rows again as are seen lie ready above and below.
