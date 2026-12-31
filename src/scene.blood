@@ -192,8 +192,10 @@ pub fn Layer.round(mut l: Layer, mut m: folio.raster.Masks, a: Area, radius: f64
             l.disc(mut m, b, std.num.max(radius - line.to_f64(), 0.0), color)
             return
         }
-        l.fill(Area { x0: a.x0 + k, y0: a.y0, x1: a.x1 - k, y1: a.y0 + line }, edge)
-        l.fill(Area { x0: a.x0 + k, y0: a.y1 - line, x1: a.x1 - k, y1: a.y1 }, edge)
+        // Without masks for the corners, the lines above and below take them.
+        let c = if radius > 0.0 { k } else { 0 }
+        l.fill(Area { x0: a.x0 + c, y0: a.y0, x1: a.x1 - c, y1: a.y0 + line }, edge)
+        l.fill(Area { x0: a.x0 + c, y0: a.y1 - line, x1: a.x1 - c, y1: a.y1 }, edge)
         l.fill(Area { x0: a.x0, y0: a.y0 + k, x1: a.x0 + line, y1: a.y1 - k }, edge)
         l.fill(Area { x0: a.x1 - line, y0: a.y0 + k, x1: a.x1, y1: a.y1 - k }, edge)
         if radius > 0.0 { l.corners(mut m, a, radius, line, edge) }
