@@ -706,6 +706,12 @@ pub fn clock() -> i64 needs { Sys } {
     let _ = Sys.time_c(0, mut b)
     if narrow() { u32_at(b, 0).to_i64() * 1_000_000_000 + u32_at(b, 4).to_i64() } else { u64_at(b, 0).to_i64() * 1_000_000_000 + u64_at(b, 8).to_i64() }
 }
+/// Microseconds that the processor worked for this thread, or for the whole program.
+pub fn spent(all: bool) -> u64 needs { Sys } {
+    let b: [u8; 16] = [0; 16]
+    let _ = Sys.time_c(if all { 2 } else { 3 }, mut b)
+    native_at(b, 0) * 1_000_000 + native_at(b, WORD) / 1000
+}
 /// A moment in the user's time zone; `at` is in seconds since 1970.
 pub fn local_time(at: i64) -> Tm needs { Sys } {
     let out = Tm {}
