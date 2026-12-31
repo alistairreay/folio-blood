@@ -236,6 +236,18 @@ pub fn Popup.open(mut p: Popup, mut k: folio.kit.Kit, move entries: Vec<Entry>, 
     p.from = folio.scene.box(0.0, 0.0, 0.0, 0.0)
     p.version += 1
 }
+/// Moves a menu beside what a finger has lifted: to the side of a tile, or under a row and in from
+/// its beginning. It keeps off the window's edges.
+pub fn Popup.beside(mut p: Popup, item: folio.scene.Box, whole: folio.scene.Box, mirrored: bool) {
+    let .Some(found) = std.mem.replace(mut p.menu, .None) else { return }
+    let m = found
+    let b = m.levels[0].box
+    let row = item.w > folio.lifted.ROW
+    let x = if row { if mirrored { item.right() - b.w - 14.0 } else { item.x + 14.0 } } else if mirrored { item.x - b.w - 8.0 } else { item.right() + 8.0 }
+    let own = place(x - 8.0, (if row { item.bottom() + 6.0 } else { item.y }) - 8.0, b.w, b.h, whole.inset(8.0, 8.0))
+    m.levels[0].box = folio.scene.box(own.x + 8.0, own.y + 8.0, own.w, own.h)
+    p.menu = .Some(m)
+}
 /// The pointer is where a menu opened: the entry there is highlighted at once.
 pub fn Popup.begin(mut p: Popup, mut k: folio.kit.Kit, x: f64, y: f64, now: i64) needs { folio.sys.Sys } {
     let .Some(found) = std.mem.replace(mut p.menu, .None) else { return }
@@ -599,7 +611,7 @@ pub fn Popup.press(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.
     p.last_press = now
     if p.menu.is_some() {
         let at = find(s, first, x, y)
-        if beside(at) { p.menu = .None; p.version += 1; return p.dialog.is_some() || p.help || p.from.has(x, y) }
+        if beside(at) { p.menu = .None; p.version += 1; return p.dialog.is_some() || p.help || k.touch || p.from.has(x, y) }
         p.motion(s, first, mut k, x, y, now)
         let _ = p.tend(mut k, whole, now + RESTS)
         p.pressed = at

@@ -664,7 +664,7 @@ pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, m
     let (dx, dy) = (x - h.x, y - h.y)
     if h.doing == .Rolling { h.x = x; h.y = y; roll(mut f, h.rolls, if h.rolls is .Across(_) { if f.is_mirrored() { dx } else { 0.0 - dx } } else { 0.0 - dy }, at); return }
     match h.doing {
-        .Lifting => { h.x = x; h.y = y; folio.lifted.follow(mut f, mut d, x, y); return },
+        .Lifting => { h.x = x; h.y = y; folio.lifted.follow(mut f, d, k.words, x, y); return },
         .Drawer => { h.x = x; folio.drawer.pull(mut f, h.x0, x); return },
         .Sheet => { folio.sheet.pull(mut f, h.x0, h.y0, x, y); return },
         .Sweeping => { if h.over is .File(i, _, row, _) { folio.picking.sweep(mut f, i, row, h.before, x, y) }; return },
@@ -711,10 +711,11 @@ pub fn touch_up(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut
 /// Moves what goes on by itself to where it is when the next frame is seen. Answers whether
 /// anything still moves.
 pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: folio.desk.Desk, seen: f64) -> bool needs { folio.sys.Sys } {
-    let on = f.side.scroll.tick(seen)
+    // Files that are held somewhere set the rest in motion, and so come first.
+    let on = folio.lifted.tick(mut f, mut d, seen)
+    on = f.side.scroll.tick(seen) || on
     on = f.drawer.tick(seen) || on
     on = f.sheet.tick(seen) || on
-    on = folio.lifted.tick(mut f, mut d, seen) || on
     for i in 0..f.halves.len() {
         on = f.halves[i].bar.list.tick(seen) || on
         on = f.halves[i].pane.across.tick(seen) || on
@@ -724,7 +725,7 @@ pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: foli
     }
     if h.finger >= 0 && rests(h) && d.now - h.since >= REST {
         // In touch mode a file is lifted, and has its menu beside it.
-        if k.touch && h.over is .File(i, w, row, _) { h.doing = .Lifting; activate(mut f, i); to_files(mut f, mut d); folio.lifted.lift(mut f, mut d, i, w, row, h.x, h.y) }
+        if k.touch && h.over is .File(i, w, row, _) { h.doing = .Lifting; activate(mut f, i); to_files(mut f, mut d); folio.lifted.lift(mut f, k, mut d, i, w, row, h.x, h.y) }
         else { h.doing = .Resting; menu(mut f, mut h, mut d, h.x, h.y) }
     }
     on

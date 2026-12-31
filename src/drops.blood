@@ -78,11 +78,7 @@ fn App.tend_drag(mut a: App) -> i64 needs { folio.sys.Sys } {
         .Blinks => { a.drag.show(mut a.wins[i].front); a.wins[i].dirty = true },
         .Opens => {
             a.wins[i].dirty = true
-            match a.drag.place {
-                .Item(h, _, _) => a.wins[i].front.halves[h].pane.open(mut a.desk, a.drag.folder),
-                .Side(n) => folio.hand.side_open(mut a.wins[i].front, mut a.desk, n),
-                _ => {},
-            }
+            folio.drag.spring(mut a.wins[i].front, mut a.desk, a.drag.place, a.drag.folder)
         },
     }
     a.drag.due(a.desk.now)
