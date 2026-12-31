@@ -150,7 +150,7 @@ priv fn fitted(w: u64, h: u64, size: u64) -> (u64, u64) {
 }
 
 /// Whether Folio reads pictures of a type itself.
-priv fn reads(mime: str) -> bool {
+pub fn reads(mime: str) -> bool {
     match mime {
         "image/png" | "image/apng" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/tiff" | "image/qoi" | "image/x-qoi" | "image/x-tga" | "image/x-portable-pixmap" | "image/x-portable-anymap" | "image/vnd.microsoft.icon" => true,
         _ => is_drawing(mime),

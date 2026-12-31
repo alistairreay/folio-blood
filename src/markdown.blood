@@ -1,0 +1,234 @@
+/// Markdown as blocks and runs of styled text, for a view to lay out: there is no widget here that
+/// shows rich text.
+namespace folio.markdown
+
+/// How a run looks; several can hold at once.
+pub const BOLD: u32 = 1
+pub const ITALIC: u32 = 2
+pub const STRUCK: u32 = 4
+pub const CODE: u32 = 8
+/// The run is a link, or stands for a picture; `Text.places` has where that is.
+pub const LINK: u32 = 16
+pub const PICTURE: u32 = 32
+
+/// A part of a text, by its bytes, and how it looks. Text between two runs is plain.
+@derive(Copy)
+pub struct Run { pub from: u32, pub to: u32, pub look: u32, pub place: u32 = 0 }
+
+pub struct Text {
+    pub words: str = "",
+    pub runs: Vec<Run> = [],
+    pub places: Vec<str> = [],
+}
+
+pub enum Shape {
+    Paragraph,
+    /// 1 is the largest, 6 the smallest.
+    Heading(u8),
+    /// Lines to be shown as they are, and the language they are said to be in.
+    Code(str),
+    Rule,
+    /// The columns; `cells` has the head's cells, then those of each row.
+    Table(Vec<md.Align>),
+}
+
+/// What stands before the first block of a list's item.
+@derive(Copy, Eq)
+pub enum Mark { None, Bullet, Number(u64), Open, Done }
+
+pub struct Block {
+    pub shape: Shape,
+    /// How many quotes and how many lists it lies in.
+    pub quotes: u32 = 0,
+    pub depth: u32 = 0,
+    pub mark: Mark = .None,
+    /// In a list without empty lines between its items: no gap before it.
+    pub tight: bool = false,
+    pub text: Text = Text {},
+    pub cells: Vec<Text> = [],
+}
+
+/// The text without the settings some programs put between lines of `---` at its top.
+priv fn body(text: str) -> str {
+    if !text.starts_with("---\n") { return text.clone() }
+    match folio.text.first(text[3..].clone(), "\n---\n") { .Some(at) => text[at + 8..].clone(), .None => text.clone() }
+}
+
+pub fn read(text: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let quotes: u32 = 0
+    let depth: u32 = 0
+    let mark = Mark.None
+    md.parse_events(body(text), .Gfm) { batch, inlines =>
+        for i in 0..batch.events.len() {
+            let shape: Option<Shape> = .None
+            let own = Text {}
+            let cells: Vec<Text> = []
+            match batch.events[i] {
+                .Quote { count } => { quotes += count.to_u32() },
+                .EndQuote { count } => { quotes -= count.to_u32() },
+                .EndList { count, .. } => {
+                    // An item with nothing in it still has its mark.
+                    if mark != .None { out.push(Block { shape: .Paragraph, quotes, depth, mark, tight: true }); mark = .None }
+                    depth -= count.to_u32()
+                },
+                .Item { kind, position, task } => {
+                    if mark != .None { out.push(Block { shape: .Paragraph, quotes, depth, mark, tight: true }) }
+                    if position is .First { .. } { depth += 1 }
+                    mark = match task { .Unchecked => .Open, .Checked => .Done, .None => match kind { .Bullet => .Bullet, .Ordered { start } => .Number(start) } }
+                },
+                .EndItem => {},
+                .Heading { level, text } => { shape = .Some(.Heading(level.to_u8())); inlines.parse(text.slice(batch.text)) { e => own.add(e) } },
+                .Para { text, .. } => { shape = .Some(.Paragraph); inlines.parse(text.slice(batch.text)) { e => own.add(e) } },
+                .Rule => { shape = .Some(.Rule) },
+                .Code { info, text } => {
+                    shape = .Some(.Code(folio.text.before(std.text.trim(std.text.from_utf8_lossy(info.slice(batch.text))).clone(), " ")))
+                    own.words = std.text.trim_end(std.text.from_utf8_lossy(text.slice(batch.text))).clone()
+                },
+                .Raw { text } => {
+                    own.words = untagged(text.slice(batch.text))
+                    if !own.words.is_empty() { shape = .Some(.Paragraph) }
+                },
+                .Table { text, layout } => {
+                    let d = text.slice(batch.text)
+                    let aligns: Vec<md.Align> = []
+                    for c in layout.start..layout.end {
+                        aligns.push(batch.columns[c].align)
+                        cells.push(cell(mut inlines, batch.columns[c].cell.slice(d)))
+                    }
+                    let at = layout.body
+                    let spans: Vec<md.Span> = []
+                    while at < d.len() {
+                        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+                        spans.clear()
+                        md.split_table_row(d[at..end], mut spans)
+                        for c in 0..aligns.len() { cells.push(if c < spans.len() { cell(mut inlines, spans[c].slice(d[at..end])) } else { Text {} }) }
+                        at = end + 1
+                    }
+                    shape = .Some(.Table(move aligns))
+                },
+            }
+            let .Some(s) = shape else { continue }
+            out.push(Block { shape: s, quotes, depth, mark, tight: md.is_tight_para(batch.events, i), text: move own, cells: move cells })
+            mark = .None
+        }
+    }
+    out
+}
+
+priv fn cell(mut inlines: md.Inlines, d: [u8]) -> Text {
+    let t = Text {}
+    inlines.parse_cell(d) { e => t.add(e) }
+    t
+}
+
+/// Adds what the parser found next. Runs that have begun and not ended have `to` 0.
+priv fn Text.add(mut t: Text, e: md.Inline) {
+    match e {
+        .Text { text } => t.words.push(std.text.from_utf8_lossy(text)),
+        .Code { text } => { t.begin(CODE, ""); t.words.push(std.text.from_utf8_lossy(text)); t.end(CODE) },
+        .Html { text } => { if folio.text.before(std.text.from_utf8_lossy(text), " ") is "<br>" | "<br/>" | "<br" { t.words.push("\n") } },
+        .Autolink { kind, text, safe } => {
+            let words = std.text.from_utf8_lossy(text)
+            t.begin(if safe { LINK } else { 0 }, match kind { .Email => "mailto:$words", .Www => "http://$words", _ => words.clone() })
+            t.words.push(words)
+            t.end(if safe { LINK } else { 0 })
+        },
+        .Open { tag } => t.begin(look_of(tag), ""),
+        .Close { tag } => t.end(look_of(tag)),
+        .Link { dest, .. } => t.begin(LINK, std.text.from_utf8_lossy(dest)),
+        .EndLink => t.end(LINK),
+        .Image { dest, .. } => t.begin(PICTURE, std.text.from_utf8_lossy(dest)),
+        .EndImage => t.end(PICTURE),
+        .Break { kind } => t.words.push(if kind == .Hard { "\n" } else { " " }),
+    }
+}
+priv fn look_of(tag: md.Tag) -> u32 { match tag { .Em => ITALIC, .Strong => BOLD, .Del => STRUCK } }
+priv fn Text.begin(mut t: Text, look: u32, place: str) {
+    if !place.is_empty() { t.places.push(place.clone()) }
+    t.runs.push(Run { from: t.words.len().to_u32(), to: 0, look, place: if place.is_empty() { 0 } else { (t.places.len() - 1).to_u32() } })
+}
+/// Ends the last run of a look that is open. Runs may lie in each other: bold in a link.
+priv fn Text.end(mut t: Text, look: u32) {
+    let i = t.runs.len()
+    while i > 0 {
+        i -= 1
+        if t.runs[i].to == 0 && t.runs[i].look == look { t.runs[i].to = t.words.len().to_u32(); return }
+    }
+}
+
+/// How the text looks from `at` on, up to where that changes: all looks there, the place of its link
+/// or picture, and the end. Lets a view walk a text whose runs lie in each other.
+pub fn Text.look(t: Text, at: u64) -> (u32, str, u64) {
+    let look: u32 = 0
+    let place = ""
+    let end = t.words.len()
+    for r in t.runs {
+        if r.from.to_u64() > at { end = std.num.min(end, r.from.to_u64()); break }
+        if r.to.to_u64() <= at { continue }
+        look |= r.look
+        if r.look & (LINK | PICTURE) != 0 && r.place.to_u64() < t.places.len() { place = t.places[r.place.to_u64()].clone() }
+        end = std.num.min(end, r.to.to_u64())
+    }
+    (look, place, end)
+}
+
+/// What is left of HTML without its tags and comments.
+priv fn untagged(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let open = std.bytes.find_byte(d, at, d.len(), '<')
+        out.push_bytes(d[at..open])
+        if open == d.len() { break }
+        let comment = d.len() - open > 4 && d[open..open + 4] == b"<!--"
+        let end = if comment { std.bytes.find(d, open, d.len(), b"-->") + 2 } else { std.bytes.find_byte(d, open, d.len(), '>') }
+        at = std.num.min(end + 1, d.len())
+    }
+    let lines: Vec<str> = []
+    for line in std.text.split(folio.mime.unescaped(std.text.from_utf8_lossy(out.view_of())), "\n") { let l = std.text.trim(line); if !l.is_empty() { lines.push(l.clone()) } }
+    std.text.join(lines, "\n")
+}
+
+/// A block in a word or two, for tests: its shape, place and text with its looks.
+priv fn told(b: Block) -> str {
+    let out = match b.shape { .Paragraph => "p", .Heading(n) => "h$n", .Code(lang) => "code($lang)", .Rule => "rule", .Table(columns) => "table(${columns.len()})" }
+    out = "$out q${b.quotes} l${b.depth} ${match b.mark { .None => "-", .Bullet => "*", .Number(n) => "$n.", .Open => "[ ]", .Done => "[x]" }}${if b.tight { " tight" } else { "" }}: ${spelled(b.text)}"
+    for c in b.cells { out.push(" | ${spelled(c)}") }
+    out
+}
+priv fn spelled(t: Text) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < t.words.len() {
+        let (look, place, end) = t.look(at)
+        let words = t.words[at..end]
+        out.push(if look == 0 { words.clone() } else { "{$look${if place.is_empty() { "" } else { " $place" }} $words}" })
+        at = end
+    }
+    out
+}
+
+test "markdown becomes blocks and runs" {
+    let text = "---\ntitle: x\n---\n# A *b*\n\nOne **two [three](http://t.x) four** `five` ~~six~~  \nseven &amp; <b>eight</b> ![a cat](cat.png)\n\n- [x] done\n- [ ] open\n  1. deep\n\n> quoted\n> > twice\n\n```rust x\nfn a() {}\n\n```\n\n| a | b |\n|---|:-:|\n| 1 \\| 2 | **c** |\n| only |\n\n<p align=\"center\"><!-- no > -->\n  <b>Hi</b> there\n</p>\n\n***\n3. three\n\n4. four\n5.\n\nsee https://e.org/x and <me@e.org>"
+    let out: Vec<str> = []
+    for b in read(text) { out.push(told(b)) }
+    assert std.text.join(out, "\n") == """
+        h1 q0 l0 -: A {2 b}
+        p q0 l0 -: One {1 two }{17 http://t.x three}{1  four} {8 five} {4 six}
+        seven & eight {32 cat.png a cat}
+        p q0 l1 [x] tight: done
+        p q0 l1 [ ] tight: open
+        p q0 l2 1. tight: deep
+        p q1 l0 -: quoted
+        p q2 l0 -: twice
+        code(rust) q0 l0 -: fn a() {}
+        table(2) q0 l0 -:  | a | b | 1 | 2 | {1 c} | only | 
+        p q0 l0 -: Hi there
+        rule q0 l0 -: 
+        p q0 l1 3.: three
+        p q0 l1 4.: four
+        p q0 l1 5. tight: 
+        p q0 l0 -: see {16 https://e.org/x https://e.org/x} and {16 mailto:me@e.org me@e.org}
+        """
+}

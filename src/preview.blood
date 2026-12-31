@@ -1,0 +1,563 @@
+/// The state behind `folio preview`: the file that is looked at, those beside it to step through,
+/// and which view shows it. It runs in a process of its own, so that a film or a PDF that brings a
+/// decoder down takes only the preview along.
+///
+/// It talks with the window that started it over its input and output, a line for each thing: Folio
+/// writes the item selected in its view, the preview the one it steps to. Up and down are written
+/// as `step -1` and `step 1`, since rows belong to Folio's view: that moves its selection, sends the
+/// new item back, then `stepped`. Arrows pressed before that are let go: taken from the old item
+/// they would undo the move.
+namespace folio.preview
+
+/// Which view shows a file.
+@derive(Copy, Eq)
+pub enum Viewer {
+    Folder,
+    Image,
+    /// Pictures that can move.
+    Animated,
+    /// Pictures only the thumbnailers read: the largest thumbnail there is.
+    Thumbnail,
+    Video,
+    Audio,
+    Pdf,
+    Markdown,
+    Text,
+    /// The names in an archive.
+    Archive,
+    Other,
+}
+
+pub fn viewer_for(types: folio.mime.Types, mime: str, is_dir: bool, extension: str = "") -> Viewer {
+    if is_dir { return .Folder }
+    if mime == "application/pdf" { return .Pdf }
+    if mime.starts_with("video/") { return .Video }
+    if mime.starts_with("audio/") { return .Audio }
+    if mime is "image/gif" | "image/webp" | "image/apng" { return .Animated }
+    if mime.starts_with("image/") { return if folio.thumbs.reads(mime) { .Image } else { .Thumbnail } }
+    let kind = types.kind_of(mime, extension)
+    if lists_archive(kind, mime) { return .Archive }
+    if mime == "text/markdown" { return .Markdown }
+    if reads_as_text(kind, mime) { .Text } else { .Other }
+}
+
+/// Whether previews show a file's first lines.
+pub fn reads_as_text(kind: folio.mime.Kind, mime: str) -> bool { kind == .Text || kind == .Code || mime is "text/csv" | "text/tab-separated-values" }
+
+/// Whether bsdtar tells the names in it: archives and discs, but not a lone packed file.
+pub fn lists_archive(kind: folio.mime.Kind, mime: str) -> bool {
+    match mime {
+        "application/x-iso9660-image" | "application/x-cd-image" | "application/vnd.efi.iso" => true,
+        "application/gzip" | "application/x-xz" | "application/x-bzip2" | "application/zstd" | "application/x-lz4" | "application/x-lzip" | "application/x-lzma" => false,
+        _ => kind == .Archive,
+    }
+}
+
+/// Whether there is something to preview, if only where a dead link points.
+pub fn can_preview(path: str) -> bool needs { folio.sys.Sys } { !path.is_empty() && folio.sys.exists(path) }
+
+// ---- reading, away from the window
+
+/// The most of a text that is read: laying one out takes the window's thread some time.
+priv const MOST: u64 = 131072
+
+/// The first part of a text file, up to the end of a line when there is more, or nothing when it
+/// looks binary.
+pub fn read_text(path: str, most: u64 = MOST) -> str needs { folio.sys.Sys } {
+    // Reading a pipe would wait for someone to write to it.
+    if !(folio.sys.stat(path) is .Some(s) && s.is_file()) { return "" }
+    let all = folio.sys.read_file(path, most + 1)
+    let d = all.view_of()
+    if std.bytes.find_byte(d, 0, std.num.min(d.len(), 8192), 0) < std.num.min(d.len(), 8192) { return "" }
+    if d.len() <= most { return std.text.from_utf8_lossy(d) }
+    let end = most
+    while end > 0 && d[end - 1] != '\n' { end -= 1 }
+    if end == 0 {
+        // One line: at least no character is cut.
+        end = most
+        while end > 0 && d[end] & 0xc0 == 0x80 { end -= 1 }
+    }
+    std.text.from_utf8_lossy(d[..end])
+}
+
+/// The top of a Markdown text, up to the line where its tables pass `cells` cells: laid out, each
+/// costs about as much as a line of prose, and a long table would hold the window up for seconds.
+/// Code between fences is no table, whatever marks it has.
+pub fn markdown_opening(text: str, cells: i64 = 600) -> str {
+    let d: [u8] = text
+    let left = cells
+    let at: u64 = 0
+    let fence: u8 = 0
+    let long: u64 = 0
+    while at < d.len() {
+        let end = std.num.min(std.bytes.find_byte(d, at, d.len(), '\n') + 1, d.len())
+        let line = d[at..end]
+        let indent: u64 = 0
+        while indent < 4 && indent < line.len() && line[indent] == ' ' { indent += 1 }
+        let mark = if indent < 4 && indent < line.len() && line[indent] is '`' | '~' { line[indent] } else { 0 }
+        let run: u64 = 0
+        while mark != 0 && indent + run < line.len() && line[indent + run] == mark { run += 1 }
+        let rest = std.text.trim(std.text.from_utf8_lossy(line[indent + run..])).clone()
+        if fence == 0 && run >= 3 && !(mark == '`' && rest.contains("`")) { fence = mark; long = run }
+        else if fence != 0 && mark == fence && run >= long && rest.is_empty() { fence = 0 }
+        else if fence == 0 { for b in line { if b == '|' { left -= 1 } } }
+        // One line is a paragraph, however many marks it has.
+        if left < 0 { return text[..if at > 0 { at } else { end }].clone() }
+        at = end
+    }
+    text.clone()
+}
+
+priv fn is_octal(line: [u8], at: u64) -> bool { at < line.len() && line[at] >= '0' && line[at] <= '7' }
+
+/// A line of `bsdtar -t` back to the name it stands for: `\\` is a backslash and `\303` a byte.
+priv fn unescaped(line: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i] == '\\' && i + 1 < line.len() && line[i + 1] == '\\' { out.push_byte('\\'); i += 2 }
+        else if line[i] == '\\' && is_octal(line, i + 1) && is_octal(line, i + 2) && is_octal(line, i + 3) {
+            out.push_byte((((line[i + 1] - '0').to_u32() * 64 + (line[i + 2] - '0').to_u32() * 8 + (line[i + 3] - '0').to_u32()) & 255).to_u8())
+            i += 4
+        } else { out.push_byte(line[i]); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The first `most` names in an archive, a line each, or nothing when it can't be listed. Read as
+/// they come and stopped once there is enough to show: a huge list is neither held nor waited for.
+pub fn archive_names(path: str, job: folio.work.Job, most: u64 = 500) -> str needs { folio.sys.Sys } {
+    if job.stopped() { return "" }
+    // Names print as they are, whatever the language. A passphrase, so that a locked archive fails
+    // instead of asking on a terminal.
+    let p = folio.child.plan(["bsdtar", "--passphrase", "folio", "-tf", path.clone()])
+    p.vars = ["LC_ALL=C.UTF-8"]
+    p.out = .Pipe
+    p.detached = true
+    let .Ok(c) = folio.child.start(p) else { return "" }
+    let until = folio.sys.now_ms() + 5000
+    let names: Vec<str> = []
+    let read = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let open = true
+    let full = false
+    while open && !full && !job.stopped() && folio.sys.now_ms() < until {
+        if folio.sys.wait(c.out, 50, 17) { open = folio.child.drain(mut c.out, mut read) }
+        while !full {
+            let end = std.bytes.find_byte(read.view_of(), at, read.len(), '\n')
+            if end == read.len() && (open || at == end) { break }
+            let name = unescaped(read.view_of()[at..end])
+            // What a tar made with `-C folder .` begins with, or a disc's ".", is the archive itself.
+            if name.starts_with("./") { name = name[2..].clone() }
+            at = std.num.min(end + 1, read.len())
+            if name.is_empty() || name == "." { continue }
+            full = names.len() == most || at > 262144
+            names.push(if full { "…" } else { move name })
+        }
+    }
+    let code: Option<i32> = .None
+    // Its output is closed: it ends in a moment.
+    while !open && code is .None && folio.sys.now_ms() < until { code = c.ended(); if code is .None { let _ = folio.sys.wait(-1, 1) } }
+    if code is .None {
+        let _ = folio.sys.Sys.kill(0 - c.pid, 9)
+        let _ = c.ended(true)
+    }
+    if c.out >= 0 { let _ = folio.sys.Sys.close(c.out) }
+    if job.stopped() || !full && code != .Some(0) { "" } else { std.text.join(names, "\n") }
+}
+
+/// What is to be read of an item, away from the window.
+pub struct Look { pub path: str, pub mime: str, pub is_dir: bool, pub extension: str, pub hidden: bool }
+/// What was read: its type, by what is in it when its name says nothing; the opening of a text, as
+/// blocks if it is Markdown; an archive's names; how many things a folder has, and its first two
+/// pictures.
+pub struct Seen {
+    pub mime: str = "",
+    pub text: str = "",
+    pub page: Vec<folio.markdown.Block> = [],
+    pub count: i32 = -1,
+    pub peek: Vec<str> = [],
+    /// What is said in place of names an archive wouldn't tell.
+    pub problem: folio.words.Said = folio.words.nothing(),
+}
+
+/// Does what `Previewer` asked for with `Wish.Look`.
+pub fn look(w: Look, types: folio.mime.Types, job: folio.work.Job) -> Seen needs { folio.sys.Sys } {
+    let out = Seen { mime: w.mime.clone() }
+    if job.stopped() { return out }
+    if w.is_dir {
+        let (count, peek) = folio.listing.peek(w.path, w.hidden, job)
+        out.count = count
+        out.peek = move peek
+        return out
+    }
+    out.mime = types.sniffed(w.path, w.mime)
+    match viewer_for(types, out.mime, false, w.extension) {
+        .Archive => {
+            out.text = archive_names(w.path, job)
+            if out.text.is_empty() { out.problem = folio.words.said("Couldn't list this archive.") }
+        },
+        .Text => { out.text = read_text(w.path) },
+        .Markdown => { out.text = markdown_opening(read_text(w.path)); out.page = folio.markdown.read(out.text) },
+        _ => {},
+    }
+    out
+}
+
+// ---- the window's side
+
+/// Work the window has done for it; the answer goes to `listed` or `seen` with the same number.
+pub enum Wish { List(u64, folio.listing.Want), Look(u64, Look) }
+
+pub struct Previewer {
+    /// The item and those beside it.
+    pub list: folio.listing.Listing = folio.listing.nothing(),
+    pub index: u64 = 0,
+    pub viewer: Viewer = .Other,
+    /// What was read of the item.
+    pub seen: Seen = Seen {},
+    /// The opening of a text, or the type of a file without a telling name, is still being read:
+    /// whether up and down scroll it or step past it isn't known yet.
+    pub reading: bool = false,
+    /// Where a dead link points.
+    pub target: str = "",
+    /// Changes with the item and what is known of it, but not when only its place among the others
+    /// does: a film would begin anew.
+    pub version: u32 = 0,
+    pub wanted: Vec<Wish> = [],
+    /// Lines for Folio, when it `follows` one.
+    pub said: Vec<str> = [],
+    pub follows: bool = false,
+    pub hidden: bool = false,
+    pub sort: folio.listing.Sort = .Name,
+    pub folders_first: bool = false,
+    pub language: str = "en",
+    /// Until when arrows are let go: Folio was asked for a row and hasn't answered.
+    still: i64 = 0,
+    turn: u64 = 0,
+    /// The turns whose answers are waited for.
+    listing: u64 = 0,
+    looking: u64 = 0,
+    /// What came from Folio without the end of its line.
+    rest: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn Previewer.new() -> Previewer { Previewer {} }
+
+pub fn Previewer.row(p: Previewer) -> folio.listing.Row { p.list.rows[p.index] }
+pub fn Previewer.count(p: Previewer) -> u64 { p.list.rows.len() }
+pub fn Previewer.path(p: Previewer) -> str { if p.index < p.count() { p.list.path(p.row()) } else { "" } }
+/// The item's type and kind, by what is in it if that was read.
+pub fn Previewer.mime(p: Previewer) -> str { if p.seen.mime.is_empty() { p.list.mime(p.row()) } else { p.seen.mime.clone() } }
+pub fn Previewer.kind(p: Previewer, types: folio.mime.Types) -> folio.mime.Kind {
+    let kind = p.list.kind(p.row())
+    if p.seen.mime.is_empty() || kind.is_dead() || kind == .Folder { kind } else { types.refined(kind, p.seen.mime, folio.text.extension(p.list.name(p.row()))) }
+}
+/// A link that can't be followed: it can't be opened either.
+pub fn Previewer.is_dead(p: Previewer) -> bool { p.index < p.count() && p.list.kind(p.row()).is_dead() }
+
+/// A list of one file, for the time until its folder is read.
+priv fn alone(path: str, types: folio.mime.Types) -> folio.listing.Listing needs { folio.sys.Sys } {
+    let l = folio.listing.Listing.new(folio.text.parent_of(path))
+    let name = folio.text.name_of(path)
+    let error: i64 = 0
+    let row = folio.listing.Row { at: 0, len: name.len().to_u32(), kind: folio.listing.FOLDER }
+    match folio.sys.stat_at(folio.sys.AT_FDCWD, path, true, mut error) {
+        .Some(s) => {
+            row.modified = s.modified / 1_000_000
+            if !s.is_dir() {
+                let mime = types.by_name(name)
+                row.size = s.size.to_i64()
+                row.kind = l.types.len().to_u16()
+                l.types.push(folio.listing.Type { mime: mime.clone(), kind: types.kind_of(mime, folio.text.extension(name)) })
+            }
+        },
+        .None => {
+            row.size = -1
+            row.kind = match folio.mime.dead_link(error) { .Loop => folio.listing.LOOP, .Unreadable => folio.listing.UNREADABLE, _ => folio.listing.BROKEN }
+        },
+    }
+    l.names = move name
+    l.rows.push(row)
+    l
+}
+
+/// Shows a file, by its whole path. One in the same folder keeps the list; another is shown alone
+/// at once, and its folder is asked for.
+pub fn Previewer.show(mut p: Previewer, path: str, types: folio.mime.Types) needs { folio.sys.Sys } {
+    if spot(p.list, path) is .Some(i) { if i != p.index { p.go(i, types, false) }; return }
+    p.list = alone(path, types)
+    p.go(0, types, false)
+    p.relist()
+}
+
+/// Asks for the folder again and keeps the item: after another language was chosen names go by the
+/// new alphabet.
+pub fn Previewer.relist(mut p: Previewer) {
+    if p.index >= p.count() { return }
+    p.turn += 1
+    p.listing = p.turn
+    p.wanted.push(.List(p.turn, folio.listing.Want { folder: folio.text.parent_of(p.path()), hidden: p.hidden, sort: p.sort, folders_first: p.folders_first, language: p.language.clone() }))
+}
+/// The folder that was asked for, in order. Dropped when it was asked for again, or no longer has
+/// the item.
+pub fn Previewer.listed(mut p: Previewer, turn: u64, move list: folio.listing.Listing) {
+    if turn != p.listing || p.index >= p.count() { return }
+    if spot(list, p.path()) is .Some(i) { p.list = move list; p.index = i }
+}
+/// Where a file is in the list of its folder.
+priv fn spot(l: folio.listing.Listing, path: str) -> Option<u64> {
+    if folio.text.parent_of(path) != l.folder { return .None }
+    let name = folio.text.name_of(path)
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        let its: view str = l.names[r.at.to_u64()..(r.at + r.len).to_u64()]
+        if its == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Shows the item at a place of the list, and asks for what has to be read of it.
+priv fn Previewer.go(mut p: Previewer, index: u64, types: folio.mime.Types, tell: bool) needs { folio.sys.Sys } {
+    p.index = index
+    p.version += 1
+    p.turn += 1
+    p.looking = p.turn
+    p.seen = Seen {}
+    let path = p.path()
+    let mime = p.list.mime(p.row())
+    let is_dir = p.list.is_dir(p.row())
+    let extension = folio.text.extension(p.list.name(p.row()))
+    p.viewer = viewer_for(types, mime, is_dir, extension)
+    p.target = if p.is_dead() { folio.sys.read_link(path) } else { "" }
+    p.reading = p.viewer is .Text | .Markdown | .Archive || mime == folio.mime.UNKNOWN
+    if p.reading || is_dir { p.wanted.push(.Look(p.turn, Look { path: path.clone(), mime, is_dir, extension, hidden: p.hidden })) }
+    if tell && p.follows { p.said.push(path) }
+}
+/// What was read of the item. Dropped when another is shown meanwhile.
+pub fn Previewer.saw(mut p: Previewer, turn: u64, move seen: Seen, types: folio.mime.Types) {
+    if turn != p.looking || p.index >= p.count() { return }
+    p.viewer = viewer_for(types, seen.mime, p.viewer == .Folder, folio.text.extension(p.list.name(p.row())))
+    // One that is called a text and turns out to be none is shown as any other file.
+    if p.viewer is .Text | .Markdown && seen.text.is_empty() && p.row().size > 0 { p.viewer = .Other }
+    p.seen = move seen
+    p.reading = false
+    p.version += 1
+}
+
+/// The next or the previous file. `now` is in ms.
+pub fn Previewer.next(mut p: Previewer, types: folio.mime.Types, now: i64) needs { folio.sys.Sys } { if now >= p.still && p.index + 1 < p.count() { p.go(p.index + 1, types, true) } }
+pub fn Previewer.previous(mut p: Previewer, types: folio.mime.Types, now: i64) needs { folio.sys.Sys } { if now >= p.still && p.index > 0 { p.go(p.index - 1, types, true) } }
+/// Up (-1) or down (1): the item there in Folio's view, or the file before or after when the
+/// preview runs on its own.
+pub fn Previewer.step(mut p: Previewer, by: i32, types: folio.mime.Types, now: i64) needs { folio.sys.Sys } {
+    if !p.follows { if by < 0 { p.previous(types, now) } else { p.next(types, now) }; return }
+    if now < p.still { return }
+    // An answer that never comes stills the arrows for a second, not for good.
+    p.still = now + 1000
+    p.said.push(if by < 0 { "step -1" } else { "step 1" })
+}
+
+/// A line from Folio: a path to show, that it has stepped, or how folders are sorted now.
+pub fn Previewer.receive(mut p: Previewer, line: str, types: folio.mime.Types) needs { folio.sys.Sys } {
+    match line {
+        "" => {},
+        "stepped" => { p.still = 0 },
+        "folders-first 0" | "folders-first 1" => {
+            let first = line.ends_with("1")
+            if first != p.folders_first { p.folders_first = first; p.relist() }
+        },
+        _ => p.show(line, types),
+    }
+}
+/// What came from Folio, in whatever pieces.
+pub fn Previewer.hear(mut p: Previewer, d: [u8], types: folio.mime.Types) needs { folio.sys.Sys } {
+    p.rest.push_bytes(d)
+    let all = std.mem.replace(mut p.rest, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(all.view_of(), at, all.len(), '\n')
+        if end == all.len() { break }
+        p.receive(std.text.from_utf8_lossy(all.view_of()[at..end]), types)
+        at = end + 1
+    }
+    p.rest.push_bytes(all.view_of()[at..])
+}
+
+// ---- tests
+
+/// Does what is wanted, as the window's threads would.
+priv fn settle(mut p: Previewer, types: folio.mime.Types) needs { folio.sys.Sys } {
+    let job = folio.work.Job.new()
+    while p.wanted.try_remove(0) is .Some(wish) {
+        match wish {
+            .List(turn, want) => {
+                let l = folio.listing.read(want, job)
+                l.tell(types, [])
+                l.sort(want.sort, want.folders_first, folio.order.Order.of("en"))
+                p.listed(turn, move l)
+            },
+            .Look(turn, w) => p.saw(turn, look(w, types, job), types),
+        }
+    }
+    job.release()
+}
+priv fn put(path: str, text: str) needs { folio.sys.Sys } { let _ = folio.sys.replace_file(path, text, 0o644) }
+
+test "each type has its view" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let types = folio.mime.Types.load(folio.mime.data_dirs())
+        for (mime, viewer) in [("image/png", Viewer.Image), ("image/gif", .Animated), ("image/x-canon-cr2", .Thumbnail), ("video/mp4", .Video), ("audio/mpeg", .Audio), ("application/pdf", .Pdf),
+            ("text/markdown", .Markdown), ("text/x-c++src", .Text), ("application/x-shellscript", .Text), ("application/zip", .Archive), ("application/x-compressed-tar", .Archive),
+            ("application/x-xz-compressed-tar", .Archive), ("application/x-lzma-compressed-tar", .Archive), ("application/x-lzip-compressed-tar", .Archive), ("application/x-iso9660-image", .Archive),
+            ("application/vnd.efi.iso", .Archive), ("application/gzip", .Other), ("application/zstd", .Other), ("application/x-xz", .Other), ("application/x-sharedlib", .Other)] {
+            assert viewer_for(types, mime, false) == viewer
+        }
+        assert viewer_for(types, "inode/directory", true) == .Folder
+    } }
+}
+
+test "the opening of a text ends where a line or a character does" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-preview")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        put("$d/a", "hello world\nmore\n")
+        put("$d/b", "ab\0c")
+        put("$d/c", "aéé")
+        assert read_text("$d/a", 5) == "hello" && read_text("$d/a", 14) == "hello world\n" && read_text("$d/a") == "hello world\nmore\n"
+        assert read_text("$d/b") == "" && read_text("$d/c", 4) == "aé" && read_text(d) == "" && read_text("$d/no") == ""
+        let row = "| a | b |\n"
+        let table = "# T\n\n${row.repeat(300)}"
+        let top = markdown_opening(table)
+        assert top.len() < table.len() && top.ends_with("|\n") && std.text.split(top, "|").len() - 1 == 600
+        for whole in ["prose\n".repeat(2000), "|".repeat(2000), "```\n${row.repeat(300)}```\n", "~~~~ x\n~~~\n${row.repeat(300)}~~~~ \n"] { assert markdown_opening(whole) == whole }
+        // What only looks like a fence doesn't hide a table.
+        assert markdown_opening("``` a`b\n${row.repeat(300)}").len() < 2100
+    } }
+}
+
+test "archives tell their names" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        if folio.child.find("bsdtar").is_empty() { return }
+        let dir = std.test.TempDir.new_in("/tmp", "folio-preview")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let _ = folio.sys.make_dirs("$d/files/sub dir")
+        let _ = folio.sys.make_dirs("$d/many")
+        put("$d/files/sub dir/a b.txt", "x")
+        put("$d/files/café \\ two.txt", "x")
+        for i in 0..600 { put("$d/many/$i.txt", "") }
+        put("$d/bad.zip", "hello\n")
+        assert folio.child.run(["bsdtar", "-cf", "$d/a.tar", "-C", "$d/files", "sub dir", "café \\ two.txt"]).code == 0
+        assert folio.child.run(["bsdtar", "-cf", "$d/many.tar", "-C", "$d/many", "."]).code == 0
+        assert folio.child.run(["bsdtar", "--options", "zip:encryption=aes256", "--passphrase", "secret", "-acf", "$d/locked.zip", "-C", "$d/files/sub dir", "a b.txt"]).code == 0
+        let job = folio.work.Job.new()
+        assert archive_names("$d/a.tar", job) == "sub dir/\nsub dir/a b.txt\ncafé \\ two.txt"
+        assert archive_names("$d/locked.zip", job) == "a b.txt"
+        let many = std.text.split(archive_names("$d/many.tar", job), "\n")
+        assert many.len() == 501 && many[500] == "…"
+        let types = folio.mime.Types.load(folio.mime.data_dirs())
+        let bad = look(Look { path: "$d/bad.zip", mime: "application/zip", is_dir: false, extension: "zip", hidden: false }, types, job)
+        assert bad.text == "" && bad.problem.key == "Couldn't list this archive."
+        job.stop()
+        assert archive_names("$d/a.tar", job) == ""
+        job.release()
+    } }
+}
+
+test "stepping through a folder" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-preview")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let types = folio.mime.Types.load(folio.mime.data_dirs())
+        let _ = folio.sys.make_dirs("$d/album")
+        let _ = folio.sys.make_dirs("$d/more")
+        for (name, text) in [("a.md", "# A"), ("b.txt", "b"), ("c.pdf", "%PDF"), (".hidden", "h"), ("album/x.jpg", "x"), ("album/.dot", "x"), ("more/x.txt", "x"), ("more/NOTES", "some words\n"), ("more/bin.txt", "a\0b")] { put("$d/$name", text) }
+        let _ = folio.sys.symlink("nowhere/else", "$d/more/z")
+        let p = Previewer.new()
+        p.show("$d/b.txt", types)
+        // Shown at once, before anything is read.
+        assert p.path() == "$d/b.txt" && p.count() == 1 && p.reading && p.viewer == .Text && p.seen.text == ""
+        settle(mut p, types)
+        assert p.seen.text == "b" && !p.reading && p.count() == 5 && p.index == 2
+        let version = p.version
+        p.relist()
+        settle(mut p, types)
+        assert p.version == version
+        p.previous(types, 0)
+        assert p.viewer == .Folder && p.seen.count == -1
+        settle(mut p, types)
+        assert p.seen.count == 1 && p.seen.peek == ["$d/album/x.jpg"]
+        p.previous(types, 0)
+        p.previous(types, 0)
+        assert p.viewer == .Markdown && p.index == 0
+        // What was asked for an item left behind is dropped.
+        p.next(types, 0)
+        p.next(types, 0)
+        p.next(types, 0)
+        settle(mut p, types)
+        assert p.viewer == .Pdf && p.seen.text == "" && p.seen.count == -1
+        // Folders first, told while it runs, moves the item's place and nothing else.
+        p.receive("folders-first 1", types)
+        p.receive("folders-first 1", types)
+        assert p.wanted.len() == 1
+        settle(mut p, types)
+        assert p.path() == "$d/c.pdf" && p.index == 4
+        p.show("$d/a.md", types)
+        settle(mut p, types)
+        assert p.index == 2 && p.count() == 5 && p.seen.page.len() == 1
+        // Another folder starts over. A name that says nothing is typed by what is in it.
+        p.show("$d/more/NOTES", types)
+        assert p.count() == 1 && p.reading && p.viewer == .Other
+        settle(mut p, types)
+        assert p.count() == 4 && p.viewer == .Text && p.seen.text == "some words\n" && p.mime() == "text/plain" && p.kind(types) == .Text && !p.reading
+        p.show("$d/more/bin.txt", types)
+        settle(mut p, types)
+        assert p.viewer == .Other
+        p.show("$d/more/z", types)
+        assert p.is_dead() && p.target == "nowhere/else" && can_preview("$d/more/z") && !can_preview("$d/more/y")
+        // Hidden files count when they show.
+        let all = Previewer.new()
+        all.hidden = true
+        all.show("$d/album", types)
+        settle(mut all, types)
+        assert all.seen.count == 2 && all.count() == 6
+    } }
+}
+
+test "arrows wait for Folio's step" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-preview")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let types = folio.mime.Types.load(folio.mime.data_dirs())
+        for name in ["a", "b", "c", "d"] { put("$d/$name.png", "x") }
+        let p = Previewer.new()
+        p.show("$d/a.png", types)
+        settle(mut p, types)
+        // On its own up and down are the files before and after.
+        p.step(1, types, 0)
+        p.step(-1, types, 0)
+        p.step(-1, types, 0)
+        assert p.index == 0 && p.said.is_empty()
+        p.follows = true
+        p.step(1, types, 10)
+        p.next(types, 11)
+        p.step(1, types, 12)
+        assert p.said == ["step 1"] && p.index == 0
+        p.hear("$d/c.p", types)
+        assert p.index == 0
+        p.hear("ng\nstepped\n", types)
+        assert p.index == 2 && p.said.len() == 1
+        p.next(types, 13)
+        assert p.index == 3 && p.said[1] == "$d/d.png"
+        // An answer that never comes stills them for a second.
+        p.step(-1, types, 20)
+        p.previous(types, 1019)
+        assert p.index == 3 && p.said[2] == "step -1"
+        p.previous(types, 1020)
+        assert p.index == 2
+    } }
+}
