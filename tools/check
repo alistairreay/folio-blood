@@ -48,7 +48,12 @@ class Session:
 
     def until(self, there, what):
         end = time.monotonic() + PATIENCE
-        while not there():
+        def yet():
+            try:
+                return there()
+            except FileNotFoundError:
+                return False
+        while not yet():
             if self.own and any(p.poll() is not None for p in self.own):
                 raise Failed(f"{what}: sway or the bus ended")
             if time.monotonic() > end:
