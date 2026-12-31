@@ -70,7 +70,6 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
     let high = row_height(k, look.zoom, look.detailed)
     let picture = round(20.0 * look.zoom * t.text)
     let corner = k.corner(4.0)
-    let whole = folio.scene.box(0.0, 0.0, wide, high)
     let meta = k.at(96.0)
     let small = k.at(12.0)
     let on = folio.theme.over(t.ground, t.accent, 0.18)
