@@ -224,24 +224,27 @@ priv fn Worker.post(w: Worker, ticket: u64, move answer: Answer, last: bool) nee
 }
 
 /// Gives a list its types and its order. The type database is read by the first who needs it.
-priv fn Worker.finish(w: Worker, mut l: folio.listing.Listing, want: folio.listing.Want) needs { folio.sys.Sys } {
+priv fn Worker.finish(w: Worker, mut l: folio.listing.Listing, want: folio.listing.Want, sorted: bool) needs { folio.sys.Sys } {
     std.sync.Shared.with_mutex(w.types, { mut t =>
         if t.is_none() { t = .Some(folio.mime.Types.load(w.dirs)) }
         if t is .Some(types) { l.tell(types, want.filter) }
     })
-    l.sort(want.sort, want.folders_first, folio.order.Order.of(want.language))
+    if sorted { l.sort(want.sort, want.folders_first, folio.order.Order.of(want.language)) }
 }
 
 priv fn Worker.perform(w: Worker, move ask: Ask, job: folio.work.Job, ticket: u64) -> Answer needs { folio.sys.Sys } {
     match move ask {
         .Read(want) => {
+            let want = want
+            if want.home is .Some(home) { want.several = folio.ops.trash_dirs(home).map { d => "$d/files" } }
             let l = folio.listing.read(want, job)
-            w.finish(mut l, want)
+            // Files used lately stay in that order.
+            w.finish(mut l, want, want.folder != folio.folder.RECENT)
             .Listed(move l)
         },
         .Search(want) => {
             let left = folio.listing.MOST
-            folio.listing.search(want, job, left) { move l => w.finish(mut l, want); w.post(ticket, .Found(move l), false) }
+            folio.listing.search(want, job, left) { move l => w.finish(mut l, want, true); w.post(ticket, .Found(move l), false) }
             .Done
         },
         .Drive(ask) => .Drove(folio.drives.perform(move ask, folio.sys.env("DBUS_SYSTEM_BUS_ADDRESS") ?? "unix:path=/run/dbus/system_bus_socket", job)),

@@ -111,8 +111,12 @@ pub struct Want {
     pub query: str = "",
     /// What a plugin's view lists.
     pub items: Vec<Item> = [],
-    /// Folders whose contents are shown as one, instead of `folder`'s: each drive's trash.
+    /// Folders whose contents are shown as one, instead of `folder`'s: each drive's trash. They are
+    /// found from `home` when it is given.
+    pub home: Option<folio.ops.Home> = .None,
     pub several: Vec<str> = [],
+    /// Where the list of files used lately is kept.
+    pub data: str = "",
 }
 
 /// Searches stop here.
@@ -121,6 +125,15 @@ pub const MOST: u64 = 1000
 /// Reads a folder whole. The names are told apart by `sorted` later.
 pub fn read(w: Want, job: folio.work.Job) -> Listing needs { folio.sys.Sys } {
     if w.folder.starts_with("plugin:") { return listed(w) }
+    if w.folder == "recent:" {
+        let l = Listing.new("")
+        let q = Query.of(w.query)
+        for path in folio.recent.list(w.data, w.hidden, { => job.stopped() }) {
+            let name = folio.text.name_of(path)
+            if q.fits(name, false) { l.add(folio.sys.AT_FDCWD, "$path\0", "", .Some((path.len() - name.len()).to_u32())) }
+        }
+        return l
+    }
     if w.several.is_empty() {
         let l = Listing.new(w.folder)
         let e = l.fill(w.folder, false, w.hidden, job)
@@ -128,7 +141,26 @@ pub fn read(w: Want, job: folio.work.Job) -> Listing needs { folio.sys.Sys } {
         return l
     }
     let l = Listing.new("")
-    for folder in w.several { let _ = l.fill(folder, true, w.hidden, job) }
+    for folder in w.several {
+        if job.stopped() { break }
+        if w.query.is_empty() { let _ = l.fill(folder, true, w.hidden, job); continue }
+        if l.rows.len() >= MOST { break }
+        let own = w.clone()
+        own.folder = folder.clone()
+        search(own, job, MOST - l.rows.len()) { move found =>
+            // Each name gets the way to its drive's trash.
+            for r in found.rows {
+                let name = found.names[r.at.to_u64()..(r.at + r.len).to_u64()].clone()
+                let r = r
+                r.at = l.names.len().to_u32()
+                r.skip = folder.len().to_u32() + 1
+                r.len = name.len().to_u32() + r.skip
+                l.names.push("$folder/")
+                l.names.push(name)
+                l.rows.push(r)
+            }
+        }
+    }
     l
 }
 

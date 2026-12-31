@@ -1,0 +1,1050 @@
+/// What lies on top of a window and has the keyboard while it does: a menu, a question, or the list
+/// of all keys. What is chosen is put into `picked` and `answers`; doing it is up to the app.
+namespace folio.popup
+
+// ---- menus
+
+pub enum Choice {
+    Nothing,
+    Do(folio.desk.Deed),
+    Open(str),
+    OpenWith { path: str, app: str },
+    OpenOther { path: str, mime: str },
+    Burn { path: str, identity: str, name: str },
+    Format { root: str },
+    /// Something a plugin does with files, and to which of its targets.
+    Plugin { plugin: str, action: str, paths: Vec<str>, target: str },
+    Hidden,
+    Sort(folio.listing.Sort),
+    FoldersFirst,
+    Filter(u64),
+    /// The filesystem a drive gets.
+    System(u64),
+}
+
+pub struct Entry {
+    pub text: str = "",
+    /// The keys that do the same.
+    pub keys: str = "",
+    pub pick: Choice = .Nothing,
+    pub line: bool = false,
+    pub off: bool = false,
+    pub on: bool = false,
+    pub tip: str = "",
+    pub below: Vec<Entry> = [],
+    /// What it is while Shift is held.
+    pub shifted: Vec<Entry> = [],
+}
+pub fn entry(text: str, keys: str, move pick: Choice) -> Entry { Entry { text: text.clone(), keys: keys.clone(), pick } }
+pub fn line() -> Entry { Entry { line: true } }
+
+struct Level { entries: Vec<Entry>, current: i64 = -1, box: folio.scene.Box, scroll: f64 = 0.0, tall: f64 = 0.0 }
+
+pub struct Menu {
+    levels: Vec<Level>,
+    shifted: bool = false,
+    /// Shift opened the menu, and doesn't count until it was let go.
+    waiting: bool = false,
+    /// Where the pointer was as a key moved the highlight; until it moves, it doesn't count.
+    still: Option<(f64, f64)> = .None,
+}
+
+// ---- questions
+
+pub enum Subject {
+    /// Does this once it is confirmed. `erases` when the keyboard should start on Cancel.
+    Confirm { then: Choice, erases: bool },
+    Rename(str), NewFolder(str),
+    Clash, SignIn, Vouch,
+    OpenWith(str),
+    Format(str),
+    /// A file chooser is about to replace these.
+    Replace(Vec<str>),
+}
+
+pub const CANCEL: u32 = 0
+pub const OK: u32 = 1
+pub const SKIP: u32 = 2
+pub const BOTH: u32 = 3
+pub const GUEST: u32 = 4
+/// A server's own answers, from here on.
+pub const OWN: u32 = 16
+
+pub struct Input { pub field: folio.field.Field, pub hint: str = "", pub most: u64 = 100000 }
+pub struct Button { pub id: u32, pub text: str, pub tone: folio.controls.Tone = .Plain, pub off: bool = false }
+/// Programs to choose from. `shown` are those that match what was typed.
+pub struct Rows { pub all: Vec<(str, str)>, pub shown: Vec<u64> = [], pub current: u64 = 0, pub from: u64 = 0 }
+/// The drive to be formatted, and what it can be formatted as.
+pub struct Drive { pub label: str, pub title: str, pub kinds: Vec<(str, str)>, pub kind: u64 = 0 }
+
+@derive(Copy, Eq)
+priv enum Stop { None, Input(u64), System, Check, Button(u64) }
+
+pub struct Dialog {
+    pub subject: Subject,
+    /// The pane it belongs to and covers, or -1 for the whole window.
+    pub half: i64 = -1,
+    pub title: str,
+    pub message: str = "",
+    /// Said quietly, on one line.
+    pub aside: str = "",
+    pub wide: f64 = 520.0,
+    pub red: bool = false,
+    pub inputs: Vec<Input> = [],
+    pub rows: Option<Rows> = .None,
+    pub drive: Option<Drive> = .None,
+    pub check: Option<(str, bool)> = .None,
+    /// In red.
+    pub problem: str = "",
+    pub buttons: Vec<Button> = [],
+    focus: Stop = .None,
+    scroll: folio.scroll.Scroll = folio.scroll.Scroll.new(),
+}
+pub fn Dialog.start(move d: Dialog) -> Dialog {
+    if !d.inputs.is_empty() {
+        // The password is what is most likely missing.
+        d.focus = .Input(if d.subject is .SignIn { d.inputs.len() - 1 } else { 0 })
+    } else {
+        for i in 0..d.buttons.len() { if d.buttons[i].tone == .Primary { d.focus = .Button(i) } }
+        if d.subject is .Confirm { erases, .. } { d.focus = .Button(if erases { 0 } else { d.buttons.len() - 1 }) }
+    }
+    d
+}
+pub fn Dialog.typed(d: Dialog, n: u64) -> str { if n < d.inputs.len() { d.inputs[n].field.text.clone() } else { "" } }
+pub fn Dialog.checked(d: Dialog) -> bool { if d.check is .Some((_, on)) { on } else { false } }
+/// The id of the program that is picked.
+pub fn Dialog.program(d: Dialog) -> str { if d.rows is .Some(r) { if r.current < r.shown.len() { return r.all[r.shown[r.current]].0.clone() } }; "" }
+
+// ---- all of it
+
+/// What is under the pointer: the layer, what, and which.
+@derive(Copy, Eq)
+struct On { at: u64 = 0, what: u32 = 0, which: u32 = 0 }
+
+pub struct Popup {
+    pub menu: Option<Menu> = .None,
+    pub dialog: Option<Dialog> = .None,
+    pub help: bool = false,
+    help_scroll: folio.scroll.Scroll = folio.scroll.Scroll.new(),
+    help_view: f64 = 0.0,
+    pub picked: Vec<Choice> = [],
+    pub answers: Vec<u32> = [],
+    /// A word about what the pointer rests on, and the box of that.
+    pub tip: str = "",
+    pub tip_at: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+    over: On = On {},
+    pressed: On = On {},
+    /// Text is being selected in this input.
+    selecting: i64 = -1,
+    version: u64 = 1,
+    drawn: [u64; 2] = [0; 2],
+    last_press: i64 = 0,
+}
+pub fn Popup.new() -> Popup { Popup {} }
+
+// Layers, from the bottom up.
+const CARD: u64 = 0
+const INNER: u64 = 1
+const BAR: u64 = 2
+const MENUS: u64 = 3
+const TIP: u64 = 7
+
+// What can be pointed at.
+const SCRIM: u32 = 1
+const PLATE: u32 = 2
+const INPUT: u32 = 3
+const BUTTON: u32 = 4
+const CHECK: u32 = 5
+const ROW: u32 = 6
+const SYSTEM: u32 = 7
+const ENTRY: u32 = 8
+
+/// Whether the keyboard and the pointer are its own.
+pub fn Popup.is_open(p: Popup) -> bool { p.menu.is_some() || p.dialog.is_some() || p.help }
+pub fn Popup.is_moving(p: Popup) -> bool { p.help && p.help_scroll.is_moving() || (if p.dialog is .Some(d) { d.scroll.is_moving() } else { false }) }
+pub fn Popup.touch(mut p: Popup) { p.version += 1 }
+pub fn Popup.ask(mut p: Popup, move d: Dialog) { p.menu = .None; p.help = false; p.selecting = -1; p.dialog = .Some(d.start()); p.version += 1 }
+pub fn Popup.close(mut p: Popup) { p.dialog = .None; p.menu = .None; p.selecting = -1; p.version += 1 }
+pub fn Popup.say(mut p: Popup, problem: str) { if p.take() is .Some(d) { let d = d; d.problem = problem.clone(); p.dialog = .Some(d) }; p.version += 1 }
+priv fn Popup.take(mut p: Popup) -> Option<Dialog> { std.mem.replace(mut p.dialog, .None) }
+pub fn Popup.show_help(mut p: Popup) { p.help = true; p.help_scroll = folio.scroll.Scroll.new(); p.version += 1 }
+
+// ---- menus: where they go
+
+priv const EDGE: f64 = 4.0
+/// "Ctrl+C" with room around the plus.
+priv fn keys_of(keys: str) -> str { if keys.ends_with("+") { keys.clone() } else { std.text.replace(keys, "+", " + ") } }
+priv fn high_of(k: folio.kit.Kit, e: Entry) -> f64 needs { folio.sys.Sys } { if e.line { 9.0 } else { std.num.max(std.num.max(32.0, k.at(28.0)), k.ink.line_height(k.style(13.0, 0).size) + 8.0) } }
+priv fn seen(e: Entry, shifted: bool) -> view Entry { if shifted && !e.shifted.is_empty() { e.shifted[0] } else { e } }
+
+priv fn size_of(mut k: folio.kit.Kit, entries: [Entry]) -> (f64, f64) needs { folio.sys.Sys } {
+    let wide = 240.0
+    let tall = 2.0 * EDGE
+    let st = k.style(13.0, 0)
+    let small = k.style(11.0, 0)
+    for e in entries {
+        tall += high_of(k, e)
+        if e.line { continue }
+        for s in [false, true] {
+            let e = seen(e, s)
+            let w = k.ink.width(e.text, st) + (if e.keys.is_empty() || !e.below.is_empty() { 0.0 } else { k.ink.width(keys_of(e.keys), small) }) + 40.0 + 28.0
+            wide = std.num.max(wide, w.ceil())
+        }
+    }
+    (wide, tall)
+}
+priv fn place(x: f64, y: f64, w: f64, h: f64, whole: folio.scene.Box) -> folio.scene.Box {
+    let h = std.num.min(h, whole.h)
+    folio.scene.box(std.num.clamp(x, 0.0, std.num.max(whole.w - w, 0.0)).floor(), std.num.clamp(y, 0.0, std.num.max(whole.h - h, 0.0)).floor(), w, h)
+}
+
+/// Opens a menu at a place. From the keyboard its first entry is highlighted at once.
+pub fn Popup.open(mut p: Popup, mut k: folio.kit.Kit, move entries: Vec<Entry>, x: f64, y: f64, whole: folio.scene.Box, first: bool, shift: bool) needs { folio.sys.Sys } {
+    let own = tidy(move entries)
+    if own.is_empty() { return }
+    let (w, h) = size_of(mut k, own)
+    let l = Level { entries: own, box: place(if k.words.mirrored { x - w } else { x }, y, w, h, whole), tall: h }
+    if first { l.step(1) }
+    p.menu = .Some(Menu { levels: [l], waiting: shift })
+    p.version += 1
+}
+/// No line at the ends, nor two together.
+priv fn tidy(move entries: Vec<Entry>) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for e in move entries { if !e.line || !out.is_empty() && !out[out.len() - 1].line { out.push(move e) } }
+    if !out.is_empty() && out[out.len() - 1].line { let _ = out.try_pop() }
+    out
+}
+priv fn Level.step(mut l: Level, by: i64) {
+    let n = l.entries.len().to_i64()
+    let at = if l.current < 0 { if by > 0 { n - 1 } else { 0 } } else { l.current }
+    for _ in 0..n {
+        at = (at + by).rem_floor(n)
+        let e = l.entries[at.to_u64()]
+        if !e.line && !e.off { l.current = at; return }
+    }
+}
+priv fn Menu.enter(mut m: Menu, mut k: folio.kit.Kit, whole: folio.scene.Box, first: bool) needs { folio.sys.Sys } {
+    let n = m.levels.len() - 1
+    if m.levels[n].current < 0 { return }
+    let at = m.levels[n].current.to_u64()
+    if m.levels[n].entries[at].below.is_empty() { return }
+    let entries = m.levels[n].entries[at].below.clone()
+    let (w, h) = size_of(mut k, entries)
+    let b = m.levels[n].box
+    let y = b.y - m.levels[n].scroll
+    for i in 0..at { y += high_of(k, m.levels[n].entries[i]) }
+    let right = b.x + b.w
+    // Beside the entry, on the other side if there is no room.
+    let x = if k.words.mirrored { if b.x - w >= 0.0 { b.x - w } else { right } } else if right + w <= whole.w { right } else { b.x - w }
+    let l = Level { entries, box: place(x, y, w, h, whole), tall: h }
+    if first { l.step(1) }
+    m.levels.push(l)
+}
+
+// ---- keys
+
+/// Works a key. Everything is taken while something is open.
+pub fn Popup.key(mut p: Popup, mut k: folio.kit.Kit, mut d: folio.desk.Desk, s: folio.keyboard.Stroke, whole: folio.scene.Box, pointer: (f64, f64)) needs { folio.sys.Sys } {
+    p.version += 1
+    if std.mem.replace(mut p.menu, .None) is .Some(found) {
+        let m = found
+        if p.menu_key(mut m, mut k, s, whole, pointer) { p.menu = .Some(m) }
+        return
+    }
+    if p.help { p.help_key(s, d.now.to_f64()); return }
+    let .Some(found) = p.take() else { return }
+    let q = found
+    p.dialog_key(mut q, mut d, s)
+    p.dialog = .Some(q)
+}
+
+/// Answers whether the menu stays open.
+priv fn Popup.menu_key(mut p: Popup, mut m: Menu, mut k: folio.kit.Kit, s: folio.keyboard.Stroke, whole: folio.scene.Box, pointer: (f64, f64)) -> bool needs { folio.sys.Sys } {
+    let sym = folio.keys.plain(s.sym)
+    let n = m.levels.len() - 1
+    let onward = if k.words.mirrored { folio.keys.LEFT } else { folio.keys.RIGHT }
+    let back = if k.words.mirrored { folio.keys.RIGHT } else { folio.keys.LEFT }
+    match sym {
+        folio.keys.ESCAPE => { let _ = m.levels.try_pop(); return !m.levels.is_empty() },
+        folio.keys.UP | folio.keys.DOWN => {
+            if s.ctrl || s.other || s.logo { return true }
+            m.still = .Some(pointer)
+            m.levels[n].step(if sym == folio.keys.UP { -1 } else { 1 })
+            m.reveal(k)
+        },
+        folio.keys.RETURN | ' ' => {
+            if m.levels[n].current < 0 { return true }
+            let e = m.levels[n].entries[m.levels[n].current.to_u64()].clone()
+            if !e.below.is_empty() { m.still = .Some(pointer); m.enter(mut k, whole, true); return true }
+            p.picked.push(seen(e, m.shifted).pick.clone())
+            return false
+        },
+        _ => {
+            if sym == onward { m.still = .Some(pointer); m.enter(mut k, whole, true) }
+            else if sym == back && n > 0 { let _ = m.levels.try_pop() }
+        },
+    }
+    true
+}
+priv fn Menu.reveal(mut m: Menu, k: folio.kit.Kit) needs { folio.sys.Sys } {
+    let n = m.levels.len() - 1
+    if m.levels[n].current < 0 { return }
+    let y = EDGE
+    for i in 0..m.levels[n].current.to_u64() { y += high_of(k, m.levels[n].entries[i]) }
+    let h = high_of(k, m.levels[n].entries[m.levels[n].current.to_u64()])
+    if y - EDGE < m.levels[n].scroll { m.levels[n].scroll = y - EDGE }
+    if y + h + EDGE > m.levels[n].scroll + m.levels[n].box.h { m.levels[n].scroll = y + h + EDGE - m.levels[n].box.h }
+}
+
+/// Whether Shift is held, for what it changes in a menu.
+pub fn Popup.hold(mut p: Popup, shift: bool) {
+    if std.mem.replace(mut p.menu, .None) is .Some(found) {
+        let m = found
+        if !shift { m.waiting = false }
+        let on = shift && !m.waiting
+        if on != m.shifted { m.shifted = on; p.version += 1 }
+        p.menu = .Some(m)
+    }
+}
+
+priv fn Popup.help_key(mut p: Popup, s: folio.keyboard.Stroke, now: f64) {
+    let sym = folio.keys.plain(s.sym)
+    let page = p.help_view - 40.0
+    let by: f64 = match sym {
+        folio.keys.ESCAPE | '?' | folio.keys.RETURN | ' ' => { if sym != ' ' && sym != folio.keys.RETURN { p.help = false }; 0.0 },
+        folio.keys.UP => -40.0, folio.keys.DOWN => 40.0, folio.keys.PAGE_UP => 0.0 - page, folio.keys.PAGE_DOWN => page,
+        folio.keys.HOME => -100000.0, folio.keys.END => 100000.0,
+        _ => 0.0,
+    }
+    if by != 0.0 { let at = p.help_scroll.at + by; p.help_scroll.jump(at) }
+}
+
+priv fn Dialog.stops(d: Dialog) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    if d.drive is .Some(v) { if v.kinds.len() > 1 { out.push(.System) } }
+    for i in 0..d.inputs.len() { out.push(.Input(i)) }
+    if d.check.is_some() { out.push(.Check) }
+    for i in 0..d.buttons.len() { if !d.buttons[i].off { out.push(.Button(i)) } }
+    out
+}
+priv fn Dialog.tab(mut d: Dialog, by: i64) {
+    let all = d.stops()
+    if all.is_empty() { return }
+    let at: i64 = if by > 0 { -1 } else { all.len().to_i64() }
+    for i in 0..all.len() { if all[i] == d.focus { at = i.to_i64() } }
+    d.focus = all[(at + by).rem_floor(all.len().to_i64()).to_u64()]
+    if d.focus is .Input(i) { d.inputs[i].field.select_all() }
+}
+/// Shows only the programs that match.
+priv fn Dialog.narrow(mut d: Dialog) {
+    let q = std.text.lower(std.text.trim(d.typed(0)))
+    let .Some(found) = std.mem.replace(mut d.rows, .None) else { return }
+    let r = found
+    r.shown = []
+    for i in 0..r.all.len() { if q.is_empty() || std.text.lower(r.all[i].1).contains(q) { r.shown.push(i) } }
+    r.current = 0
+    r.from = 0
+    let any = !r.shown.is_empty()
+    d.rows = .Some(r)
+    for i in 0..d.buttons.len() { if d.buttons[i].id == OK { d.buttons[i].off = !any } }
+}
+priv const LINES: u64 = 5
+priv fn Dialog.walk(mut d: Dialog, by: i64) {
+    let .Some(found) = std.mem.replace(mut d.rows, .None) else { return }
+    let r = found
+    if !r.shown.is_empty() {
+        r.current = std.num.clamp(r.current.to_i64() + by, 0, r.shown.len().to_i64() - 1).to_u64()
+        if r.current < r.from { r.from = r.current }
+        if r.current >= r.from + LINES { r.from = r.current + 1 - LINES }
+    }
+    d.rows = .Some(r)
+}
+
+priv fn Popup.dialog_key(mut p: Popup, mut q: Dialog, mut d: folio.desk.Desk, s: folio.keyboard.Stroke) {
+    let sym = folio.keys.plain(s.sym)
+    if sym == folio.keys.ESCAPE { p.answers.push(CANCEL); return }
+    if sym == folio.keys.TAB || sym == folio.keys.BACKTAB { if !s.ctrl { q.tab(if s.shift || sym == folio.keys.BACKTAB { -1 } else { 1 }) }; return }
+    if q.rows.is_some() && (sym == folio.keys.UP || sym == folio.keys.DOWN) { q.walk(if sym == folio.keys.UP { -1 } else { 1 }); return }
+    let enter = sym == folio.keys.RETURN
+    match q.focus {
+        .Input(i) => {
+            if enter {
+                // Typing a name mustn't erase a drive.
+                if q.subject is .Format(_) { for b in 0..q.buttons.len() { if q.buttons[b].id == CANCEL { q.focus = .Button(b) } } }
+                else if i + 1 < q.inputs.len() && q.subject is .SignIn { q.tab(1) }
+                else if q.rows.is_none() || !q.program().is_empty() { p.answers.push(OK) }
+                return
+            }
+            if s.ctrl && !s.other && !s.logo && (sym == 'c' || sym == 'x') {
+                let text = q.inputs[i].field.chosen()
+                if !text.is_empty() { d.wants.push(.CopyText(text)); if sym == 'x' { q.inputs[i].field.insert("") } }
+                if sym == 'x' { q.changed(i) }
+                return
+            }
+            if s.ctrl && !s.other && !s.logo && sym == 'v' { d.wants.push(.PasteText); return }
+            if q.inputs[i].field.key(s) == .Changed { q.changed(i) }
+        },
+        .Check => if enter || sym == ' ' { q.toggle() },
+        .System => if enter || sym == ' ' { p.answers.push(SYSTEM_MENU) },
+        .Button(i) => {
+            if (enter || sym == ' ') && !q.buttons[i].off { p.answers.push(q.buttons[i].id) }
+            else if sym == folio.keys.LEFT || sym == folio.keys.RIGHT { if q.subject is .Clash { q.beside(if sym == folio.keys.LEFT { -1 } else { 1 }) } }
+        },
+        .None => {},
+    }
+}
+/// The filesystems a drive can get are to be listed.
+pub const SYSTEM_MENU: u32 = 9
+priv fn Dialog.beside(mut d: Dialog, by: i64) { if d.focus is .Button(i) { let n = i.to_i64() + by; if n >= 0 && n < d.buttons.len().to_i64() { d.focus = .Button(n.to_u64()) } } }
+priv fn Dialog.toggle(mut d: Dialog) { if d.check is .Some((text, on)) { d.check = .Some((text.clone(), !on)) } }
+priv fn Dialog.changed(mut d: Dialog, i: u64) {
+    let most = d.inputs[i].most
+    if d.inputs[i].field.text.len() > most {
+        let end = most
+        while end > 0 && d.inputs[i].field.text.byte(end) & 0xc0 == 0x80 { end -= 1 }
+        let cut = d.inputs[i].field.text[0..end].clone()
+        d.inputs[i].field.put(cut)
+    }
+    if d.rows.is_some() { d.narrow() }
+}
+/// The filesystem was picked, and with it how long a name may be.
+pub fn Popup.set_system(mut p: Popup, n: u64, most: u64) {
+    let .Some(found) = p.take() else { return }
+    let d = found
+    if std.mem.replace(mut d.drive, .None) is .Some(v) { let v = v; v.kind = n; d.drive = .Some(v) }
+    if !d.inputs.is_empty() { d.inputs[0].most = most; d.changed(0) }
+    p.dialog = .Some(d)
+    p.version += 1
+}
+
+/// What was pasted or put together by an input method. False when no field has the keyboard.
+pub fn Popup.type_text(mut p: Popup, text: str) -> bool { p.compose(text, "", 0, 0) }
+pub fn Popup.compose(mut p: Popup, text: str, pending: str, before: u64, after: u64) -> bool {
+    let .Some(found) = p.take() else { return p.is_open() }
+    let d = found
+    let typing = false
+    if d.focus is .Input(i) { typing = true; if d.inputs[i].field.compose(text, pending, before, after) == .Changed { d.changed(i) } }
+    p.dialog = .Some(d)
+    p.version += 1
+    typing
+}
+/// Whether text is typed into it.
+pub fn Popup.is_typing(p: Popup) -> bool { if p.menu.is_some() { return false }; if p.dialog is .Some(d) { return d.focus is .Input(_) }; false }
+
+// ---- the pointer
+
+priv fn find(s: folio.scene.Scene, first: u64, x: f64, y: f64) -> On {
+    let at = s.scale
+    match s.find((x * at).floor().to_i32(), (y * at).floor().to_i32()) {
+        .Some((n, hit)) if n >= first => match hit { .Some(h) => On { at: n - first, what: h.what, which: h.which }, .None => On { at: n - first } },
+        _ => On {},
+    }
+}
+/// Whether the pointer is on text that can be edited.
+pub fn Popup.is_text(p: Popup) -> bool { p.over.what == INPUT && p.menu.is_none() }
+
+/// The pointer moved. `first` is the first layer of these.
+pub fn Popup.motion(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box) needs { folio.sys.Sys } {
+    let at = find(s, first, x, y)
+    if p.selecting >= 0 { p.point_at(s, first, mut k, x, true); return }
+    if std.mem.replace(mut p.menu, .None) is .Some(found) {
+        let m = found
+        if m.still is .Some((a, b)) { if (x - a).abs() > 1.0 || (y - b).abs() > 1.0 { m.still = .None } }
+        if m.still.is_none() && at.at >= MENUS && at.at < MENUS + m.levels.len() && at.what == ENTRY {
+            let n = at.at - MENUS
+            let row = at.which.to_i64()
+            if m.levels[n].current != row || m.levels.len() > n + 1 && at != p.over {
+                m.levels[n].current = row
+                m.levels.truncate(n + 1)
+                m.enter(mut k, whole, false)
+                p.version += 1
+            }
+        } else if m.still.is_none() {
+            // Off the entries nothing is highlighted, but the way to an open submenu stays.
+            let n = m.levels.len() - 1
+            if m.levels[n].current >= 0 { m.levels[n].current = -1; p.version += 1 }
+        }
+        p.menu = .Some(m)
+        p.over = at
+        return
+    }
+    if at != p.over { p.over = at; p.version += 1 }
+}
+priv fn Popup.point_at(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, x: f64, shift: bool) needs { folio.sys.Sys } {
+    let .Some(found) = p.take() else { return }
+    let d = found
+    let i = p.selecting.to_u64()
+    let l = s.layers[first + INNER]
+    for h in l.hits {
+        if h.what != INPUT || h.which.to_u64() != i { continue }
+        let left = (h.area.x0 + l.at.x).to_f64() / l.scale + 12.0
+        let at = d.inputs[i].field.place(mut k, x - left, 13.0)
+        d.inputs[i].field.press(at, shift)
+    }
+    p.dialog = .Some(d)
+    p.version += 1
+}
+
+/// The button went down. False when the press is for what lies below, after a menu was closed by it.
+pub fn Popup.press(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, x: f64, y: f64, whole: folio.scene.Box, now: i64, shift: bool) -> bool needs { folio.sys.Sys } {
+    let again = now - p.last_press < 400
+    p.last_press = now
+    if p.menu.is_some() {
+        let at = find(s, first, x, y)
+        if at.at < MENUS || at.at >= TIP { p.menu = .None; p.version += 1; return p.dialog.is_some() || p.help }
+        p.motion(s, first, mut k, x, y, whole)
+        p.pressed = at
+        return true
+    }
+    let at = find(s, first, x, y)
+    p.over = at
+    p.pressed = at
+    p.version += 1
+    let .Some(found) = p.take() else { return true }
+    let d = found
+    match at.what {
+        INPUT => { d.focus = .Input(at.which.to_u64()); p.selecting = at.which.to_i64() },
+        ROW => {
+            if std.mem.replace(mut d.rows, .None) is .Some(r) {
+                let r = r
+                let same = r.current == at.which.to_u64()
+                r.current = at.which.to_u64()
+                d.rows = .Some(r)
+                if again && same { p.answers.push(OK) }
+            }
+        },
+        _ => {},
+    }
+    p.dialog = .Some(d)
+    if at.what == INPUT { p.point_at(s, first, mut k, x, shift); if again { if p.take() is .Some(d) { let d = d; d.inputs[at.which.to_u64()].field.pick_word(); p.dialog = .Some(d) } } }
+    true
+}
+
+pub fn Popup.release(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: f64) {
+    let at = find(s, first, x, y)
+    let same = at == p.pressed
+    p.pressed = On {}
+    if p.selecting >= 0 { p.selecting = -1; return }
+    if std.mem.replace(mut p.menu, .None) is .Some(m) {
+        // Let go over an entry chooses it, also when the press was what opened the menu.
+        if at.at >= MENUS && at.at < MENUS + m.levels.len() && at.what == ENTRY {
+            let e = m.levels[at.at - MENUS].entries[at.which.to_u64()].clone()
+            if !e.off && e.below.is_empty() { p.picked.push(seen(e, m.shifted).pick.clone()); p.version += 1; return }
+        }
+        p.menu = .Some(m)
+        return
+    }
+    if !same { return }
+    p.version += 1
+    if p.help { if at.what == SCRIM { p.help = false }; return }
+    let .Some(found) = p.take() else { return }
+    let d = found
+    match at.what {
+        // A server waits for an answer that only its buttons give.
+        SCRIM => if !(d.subject is .SignIn || d.subject is .Vouch) { p.answers.push(CANCEL) },
+        BUTTON => if !d.buttons[at.which.to_u64()].off { p.answers.push(d.buttons[at.which.to_u64()].id) },
+        CHECK => d.toggle(),
+        SYSTEM => p.answers.push(SYSTEM_MENU),
+        _ => {},
+    }
+    p.dialog = .Some(d)
+}
+/// Where the filesystems are listed.
+pub fn Popup.system_spot(p: Popup, s: folio.scene.Scene, first: u64) -> (f64, f64) {
+    let l = s.layers[first + INNER]
+    for h in l.hits { if h.what == SYSTEM { return ((h.area.x0 + l.at.x).to_f64() / l.scale, (h.area.y1 + l.at.y).to_f64() / l.scale + 4.0) } }
+    (0.0, 0.0)
+}
+
+pub fn Popup.wheel(mut p: Popup, y: f64, clicks: i32, at: u32, seen: f64) {
+    if std.mem.replace(mut p.menu, .None) is .Some(found) {
+        let m = found
+        let n = m.levels.len() - 1
+        let by = if clicks != 0 { clicks.to_f64() / 120.0 * 32.0 } else { y }
+        m.levels[n].scroll = std.num.clamp(m.levels[n].scroll + by, 0.0, std.num.max(m.levels[n].tall - m.levels[n].box.h, 0.0))
+        p.menu = .Some(m)
+        p.version += 1
+        return
+    }
+    if p.help { turn(mut p.help_scroll, y, clicks, at, seen); return }
+    let .Some(found) = p.take() else { return }
+    let d = found
+    if p.over.what == ROW && clicks != 0 {
+        if std.mem.replace(mut d.rows, .None) is .Some(r) {
+            let r = r
+            let most = if r.shown.len() > LINES { r.shown.len() - LINES } else { 0 }
+            r.from = std.num.clamp(r.from.to_i64() + (if clicks > 0 { 1 } else { -1 }), 0, most.to_i64()).to_u64()
+            d.rows = .Some(r)
+        }
+        p.version += 1
+    } else { turn(mut d.scroll, y, clicks, at, seen) }
+    p.dialog = .Some(d)
+}
+priv fn turn(mut s: folio.scroll.Scroll, y: f64, clicks: i32, at: u32, seen: f64) { if clicks != 0 { let _ = s.wheel(clicks, seen) } else { s.drag(y, at) } }
+/// Moves what glides. Answers whether something still does.
+pub fn Popup.tick(mut p: Popup, seen: f64) -> bool {
+    let more = false
+    if p.help && p.help_scroll.is_moving() { more = p.help_scroll.tick(seen) }
+    if p.dialog is .Some(d) { if !d.scroll.is_moving() { return more } } else { return more }
+    if p.take() is .Some(d) { let d = d; more = d.scroll.tick(seen) || more; p.dialog = .Some(d) }
+    more
+}
+
+// ---- drawing
+
+/// Draws what is open into the layers from `first` on. `own` is the pane of the question.
+pub fn Popup.draw(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, whole: folio.scene.Box, own: folio.scene.Box, epoch: u64) needs { folio.sys.Sys } {
+    let state: [u64; 2] = [p.version, epoch]
+    if state == p.drawn { p.shift(mut s, first, k); return }
+    p.drawn = state
+    for n in 0..8u64 { s.layers[first + n].shown = false }
+    if p.dialog.is_some() { p.draw_dialog(mut s, first, mut k, own) }
+    if p.help { p.draw_help(mut s, first, mut k, whole) }
+    p.shift(mut s, first, k)
+    if p.menu.is_some() { p.draw_menu(mut s, first, mut k) }
+    if !p.tip.is_empty() { draw_tip(mut s.layers[first + TIP], mut k, p.tip, p.tip_at, whole, s.scale) }
+}
+
+/// Puts what scrolls where it belongs, with its bar.
+priv fn Popup.shift(mut p: Popup, mut s: folio.scene.Scene, first: u64, k: folio.kit.Kit) {
+    let c: folio.scroll.Scroll = if p.help { p.help_scroll.clone() } else if p.dialog is .Some(d) { d.scroll.clone() } else { return }
+    let b = s.layers[first + INNER].box
+    s.layers[first + INNER].at = folio.scene.Spot { x: b.x0, y: b.y0 - s.layers[first + INNER].px(c.at) }
+    if c.most <= 0.0 { s.layers[first + BAR].shown = false; return }
+    let scale = s.scale
+    let high = b.high().to_f64() / scale
+    let tall = std.num.max(high * high / (high + c.most), 24.0)
+    let y = b.y0 + ((high - tall) * c.at / c.most * scale).to_i32()
+    let x = b.x1 - (8.0 * scale).to_i32()
+    let l = b.y0
+    s.layers[first + BAR].begin(scale)
+    s.layers[first + BAR].ground = 0
+    s.layers[first + BAR].at = folio.scene.ORIGIN
+    let own = folio.scene.Area { x0: x, y0: std.num.max(y, l), x1: x + (4.0 * scale).to_i32(), y1: y + (tall * scale).to_i32() }
+    s.layers[first + BAR].box = own
+    s.layers[first + BAR].fill(own, folio.theme.over(k.theme.ground, k.theme.ink, 0.35))
+    s.layers[first + BAR].end()
+}
+
+/// A dark veil with a card in the middle. Answers where the card's inside is.
+priv fn card(mut l: folio.scene.Layer, mut k: folio.kit.Kit, own: folio.scene.Box, w: f64, h: f64, edge: u32, scale: f64) -> folio.scene.Box {
+    l.begin(scale)
+    l.ground = 0
+    l.at = folio.scene.ORIGIN
+    l.box = l.area(own)
+    l.fill(l.area(own), 0x8c000000)
+    l.hit(l.area(own), SCRIM)
+    l.lift()
+    let b = own.middle(w, h)
+    let b = folio.scene.box(b.x.floor(), b.y.floor(), w, h)
+    l.round(mut k.ink.masks, l.area(b), k.theme.radius * scale, k.theme.ground, l.hair(), edge)
+    l.hit(l.area(b), PLATE)
+    l.end()
+    b
+}
+
+struct Block { y: f64, h: f64 }
+priv fn Popup.draw_dialog(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, own: folio.scene.Box) needs { folio.sys.Sys } {
+    let .Some(found) = p.take() else { return }
+    let d = found
+    let t = k.theme.clone()
+    let scale = s.scale
+    let w = std.num.min(std.num.max(own.w - 64.0, 0.0), k.at(d.wide))
+    let inner = w - 2.0 - 54.0
+    let gap = if d.subject is .SignIn || d.subject is .Vouch { 18.0 } else { 16.0 }
+    let head = k.bold(16.0, t.bright)
+    let st = k.style(13.0, t.ink)
+    let line = k.ink.line_height(st.size)
+    let field = std.num.max(k.at(38.0), line + 18.0)
+    let button = std.num.max(k.at(36.0), line + 12.0)
+    let row = k.at(34.0)
+
+    // How high everything is.
+    let y = k.ink.paragraph_height(inner, d.title, head, true)
+    let after_title = y + gap
+    if d.drive.is_some() { y += gap + std.num.max(2.0 * line + 2.0, button) }
+    let message = k.ink.paragraph_height(inner, d.message, st, true)
+    if !d.message.is_empty() { y += gap + message }
+    if !d.aside.is_empty() { y += gap + line }
+    y += d.inputs.len().to_f64() * (field + gap)
+    if d.rows is .Some(r) { y += gap + (if r.shown.is_empty() { line } else { std.num.min(r.shown.len(), LINES).to_f64() * row }) }
+    let size = k.at(18.0)
+    let checked = if d.check is .Some((text, _)) { std.num.max(k.ink.paragraph_height(inner - size - 10.0, text, st, true), size) } else { 0.0 }
+    if d.check.is_some() { y += gap + checked }
+    let trouble = if d.problem.is_empty() { 0.0 } else { k.ink.paragraph_height(inner, d.problem, st, true) }
+    if trouble > 0.0 { y += gap + trouble }
+    // Buttons that don't fit go on another line.
+    let places: Vec<folio.scene.Box> = []
+    let x: f64 = 0.0
+    let lines: f64 = 0.0
+    for b in d.buttons {
+        let bw = std.num.min(folio.controls.button_width(mut k, b.text, b.tone), inner)
+        if x > 0.0 && x + bw > inner { x = 0.0; lines += 1.0 }
+        places.push(folio.scene.box(x, lines * (button + 10.0), bw, button))
+        x += bw + 10.0
+    }
+    let used = 0.0
+    for b in places { used = std.num.max(used, b.x + b.w) }
+    if !places.is_empty() { y += gap + (lines + 1.0) * button + lines * 10.0 }
+    let tall = y.ceil() + 54.0
+    let h = std.num.min(std.num.max(120.0, own.h - 32.0), tall + 2.0)
+
+    let b = card(mut s.layers[first + CARD], mut k, own, w, h, if d.red { t.red } else { t.accent }, scale)
+    let n = first + INNER
+    s.layers[n].begin(scale)
+    s.layers[n].ground = 0
+    s.layers[n].box = s.layers[n].area(folio.scene.box(b.x + 1.0, b.y + 1.0, b.w - 2.0, b.h - 2.0))
+    d.scroll.fit(tall, h - 2.0)
+    let area = folio.scene.box(0.0, 0.0, w - 2.0, tall)
+    let place = folio.scene.box(27.0, 27.0, inner, line)
+
+    let y = 27.0
+    let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.title, head, true)
+    y += after_title
+    if d.drive is .Some(v) {
+        let h = std.num.max(2.0 * line + 2.0, button)
+        let icon = k.at(18.0)
+        k.icon(mut s.layers[n], .Drive, k.side(folio.scene.box(27.0, y, icon, h), area), icon, t.ink)
+        let right = 27.0 + inner
+        let name = if v.kind < v.kinds.len() { v.kinds[v.kind].1.clone() } else { "" }
+        if v.kinds.len() > 1 {
+            let text = "$name  ▾"
+            let bw = folio.controls.button_width(mut k, text, .Plain)
+            let own = k.side(folio.scene.box(right - bw, y + ((h - button) / 2.0).floor(), bw, button), area)
+            folio.controls.button(mut s.layers[n], mut k, own, text, .Plain, folio.controls.State { hover: p.over.what == SYSTEM, keyed: d.focus == .System })
+            s.layers[n].hit(s.layers[n].area(own), SYSTEM)
+            right -= bw + 14.0
+        } else {
+            let tw = k.ink.width(name, st).ceil()
+            let _ = k.ink.label(mut s.layers[n], k.side(folio.scene.box(right - tw, y, tw, h), area), name, k.style(13.0, t.second), k.near())
+            right -= tw + 14.0
+        }
+        let left = 27.0 + icon + 14.0
+        let both = !v.label.is_empty()
+        if both { let _ = k.ink.label(mut s.layers[n], k.side(folio.scene.box(left, y + ((h - 2.0 * line - 2.0) / 2.0).floor(), right - left, line), area), v.label, k.style(13.0, t.bright), k.near()) }
+        let _ = k.ink.label(mut s.layers[n], k.side(folio.scene.box(left, if both { y + ((h - 2.0 * line - 2.0) / 2.0).floor() + line + 2.0 } else { y }, right - left, if both { line } else { h }), area), v.title, k.style(13.0, if both { t.second } else { t.bright }), k.near())
+        y += h + gap
+    }
+    if !d.message.is_empty() { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.message, st, true); y += message + gap }
+    if !d.aside.is_empty() { let _ = k.ink.label(mut s.layers[n], folio.scene.box(27.0, y, inner, line), d.aside, k.style(13.0, t.second), k.near()); y += line + gap }
+    for i in 0..d.inputs.len() {
+        let own = folio.scene.box(27.0, y, inner, field)
+        let on = d.focus == .Input(i)
+        folio.controls.field_box(mut s.layers[n], mut k, own, on)
+        let hint = d.inputs[i].hint.clone()
+        d.inputs[i].field.draw(mut k, mut s.layers[n], own.inset(12.0, 0.0), 13.0, hint, on, t.bright)
+        s.layers[n].hit(s.layers[n].area(own), INPUT, i.to_u32())
+        y += field + gap
+    }
+    if d.rows is .Some(r) {
+        if r.shown.is_empty() { let _ = k.ink.label(mut s.layers[n], folio.scene.box(27.0, y, inner, line), k.tr("No applications found."), k.style(13.0, t.second), .Center); y += line + gap }
+        else {
+            for i in r.from..std.num.min(r.from + LINES, r.shown.len()) {
+                let own = folio.scene.box(27.0, y, inner, row)
+                let on = i == r.current
+                if on { s.layers[n].round(mut k.ink.masks, s.layers[n].area(own), k.corner(4.0) * scale, folio.theme.over(t.ground, t.accent, 0.18)); s.layers[n].lift() }
+                let _ = k.ink.label(mut s.layers[n], own.inset(12.0, 0.0), r.all[r.shown[i]].1, k.style(13.0, if on { t.bright } else { t.ink }), k.near())
+                s.layers[n].hit(s.layers[n].area(own), ROW, i.to_u32())
+                y += row
+            }
+            if r.shown.len() > LINES {
+                let tall = LINES.to_f64() * row
+                let part = std.num.max(tall * LINES.to_f64() / r.shown.len().to_f64(), 24.0)
+                let at = y - tall + (tall - part) * r.from.to_f64() / (r.shown.len() - LINES).to_f64()
+                s.layers[n].fill(s.layers[n].area(k.side(folio.scene.box(27.0 + inner - 5.0, at, 4.0, part), area)), folio.theme.over(t.ground, t.ink, 0.35))
+            }
+            y += gap
+        }
+    }
+    if d.check is .Some((text, on)) {
+        let own = k.side(folio.scene.box(27.0, y + ((checked - size) / 2.0).floor(), size, size), area)
+        let keyed = d.focus == .Check
+        let edge = if on { 0 } else if keyed { t.accent } else { folio.theme.over(t.ground, t.ink, 0.4) }
+        s.layers[n].round(mut k.ink.masks, s.layers[n].area(own), k.corner(3.0) * scale, if on { t.accent } else { t.ground }, if on { 0 } else { s.layers[n].hair() }, edge)
+        if on { s.layers[n].lift(); k.icon(mut s.layers[n], .Check, own, k.at(14.0), t.accent_ink, 2.0) }
+        let _ = k.ink.paragraph(mut s.layers[n], if k.words.mirrored { 27.0 } else { 27.0 + size + 10.0 }, y + (if checked > size { 0.0 } else { ((size - line) / 2.0).floor() }), inner - size - 10.0, text, k.style(13.0, if keyed { t.bright } else { t.ink }), true)
+        s.layers[n].hit(s.layers[n].area(folio.scene.box(27.0, y, inner, checked)), CHECK)
+        y += checked + gap
+    }
+    if trouble > 0.0 { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.problem, k.style(13.0, t.red), true); y += trouble + gap }
+    for i in 0..places.len() {
+        let c = places[i]
+        let own = k.side(folio.scene.box(27.0 + inner - used + c.x, y + c.y, c.w, c.h), area)
+        let what = d.buttons[i]
+        let tone = what.tone
+        folio.controls.button(mut s.layers[n], mut k, own, what.text, tone, folio.controls.State { hover: !what.off && p.over.what == BUTTON && p.over.which.to_u64() == i, keyed: d.focus == .Button(i) })
+        if what.off { s.layers[n].lift(); s.layers[n].fill(s.layers[n].area(own), folio.theme.fade(t.ground, 0.55)) }
+        s.layers[n].hit(s.layers[n].area(own), BUTTON, i.to_u32())
+    }
+    let _ = place
+    s.layers[n].end()
+    p.dialog = .Some(d)
+}
+
+priv fn Popup.draw_menu(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    let .Some(m) = std.mem.replace(mut p.menu, .None) else { return }
+    let t = k.theme.clone()
+    let scale = s.scale
+    for i in 0..std.num.min(m.levels.len(), TIP - MENUS) {
+        let v = m.levels[i]
+        let n = first + MENUS + i
+        s.layers[n].begin(scale)
+        s.layers[n].ground = 0
+        s.layers[n].at = folio.scene.ORIGIN
+        s.layers[n].box = s.layers[n].area(v.box)
+        s.layers[n].round(mut k.ink.masks, s.layers[n].area(v.box), k.corner(6.0) * scale, t.ground, s.layers[n].hair(), folio.theme.over(t.ground, t.ink, 0.16))
+        s.layers[n].hit(s.layers[n].area(v.box), PLATE)
+        s.layers[n].lift()
+        let y = v.box.y + EDGE - v.scroll
+        for e in 0..v.entries.len() {
+            let own = seen(v.entries[e], m.shifted)
+            let h = high_of(k, own)
+            let b = folio.scene.box(v.box.x, y, v.box.w, h)
+            y += h
+            if b.y < v.box.y + 1.0 || b.y + b.h > v.box.y + v.box.h { continue }
+            if own.line { s.layers[n].fill(s.layers[n].area(folio.scene.box(b.x + 1.0, b.y + 4.0, b.w - 2.0, 1.0)), folio.theme.over(t.ground, t.ink, 0.12)); continue }
+            let on = v.current == e.to_i64() && !own.off
+            if on { s.layers[n].round(mut k.ink.masks, s.layers[n].area(folio.scene.box(b.x + 4.0, b.y, b.w - 8.0, h)), k.corner(4.0) * scale, folio.theme.over(t.ground, t.accent, 0.18)) }
+            let _ = k.ink.label(mut s.layers[n], b.inset(14.0, 0.0), own.text, k.style(13.0, if own.off { t.second } else if on { t.bright } else { t.ink }), k.near())
+            if !own.below.is_empty() { let size = k.at(12.0); k.icon(mut s.layers[n], k.onward(), k.side(folio.scene.box(b.x + b.w - 14.0 - size, b.y, size, h), b), size, if own.off { t.second } else { t.ink }) }
+            else if own.on { let size = k.at(14.0); k.icon(mut s.layers[n], .Check, k.side(folio.scene.box(b.x + b.w - 14.0 - size, b.y, size, h), b), size, t.accent) }
+            else if !own.keys.is_empty() { let _ = k.ink.label(mut s.layers[n], b.inset(14.0, 0.0), keys_of(own.keys), k.style(11.0, t.second), k.far()) }
+            s.layers[n].hit(s.layers[n].area(b), ENTRY, e.to_u32())
+            if on && !own.tip.is_empty() { draw_tip(mut s.layers[first + TIP], mut k, own.tip, b, folio.scene.box(0.0, 0.0, s.w.to_f64() / scale, s.h.to_f64() / scale), scale) }
+        }
+        s.layers[n].end()
+    }
+    p.menu = .Some(m)
+}
+
+/// A word above what it is about, or below if there is no room.
+priv fn draw_tip(mut l: folio.scene.Layer, mut k: folio.kit.Kit, text: str, at: folio.scene.Box, whole: folio.scene.Box, scale: f64) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let st = k.style(13.0, t.tip_ink)
+    let most = std.num.max(std.num.min(whole.w - 16.0, k.at(480.0)) - 22.0, 40.0)
+    let w = std.num.min(k.ink.width(text, st).ceil(), most)
+    let h = k.ink.paragraph_height(w + 1.0, text, st, true)
+    let (bw, bh) = (w + 22.0, h + 14.0)
+    let x = std.num.clamp(at.x + (at.w - bw) / 2.0, 8.0, std.num.max(whole.w - bw - 8.0, 8.0)).floor()
+    let y = if at.y - bh - 3.0 >= 0.0 { at.y - bh - 3.0 } else { std.num.min(at.y + at.h + 3.0, whole.h - bh) }
+    let b = folio.scene.box(x, y.floor(), bw, bh)
+    l.begin(scale)
+    l.ground = 0
+    l.at = folio.scene.ORIGIN
+    l.box = l.area(b)
+    l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * scale, t.tip, l.hair(), folio.theme.over(t.tip, t.ink, 0.12))
+    l.lift()
+    let _ = k.ink.paragraph(mut l, b.x + 11.0, b.y + 7.0, w + 1.0, text, st, true)
+    l.end()
+}
+
+// ---- the list of keys
+
+/// What a key does, and the ways to do it: each some keys pressed together, or after a ~ something
+/// done with the pointer.
+struct Short { text: str, ways: Vec<Vec<str>> }
+struct Group { title: str, shorts: Vec<Short> }
+priv fn way(keys: str) -> Vec<str> { std.text.split(keys, " ").map { s => s.clone() } }
+priv fn short(text: str, ways: Vec<str>) -> Short { Short { text: text.clone(), ways: ways.map { w => way(w) } } }
+
+priv fn groups(w: folio.words.Words) -> Vec<Group> {
+    let m = w.mirrored
+    [
+        Group { title: "Moving around", shorts: [
+            short("Move the selection", ["← ↑ → ↓"]),
+            short("Into a folder / back out", if m { ["←", "→"] } else { ["→", "←"] }),
+            short("A screenful up or down", ["Page_Up", "Page_Down"]),
+            short("First or last item", ["Home", "End"]),
+            short("Open", ["⏎"]),
+            short("Go to the parent folder", ["Backspace"]),
+            short("Back / forward", ["Alt ←", "Alt →"]),
+            short("Go home", ["Alt Home"]),
+            short("Type a path or a server's address", ["Ctrl L", "Alt D"]),
+            Short { text: "Show only what matches, as you type", ways: [["~${w.tr("type a name")}"]] },
+            short("Search this folder and below", ["/"]),
+            short("Search by extension, alone or after a name", ["/ ~ext:jpg,png"]),
+            short("Sidebar, panes and details", ["Tab", "Shift Tab"]),
+        ] },
+        Group { title: "Selecting", shorts: [
+            Short { text: "Select a range", ways: [["Shift", "~${w.tr("click")}"], ["Shift", "↑↓"]] },
+            Short { text: "Add or remove one", ways: [["Ctrl", "~${w.tr("click")}"], ["Ctrl", "Space"]] },
+            short("Move without changing the selection", ["Ctrl ↑↓"]),
+            Short { text: "Select with a rectangle", ways: [["~${w.tr("drag on empty space")}"]] },
+            short("Select everything", ["Ctrl A"]),
+        ] },
+        Group { title: "Files", shorts: [
+            short("Copy, cut, paste", ["Ctrl C", "Ctrl X", "Ctrl V"]),
+            short("Copy the path as text", ["Ctrl Shift C"]),
+            short("Rename", ["F2"]),
+            short("Duplicate", ["Ctrl Shift D"]),
+            short("New folder", ["Ctrl Shift N"]),
+            short("Preview the selected file", ["Space"]),
+            short("Move to the trash", ["Delete"]),
+            short("Delete permanently (asks first)", ["Shift Delete"]),
+            short("Undo / redo", ["Ctrl Z", "Ctrl Shift Z"]),
+            short("Pin or unpin the folder", ["Ctrl P"]),
+            Short { text: "Everything else", ways: [["~${w.tr("right-click")}"], ["Alt", "⏎"]] },
+            short("Stop the work under way", ["Escape"]),
+            short("Clear what waits behind it", ["Shift Escape"]),
+        ] },
+        Group { title: "View", shorts: [
+            short("Columns, list or grid", ["Ctrl 1", "Ctrl 2", "Ctrl 3"]),
+            short("Bigger, smaller or normal tiles and rows", ["Ctrl =", "Ctrl -", "Ctrl 0"]),
+            short("Next or previous sort order", ["Ctrl S", "Ctrl Shift S"]),
+            short("Folders first", ["Ctrl Alt S"]),
+            short("Show hidden files", ["Ctrl H"]),
+            short("Reload", ["F5"]),
+        ] },
+        Group { title: "Window", shorts: [
+            short("New window", ["Ctrl N"]),
+            short("Split into two panes", ["Ctrl Alt N"]),
+            short("Close the right pane", ["Ctrl W"]),
+            short("Unpin from the sidebar", ["Delete"]),
+            short("Show these shortcuts", ["?"]),
+        ] },
+    ]
+}
+/// Spreads the groups over columns that are about equally long, each in the order of the groups.
+priv fn spread(all: [Group], n: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let long: Vec<u64> = []
+    for _ in 0..n { out.push([]); long.push(0) }
+    let order: Vec<u64> = []
+    for i in 0..all.len() { order.push(i) }
+    if n > 1 { std.slice.sort_by(mut order.view_of_mut(), { a, b => let by = all[b].shorts.len().cmp(all[a].shorts.len()); if by == .Equal { a.cmp(b) } else { by } }) }
+    for g in order {
+        let least: u64 = 0
+        for i in 1..n { if long[i] < long[least] { least = i } }
+        let c = out[least].clone()
+        let at: u64 = 0
+        while at < c.len() && c[at] < g { at += 1 }
+        let new: Vec<u64> = []
+        for i in 0..at { new.push(c[i]) }
+        new.push(g)
+        for i in at..c.len() { new.push(c[i]) }
+        out[least] = new
+        long[least] += all[g].shorts.len() + 2
+    }
+    if n > 1 { std.slice.sort_by(mut out.view_of_mut(), { a, b => (if a.is_empty() { 99 } else { a[0] }).cmp(if b.is_empty() { 99 } else { b[0] }) }) }
+    out
+}
+
+priv fn key_width(mut k: folio.kit.Kit, key: str) -> f64 needs { folio.sys.Sys } {
+    let st = k.style(12.0, 0)
+    if key.starts_with("~") { k.ink.width(key[1..].clone(), st).ceil() } else { std.num.max(k.at(24.0), k.ink.width(std.text.replace(key, "_", " "), st).ceil() + k.at(14.0)) }
+}
+priv fn ways_width(mut k: folio.kit.Kit, ways: [Vec<str>]) -> f64 needs { folio.sys.Sys } {
+    let w = 0.0
+    let slash = k.ink.width("/", k.style(12.0, 0)).ceil()
+    for i in 0..ways.len() {
+        if i > 0 { w += 6.0 + slash + 4.0 }
+        for n in 0..ways[i].len() { if n > 0 { w += 4.0 }; w += key_width(mut k, ways[i][n]) }
+    }
+    w
+}
+
+priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, whole: folio.scene.Box) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let scale = s.scale
+    let all = groups(k.words)
+    let gap = k.at(40.0)
+    let room = std.num.max(whole.w - 96.0, 0.0)
+    let n = std.num.clamp(((room + gap) / (k.at(520.0) + gap)).floor().to_i64(), 1, 3).to_u64()
+    let columns = spread(all, n)
+    let st = k.style(13.0, t.ink)
+    let small = k.style(11.0, t.second)
+    let row = k.at(25.0)
+    let line = k.ink.line_height(small.size)
+    let head = k.ink.line_height(k.style(16.0, 0).size)
+    // Each column is as wide as it has to be, if there is room.
+    let wides: Vec<f64> = []
+    let tall: f64 = 0.0
+    let sum = (n - 1).to_f64() * gap
+    for c in columns {
+        let w: f64 = 0.0
+        let h: f64 = 0.0
+        for g in c {
+            if h > 0.0 { h += 14.0 }
+            h += line + 4.0 + all[g].shorts.len().to_f64() * (row + 2.0)
+            for e in all[g].shorts { w = std.num.max(w, k.ink.width(k.tr(e.text), st).ceil() + 16.0 + ways_width(mut k, e.ways)) }
+        }
+        wides.push(w)
+        sum += w
+        tall = std.num.max(tall, h)
+    }
+    if sum > room { let each = (room - (n - 1).to_f64() * gap) / n.to_f64(); for i in 0..wides.len() { wides[i] = each }; sum = room }
+    let content = head + 16.0 + tall
+    let w = std.num.min(whole.w - 48.0, sum + 48.0)
+    let h = std.num.min(whole.h - 48.0, content.ceil() + 48.0)
+    let b = card(mut s.layers[first + CARD], mut k, whole, w, h, folio.theme.over(t.ground, t.ink, 0.16), scale)
+    p.help_view = h - 48.0
+    p.help_scroll.fit(content, h - 48.0)
+
+    let l = first + INNER
+    s.layers[l].begin(scale)
+    s.layers[l].ground = 0
+    s.layers[l].box = s.layers[l].area(folio.scene.box(b.x + 12.0, b.y + 24.0, b.w - 24.0, b.h - 48.0))
+    let area = folio.scene.box(0.0, 0.0, b.w - 24.0, content)
+    let inner = b.w - 48.0
+    let closes = k.tr("Escape closes")
+    let cw = k.ink.width(closes, k.style(12.0, 0)).ceil()
+    let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(12.0, 0.0, inner - cw - 16.0, head), area), k.tr("Keyboard shortcuts"), k.bold(16.0, t.bright), k.near())
+    let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(12.0 + inner - cw, 0.0, cw, head), area), closes, k.style(12.0, t.second), k.near())
+    let x = 12.0
+    for c in 0..columns.len() {
+        let y = head + 16.0
+        for g in columns[c] {
+            if y > head + 16.0 { y += 14.0 }
+            s.layers[l].part()
+            let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(x, y, wides[c], line), area), std.text.upper(k.tr(all[g].title)), folio.ink.Style { size: small.size, color: t.second, spacing: 1.3 }, k.near())
+            y += line + 4.0
+            for e in all[g].shorts {
+                let keys = ways_width(mut k, e.ways)
+                let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(x, y, wides[c] - keys - 16.0, row), area), k.tr(e.text), st, k.near())
+                let kx = x + wides[c] - keys
+                let kh = k.at(22.0)
+                let ky = y + ((row - kh) / 2.0).floor()
+                for i in 0..e.ways.len() {
+                    if i > 0 { kx += 6.0; let sw = k.ink.width("/", k.style(12.0, 0)).ceil(); let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(kx, y, sw, row), area), "/", k.style(12.0, t.second), .Center); kx += sw + 4.0 }
+                    for m in 0..e.ways[i].len() {
+                        if m > 0 { kx += 4.0 }
+                        let key = e.ways[i][m].clone()
+                        let kw = key_width(mut k, key)
+                        let own = k.side(folio.scene.box(kx, ky, kw, kh), area)
+                        if key.starts_with("~") { let _ = k.ink.label(mut s.layers[l], own, key[1..].clone(), k.style(12.0, t.second), .Center) }
+                        else {
+                            s.layers[l].round(mut k.ink.masks, s.layers[l].area(own), k.corner(4.0) * scale, folio.theme.fade(t.ink, 0.06), s.layers[l].hair(), folio.theme.over(t.ground, t.ink, 0.22))
+                            let _ = k.ink.label(mut s.layers[l], own, std.text.replace(key, "_", " "), k.style(12.0, t.accent), .Center)
+                        }
+                        kx += kw
+                    }
+                }
+                y += row + 2.0
+            }
+        }
+        x += wides[c] + gap
+    }
+    s.layers[l].end()
+}
+
+test "groups are spread over columns as evenly as they can be" {
+    let all = groups(folio.words.Words.english())
+    assert spread(all, 1) == [[0, 1, 2, 3, 4]]
+    let two = spread(all, 2)
+    assert two.len() == 2 && two[0][0] == 0
+    let seen: u64 = 0
+    for c in two { for g in c { seen += 1 << g }; for i in 1..c.len() { assert c[i - 1] < c[i] } }
+    assert seen == 31
+}
+
+test "lines in a menu only stand between entries, and the arrows pass over them" {
+    let l = Level { entries: tidy([line(), entry("a", "", .Nothing), line(), line(), Entry { text: "b", off: true }, entry("c", "", .Nothing), line()]), box: folio.scene.box(0.0, 0.0, 1.0, 1.0) }
+    assert l.entries.len() == 4 && l.entries[1].line
+    l.step(1)
+    assert l.current == 0
+    l.step(1)
+    assert l.current == 3
+    l.step(1)
+    assert l.current == 0
+}

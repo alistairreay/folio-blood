@@ -1,0 +1,224 @@
+/// Files that were used lately, in Folio's own copy of the desktop's list. It begins as what the
+/// desktop knew, whose own file is only ever read.
+namespace folio.recent
+
+priv const KEPT: u64 = 2000
+priv const SHOWN: u64 = 200
+
+/// `at` is in milliseconds since 1970, or `NEVER`.
+struct Mark { path: str, at: i64 }
+priv const NEVER: i64 = -0x7fff_ffff_ffff_ffff
+
+struct Book { marks: Vec<Mark> = [], generation: i64 = 0, found: bool = false }
+
+/// Where Folio's list is, and the desktop's. `data` is where programs keep their data.
+pub fn file(data: str) -> str { "$data/folio/recently-used.xbel" }
+priv fn desktop(data: str) -> str { "$data/recently-used.xbel" }
+
+// ---- the time as text
+
+pub fn from_iso(text: str) -> Option<i64> {
+    let s = text.clone()
+    if s.len() < 19 || s.byte(4) != '-' || s.byte(7) != '-' || s.byte(10) != 'T' || s.byte(13) != ':' || s.byte(16) != ':' { return .None }
+    let part: Vec<i64> = []
+    let at: [u64; 6] = [0, 5, 8, 11, 14, 17]
+    for i in 0..6u64 { part.push(folio.text.number(s[at[i]..at[i] + (if i == 0 { 4 } else { 2 })].clone()) ?? -1) }
+    for v in part { if v < 0 { return .None } }
+    if part[1] < 1 || part[1] > 12 || part[2] < 1 || part[2] > 31 { return .None }
+    let ms: i64 = 0
+    let i: u64 = 19
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let unit: i64 = 100
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { ms += (s.byte(i) - '0').to_i64() * unit; unit /= 10; i += 1 }
+    }
+    // Another time zone, as "+02:00".
+    let away: i64 = 0
+    if i + 6 <= s.len() && (s.byte(i) == '+' || s.byte(i) == '-') {
+        away = (folio.text.number(s[i + 1..i + 3].clone()) ?? 0) * 60 + (folio.text.number(s[i + 4..i + 6].clone()) ?? 0)
+        if s.byte(i) == '-' { away = 0 - away }
+    }
+    let y = part[0] - (if part[1] <= 2 { 1 } else { 0 })
+    let era = y.div_floor(400)
+    let of_era = y - era * 400
+    let of_year = (153 * ((part[1] + 9) % 12) + 2) / 5 + part[2] - 1
+    let days = era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+    .Some((((days * 24 + part[3]) * 60 + part[4] - away) * 60 + part[5]) * 1000 + ms)
+}
+priv fn two(v: i64) -> str { if v < 10 { "0$v" } else { "$v" } }
+pub fn to_iso(at: i64) -> str {
+    let day = at.div_floor(86400000)
+    let of_day = at.rem_floor(86400000)
+    let z = day + 719468
+    let era = z.div_floor(146097)
+    let of_era = z - era * 146097
+    let year = (of_era - of_era / 1460 + of_era / 36524 - of_era / 146096) / 365
+    let of_year = of_era - (365 * year + year / 4 - year / 100)
+    let m = (5 * of_year + 2) / 153
+    let d = of_year - (153 * m + 2) / 5 + 1
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let y = year + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let ms = of_day % 1000
+    "$y-${two(month)}-${two(d)}T${two(of_day / 3600000)}:${two(of_day / 60000 % 60)}:${two(of_day / 1000 % 60)}.${if ms < 100 { "0" } else { "" }}${two(ms)}Z"
+}
+
+// ---- the file
+
+priv fn plain(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let s = text.clone()
+    for (from, to) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&#x27;", "'"), ("&amp;", "&")] { s = std.text.replace(s, from, to) }
+    s
+}
+priv fn safe(text: str) -> str { std.text.replace(std.text.replace(std.text.replace(std.text.replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;"), "\"", "&quot;") }
+priv fn attribute(tag: str, name: str) -> str {
+    for q in ["\"", "'"] {
+        let at = folio.text.first(tag, " $name=$q") ?? continue
+        return plain(folio.text.before(tag[at + name.len() + 3..].clone(), q))
+    }
+    ""
+}
+
+/// The path of an address on this machine, or "" for others and for what can't be shown.
+priv fn local(address: str) -> str {
+    let path = folio.text.path_of(address)
+    if !path.starts_with("/") || path.contains("\0") || path.contains("\u{fffd}") { "" } else { path }
+}
+
+priv fn parse(text: str) -> Book {
+    let b = Book { found: true }
+    let at: u64 = 0
+    while folio.text.first(text[at..].clone(), "<") is .Some(n) {
+        let from = at + n + 1
+        let rest = text[from..std.num.min(from + 8192, text.len())].clone()
+        let tag = folio.text.before(rest, ">")
+        // Line breaks between attributes count as spaces do.
+        let flat = std.text.replace(std.text.replace(tag, "\n", " "), "\t", " ")
+        at = from + tag.len()
+        if flat.starts_with("xbel ") { b.generation = folio.text.number(attribute(flat, "generation")) ?? 0 }
+        if !flat.starts_with("bookmark ") { continue }
+        let path = local(attribute(flat, "href"))
+        if path.is_empty() { continue }
+        let visited = from_iso(attribute(flat, "visited")) ?? NEVER
+        let modified = from_iso(attribute(flat, "modified")) ?? NEVER
+        b.marks.push(Mark { path, at: std.num.max(visited, modified) })
+    }
+    b
+}
+priv fn load(path: str) -> Book needs { folio.sys.Sys } {
+    if !folio.sys.exists(path) { return Book {} }
+    let b = parse(std.text.from_utf8_lossy(folio.sys.read_file(path, 33554432).view_of()))
+    b.in_order()
+    b
+}
+/// The latest first, and each only once.
+priv fn Book.in_order(mut b: Book) {
+    std.slice.sort_by(mut b.marks.view_of_mut(), { x, y => y.at.cmp(x.at) })
+    let seen: Set<str> = Set.new()
+    let keep: Vec<Mark> = []
+    for m in b.marks { if keep.len() < KEPT && seen.insert(m.path.clone()) { keep.push(m.clone()) } }
+    b.marks = keep
+}
+priv fn save(path: str, b: Book) -> bool needs { folio.sys.Sys } {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xbel version=\"1.0\"${if b.generation > 0 { " generation=\"${b.generation}\"" } else { "" }}>\n"
+    for m in b.marks {
+        out.push("    <bookmark href=\"${safe(folio.text.file_uri(m.path))}\"")
+        if m.at != NEVER { let t = to_iso(m.at); out.push(" modified=\"$t\" visited=\"$t\"") }
+        out.push("/>\n")
+    }
+    out.push("</xbel>\n")
+    folio.sys.replace_file(path, out) >= 0
+}
+
+/// Has the list to itself while `run` does.
+priv fn locked(data: str, run: () -> bool) -> bool needs { folio.sys.Sys } {
+    let _ = folio.sys.make_dirs("$data/folio")
+    let fd = folio.sys.lock("${file(data)}.lock")
+    let done = run()
+    folio.sys.unlock(fd)
+    done
+}
+
+// ---- what is done with it
+
+/// Whether the list was cleared since is told by this number.
+pub fn generation(data: str) -> i64 needs { folio.sys.Sys } {
+    let head = std.text.from_utf8_lossy(folio.sys.read_file(file(data), 512).view_of())
+    folio.text.number(folio.text.before(folio.text.after(head, " generation=\""), "\"")) ?? 0
+}
+
+/// Takes over the desktop's list, the first time, and reads Folio's.
+priv fn begin(data: str) -> Book needs { folio.sys.Sys } {
+    let own = load(file(data))
+    if own.found { return own }
+    let old = load(desktop(data))
+    // Where nothing can be written, the desktop's list is still shown.
+    let _ = locked(data) { => if folio.sys.exists(file(data)) { true } else { save(file(data), old) } }
+    old
+}
+
+/// The files that are still there, the latest first.
+pub fn list(data: str, hidden: bool, stopped: () -> bool) -> Vec<str> needs { folio.sys.Sys } {
+    let out: Vec<str> = []
+    for m in begin(data).marks {
+        // Each look can wait for a slow drive.
+        if out.len() == SHOWN || stopped() { break }
+        if !hidden && folio.text.name_of(m.path).starts_with(".") || folio.sys.stat(m.path).is_none() { continue }
+        out.push(m.path.clone())
+    }
+    out
+}
+
+/// A file was opened at `at`. Not if the list was cleared since.
+pub fn record(data: str, path: str, at: i64, generation: i64) -> bool needs { folio.sys.Sys } {
+    let s = folio.sys.stat(path) ?? return false
+    if !s.is_file() { return false }
+    let target = folio.text.clean(path)
+    let _ = begin(data)
+    locked(data) { =>
+        let b = load(file(data))
+        if b.generation != generation { return false }
+        let keep: Vec<Mark> = [Mark { path: target.clone(), at }]
+        for m in b.marks { if m.path != target { keep.push(m.clone()) } }
+        b.marks = keep
+        b.in_order()
+        save(file(data), b)
+    }
+}
+
+/// Forgets everything. An empty list stays, so that the desktop's isn't taken over again.
+pub fn clear(data: str) -> bool needs { folio.sys.Sys } {
+    locked(data) { => save(file(data), Book { generation: generation(data) + 1 }) }
+}
+
+test "times are read and written as the desktop does" {
+    assert from_iso("1970-01-01T00:00:00Z") == .Some(0)
+    assert from_iso("2024-02-29T12:34:56.789Z") == .Some(1709210096789)
+    assert from_iso("2024-02-29T14:34:56.789123+02:00") == .Some(1709210096789)
+    assert from_iso("yesterday") == .None
+    for t in [0i64, 1709210096789, 951782400000, 4102444799999, -1] { assert from_iso(to_iso(t)) == .Some(t) }
+    assert to_iso(1709210096009) == "2024-02-29T12:34:56.009Z"
+}
+
+priv fn told(data: str, hidden: bool) -> str needs { folio.sys.Sys } { std.text.join(list(data, hidden, { => false }).map { p => folio.text.name_of(p) }, "|") }
+test "files used lately are taken over once, kept in order, and forgotten when cleared" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let at = "/tmp/folio-recent-${folio.sys.Sys.getpid()}"
+        let data = "$at/data"
+        let _ = folio.sys.make_dirs(data)
+        for name in ["one", "två & \"tre\"", ".hidden"] { let _ = folio.sys.replace_file("$at/$name", "x") }
+        let theirs = "<?xml version=\"1.0\"?>\n<xbel version=\"1.0\">\n <bookmark href=\"file://$at/one\" added=\"2020-01-01T00:00:00Z\" modified=\"2020-01-01T00:00:00Z\"\n  visited=\"2021-01-01T00:00:00Z\"><info/></bookmark>\n <bookmark href=\"file://$at/tv%C3%A5%20&amp;%20%22tre%22\" modified=\"2022-01-01T00:00:00Z\" visited=\"2020-01-01T00:00:00Z\"/>\n <bookmark href=\"file://$at/gone\" modified=\"2023-01-01T00:00:00Z\"/>\n <bookmark href=\"https://example.org/x\" modified=\"2023-01-01T00:00:00Z\"/>\n <bookmark href=\"file://$at/.hidden\" modified=\"2019-01-01T00:00:00Z\"/>\n</xbel>\n"
+        let _ = folio.sys.replace_file(desktop(data), theirs)
+        assert told(data, false) == "två & \"tre\"|one" && told(data, true) == "två & \"tre\"|one|.hidden"
+        // What is gone now may come back with its drive.
+        assert folio.sys.read_text(file(data)).contains("/gone\"")
+        let g = generation(data)
+        assert g == 0 && record(data, "$at/one", 1700000000000, g) && told(data, false) == "one|två & \"tre\""
+        assert !record(data, at, 1700000000000, g) && !record(data, "$at/nothing", 1700000000000, g)
+        assert clear(data) && told(data, true) == "" && generation(data) == 1
+        // Opened before it was cleared, but told only now.
+        assert !record(data, "$at/one", 1700000000000, g) && told(data, true) == ""
+        assert record(data, "$at/.hidden", 1700000000000, 1) && told(data, true) == ".hidden"
+        assert folio.sys.read_text(desktop(data)) == theirs
+    }
+}
