@@ -165,7 +165,7 @@ pub shareable extern service Sys {
     @indirect priv fn open_c(fp: u64, @ptr path: [u8]) -> std.ffi.CSize
     @indirect priv fn new_library_c(fp: u64, @ptr mut out: [u64]) -> i32
     @indirect priv fn new_face_c(fp: u64, lib: std.ffi.CSize, @ptr path: [u8], index: std.ffi.CLong, @ptr mut out: [u64]) -> i32
-    @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize, f: std.ffi.CSize, g: std.ffi.CSize) -> std.ffi.CSize
+    @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize, f: std.ffi.CSize, g: std.ffi.CSize, h: std.ffi.CSize) -> std.ffi.CSize
     priv fn read_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "read"
     priv fn write_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "write"
     priv fn fadvise_c(fd: i32, from: i64, n: i64, advice: i32) -> i32 = "posix_fadvise64"
@@ -208,8 +208,8 @@ pub fn Sys.library(name: str) -> u64 needs { Sys } { Sys.dlopen_c("$name\0", 2).
 pub fn Sys.library_shared(name: str) -> u64 needs { Sys } { Sys.dlopen_c("$name\0", 0x102).to_u64() }
 pub fn Sys.function(lib: u64, name: str) -> u64 needs { Sys } { Sys.dlsym_c(size(lib), "$name\0").to_u64() }
 /// Calls a C function that takes and answers numbers and pointers.
-pub fn Sys.call(fp: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0) -> u64 needs { Sys } {
-    Sys.call_c(fp, size(a), size(b), size(c), size(d), size(e), size(f), size(g)).to_u64()
+pub fn Sys.call(fp: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0, h: u64 = 0) -> u64 needs { Sys } {
+    Sys.call_c(fp, size(a), size(b), size(c), size(d), size(e), size(f), size(g), size(h)).to_u64()
 }
 
 pub fn Sys.with_text(fp: u64, buffer: u64, text: [u8], n: u64, from: u64, len: u64) -> u64 needs { Sys } { Sys.with_text_c(fp, size(buffer), text, n.to_i32(), from.to_u32(), len.to_i32()).to_u64() }
