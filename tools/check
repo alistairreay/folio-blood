@@ -139,6 +139,13 @@ def names_and_undo(s):
     s.until(lambda: names(work) == ["b.txt", "c.txt", "made", "sub", "sub/a.txt"], "the file has another name")
     s.do("wait", 400, "key", "Ctrl+Shift+d")
     s.until(lambda: "c (copy).txt" in names(work), "it is duplicated")
+    # The menu of a field: Cut, then Paste twice, from the keyboard.
+    s.do("wait", 400, "key", "Home", "key", "F2", "wait", 150, "key", "Ctrl+a", "type", "ab", "key", "Ctrl+a", "wait", 50)
+    s.do("key", "Menu", "wait", 100, "key", "Down", "key", "Down", "key", "Return", "wait", 100)
+    for _ in range(2):
+        s.do("key", "Menu", "wait", 100, "key", "Down", "key", "Down", "key", "Return", "wait", 100)
+    s.do("key", "Return")
+    s.until(lambda: "abab" in names(work), "a name is cut and pasted by the field's menu")
 
 
 @scene

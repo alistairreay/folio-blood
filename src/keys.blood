@@ -28,6 +28,8 @@ pub const XF_FORWARD: u32 = 0x1008ff27
 pub const XF_REFRESH: u32 = 0x1008ff29
 
 /// Shift, Control and the like, which mean nothing by themselves, and keys without a name.
+/// The key for the menu of what the keyboard is on, or Shift and F10.
+pub fn is_menu(s: folio.keyboard.Stroke) -> bool { !s.ctrl && !s.other && !s.logo && (s.sym == MENU || s.sym == F10 && s.shift) }
 pub fn is_modifier(sym: u32) -> bool { sym == 0 || sym >= 0xffe1 && sym <= 0xffee || sym >= 0xfe01 && sym <= 0xfe13 || sym == 0xff7f || sym == 0xff14 || sym == 0xff7e }
 
 /// The same key on the number pad, and letters without Shift or Caps Lock.

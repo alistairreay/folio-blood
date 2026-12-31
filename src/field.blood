@@ -23,6 +23,10 @@ pub fn Field.with(text: str) -> Field { Field { text: text.clone(), at: text.len
 @derive(Copy, Eq)
 pub enum Did { Nothing, Moved, Changed }
 
+/// What the menu of a field offers.
+@derive(Copy, Eq)
+pub enum Edit { Undo, Redo, Cut, Copy, Paste, Delete, All }
+
 priv fn prev(s: str, at: u64) -> u64 { let i = at; while i > 0 { i -= 1; if s.byte(i) & 0xc0 != 0x80 { break } }; i }
 priv fn next(s: str, at: u64) -> u64 { let i = at; while i < s.len() { i += 1; if i == s.len() || s.byte(i) & 0xc0 != 0x80 { break } }; i }
 priv fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b >= 128 }
@@ -99,9 +103,9 @@ pub fn Field.key(mut f: Field, k: folio.keyboard.Stroke) -> Did {
     if sym == folio.keys.BACKSPACE { let s = f.text.clone(); return if a != b { f.cut(a, b) } else { f.cut(if k.ctrl { word_back(s, a) } else { prev(s, a) }, a) } }
     if sym == folio.keys.DELETE && !k.shift { let s = f.text.clone(); return if a != b { f.cut(a, b) } else { f.cut(a, if k.ctrl { word_on(s, a) } else { next(s, a) }) } }
     if k.ctrl && !k.other {
-        if sym == 'a' { f.select_all(); return .Moved }
-        if sym == 'z' && !k.shift { return step(mut f.before, mut f.after, mut f.text, mut f.at, mut f.mark) }
-        if sym == 'y' || sym == 'z' { return step(mut f.after, mut f.before, mut f.text, mut f.at, mut f.mark) }
+        if sym == 'a' { return f.edit(.All) }
+        if sym == 'z' && !k.shift { return f.edit(.Undo) }
+        if sym == 'y' || sym == 'z' { return f.edit(.Redo) }
         if sym == 'u' { return f.cut(0, a) }
         return .Nothing
     }
@@ -116,6 +120,29 @@ priv fn step(mut from: Vec<(str, u64)>, mut to: Vec<(str, u64)>, mut text: str, 
     at = place
     mark = place
     .Changed
+}
+
+/// Whether a line of its menu would do anything. `pastes` when there is text to be pasted.
+pub fn Field.can(f: Field, e: Edit, pastes: bool) -> bool {
+    match e {
+        .Undo => !f.before.is_empty(),
+        .Redo => !f.after.is_empty(),
+        .Cut | .Copy => !f.chosen().is_empty(),
+        .Paste => pastes,
+        .Delete => f.at != f.mark,
+        .All => !f.text.is_empty(),
+    }
+}
+/// Does one of them. What it takes from the clipboard or puts there is up to who has that.
+pub fn Field.edit(mut f: Field, e: Edit) -> Did {
+    let (a, b) = f.selected()
+    match e {
+        .Undo => step(mut f.before, mut f.after, mut f.text, mut f.at, mut f.mark),
+        .Redo => step(mut f.after, mut f.before, mut f.text, mut f.at, mut f.mark),
+        .Cut | .Delete => f.cut(a, b),
+        .All => { f.select_all(); .Moved },
+        .Copy | .Paste => .Nothing,
+    }
 }
 
 /// What is seen: the text, dots for a secret one, and what is pending at the cursor.
@@ -193,6 +220,26 @@ pub fn Field.draw(mut f: Field, mut k: folio.kit.Kit, mut l: folio.scene.Layer, 
 
 priv fn press(sym: u32, shift: bool = false, ctrl: bool = false) -> folio.keyboard.Stroke {
     folio.keyboard.Stroke { sym, text: if sym < 256 && !ctrl { sym } else { 0 }, shift, ctrl, other: false, logo: false, repeats: true }
+}
+priv fn offers(f: Field) -> str {
+    let out = ""
+    for e in [Edit.Undo, Edit.Redo, Edit.Cut, Edit.Copy, Edit.Paste, Edit.Delete, Edit.All] { out.push(if f.can(e, false) { "x" } else { "-" }) }
+    out
+}
+test "the menu of a field offers only what would do something" {
+    let f = Field.with("one two")
+    assert offers(f) == "------x" && f.can(.Paste, true)
+    assert f.edit(.All) == .Moved && f.chosen() == "one two" && offers(f) == "--xx-xx"
+    f.select(3, 7)
+    assert f.edit(.Delete) == .Changed && f.text == "one" && offers(f) == "x-----x"
+    assert f.edit(.Undo) == .Changed && f.text == "one two" && offers(f) == "-x----x"
+    assert f.edit(.Redo) == .Changed && f.text == "one"
+    // A password is neither shown nor copied.
+    f.secret = true
+    let _ = f.edit(.All)
+    assert offers(f) == "x----xx"
+    f.put("")
+    assert offers(f) == "-------"
 }
 test "a field is edited with the usual keys" {
     let f = Field.with("one two.txt")

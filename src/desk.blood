@@ -38,6 +38,8 @@ pub enum Deed {
     Menu { path: str, folder: str, x: f64, y: f64, shift: bool },
     /// The menu for a row of the sidebar, by its number.
     SideMenu { row: u64, x: f64, y: f64, shift: bool },
+    /// The menu of the field that is written into.
+    EditMenu { x: f64, y: f64 },
     SortMenu { x: f64, y: f64 }, FilterMenu { x: f64, y: f64 },
     /// The programs that open the selected file.
     ProgramsMenu,
