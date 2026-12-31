@@ -142,12 +142,10 @@ struct Opening {
 fn App.open_as(mut a: App, move o: Opening) -> bool needs { folio.sys.Sys } {
     a.numbers += 1
     let Opening { path, within, token, parent, ask } = move o
-    // A dialog has the size it has elsewhere, however large text is.
     let dialog = ask.number != 0
-    let text = if dialog { 1.0 } else { a.kit.theme.text }
     let wish = folio.wayland.Wish {
         number: a.numbers, title: if ask.request.title.is_empty() { "Files" } else { ask.request.title.clone() }, app: if dialog { "folio-chooser" } else { "folio" },
-        least: ((720.0 * text).to_i32(), (460.0 * text).to_i32()), token, parent,
+        least: (720, 460), token, parent,
     }
     let .Some(window) = folio.wayland.Window.open(a.session, wish) else { return false }
     let front = folio.front.Front.new(mut a.desk)
@@ -167,8 +165,9 @@ fn App.show_in(mut a: App, mut f: folio.front.Front, path: str, within: bool) ne
     let there = view || folio.sys.exists(if within { folio.text.parent_of(path) } else { path.clone() })
     if !there || view || !within && folio.sys.is_dir(path) {
         let to = if there { path.clone() } else { a.desk.home.clone() }
-        f.halves[0].pane.begin_at(to)
         f.halves[0].pane.navigate(mut a.desk, to)
+        // What a plugin lists isn't known before it has been asked.
+        if f.halves[0].pane.path().is_empty() { f.halves[0].pane.navigate(mut a.desk, a.desk.home.clone()) }
         return
     }
     if folio.text.name_of(path).starts_with(".") { f.halves[0].pane.set_hidden(mut a.desk, true) }
@@ -228,8 +227,9 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
 /// Whether a window is about to draw.
 pub fn Win.draws(w: Win) -> bool { w.shown && w.dirty && w.window.room() }
 
-priv fn Win.show(mut w: Win, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
-    w.window.present(w.front.scene, mut ink, mut gpu, w.wide, w.high, w.dirty)
+priv fn Win.show(mut w: Win, round: bool, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+    w.window.round = round
+    w.window.present(mut w.front.scene, mut ink, mut gpu, w.wide, w.high, w.dirty)
     if w.window.is_late(gpu) { w.dirty = true }
 }
 
@@ -243,7 +243,7 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     // What the pointer or files are held over may have moved, or be something else.
     if folio.hand.look_again(mut a.wins[i].front, a.wins[i].hand) { a.wins[i].dirty = true }
     if a.drag.window == a.wins[i].id { a.aim(i) }
-    a.wins[i].show(mut a.kit.ink, mut a.gpu)
+    a.wins[i].show(a.kit.theme.radius > 0.0, mut a.kit.ink, mut a.gpu)
     let typing: Option<(i32, i32, i32, i32)> = if a.wins[i].front.caret() is .Some(b) { .Some((b.x.to_i32(), b.y.to_i32(), b.w.to_i32(), b.h.to_i32())) } else { .None }
     if typing != a.wins[i].typing || typing.is_some() && !a.wins[i].window.takes_input() {
         a.wins[i].window.take_input(typing.is_some(), typing ?? (0, 0, 0, 0))
@@ -317,7 +317,8 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
         },
         .Button { button, down, x, y } => {
-            if button != folio.wayland.LEFT && button != folio.wayland.RIGHT { return true }
+            // Other buttons only close a menu, by a press beside it.
+            if button != folio.wayland.LEFT && !(down && a.wins[i].front.top_aside(x, y)) { return true }
             if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
             a.wins[i].front.top_release(x, y)
         },
@@ -369,7 +370,7 @@ priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { f
 priv fn App.button(mut a: App, i: u64, button: u32, down: bool, x: f64, y: f64) needs { folio.sys.Sys } {
     match button {
         folio.wayland.LEFT => if down { folio.hand.press(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y) } else { folio.hand.release(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk) },
-        folio.wayland.RIGHT => if down { folio.hand.menu(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y) },
+        folio.wayland.RIGHT => folio.hand.right(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, down),
         folio.wayland.BACK => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, true) },
         folio.wayland.FORWARD => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, false) },
         _ => {},

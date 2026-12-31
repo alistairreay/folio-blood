@@ -29,8 +29,8 @@ pub enum Ask {
     /// What a preview shows of a file, and what a type is called in a language.
     Look(folio.preview.Look),
     Title(str, str),
-    /// A picture for `size` pixels on its longest side.
-    Still { path: str, mime: str, size: u64 },
+    /// A picture `scale` times as large as it is, but no larger than `wide` by `high` pixels.
+    Still { path: str, mime: str, wide: f64, high: f64, scale: f64 },
     Page(folio.pages.Ask),
 }
 /// `size` is the thumbnail's in the cache, `most` how many pixels are shown. A `sharp` one is as large
@@ -240,10 +240,10 @@ priv fn work(move w: Worker) needs { folio.sys.Sys } {
         match move next {
             .Some(task) => {
                 let Task { ticket, ask, job } = move task
-                if lane == PICTURES && ask is .Still { path, mime, size } {
+                if lane == PICTURES && ask is .Still { path, mime, wide, high, scale } {
                     if thumbs is .Some(t) {
-                        let (picture, wide, high) = t.still(path, mime, size, job, { move first, wide, high => w.post(ticket, .Still(move first, wide, high), false) })
-                        w.post(ticket, .Still(move picture, wide, high), true)
+                        let (picture, own_w, own_h) = t.still(path, mime, wide, high, scale, job, { move first, own_w, own_h => w.post(ticket, .Still(move first, own_w, own_h), false) })
+                        w.post(ticket, .Still(move picture, own_w, own_h), true)
                     }
                 } else if lane == PICTURES && ask is .Picture(p) {
                     if std.mem.replace(mut thumbs, .None) is .Some(found) {

@@ -1,0 +1,273 @@
+/// A list on surfaces of its own, for as long as it is scrolled and nothing lies on it.
+///
+/// When the software draws, scrolling would mean to move every pixel of the list for each frame, and
+/// the compositor would have to read them all again. Instead each block of its rows gets a surface
+/// with a buffer that holds all of the block. A frame of scrolling then only says where these
+/// surfaces are, and which part of their buffers lies within the list; the compositor has the
+/// pixels. All of that takes effect together with the window's own surface.
+///
+/// It takes a compositor with sub-surfaces and viewports, and a whole scale: a surface can only lie
+/// at whole units, and would be blurred between two pixels otherwise. Without that, rows are moved
+/// within the window's buffer.
+namespace folio.wayland
+
+/// Stands for the window's buffer in `next` when only these surfaces differ in the next frame.
+priv const NOTHING: u32 = 1
+
+/// Where a surface is in the window, and from which row of its buffer on, all in pixels.
+@derive(Copy, Eq)
+struct Put { x: i32 = 0, y: i32 = 0, from: i32 = 0, wide: i32 = 0, high: i32 = 0 }
+/// A surface for some rows, with the buffer that holds them, or for the scroll bar. `made` tells what
+/// is in the buffer but for `todo`, which is still to be painted.
+struct Piece { surface: u32, sub: u32, viewport: u32, buffer: Option<Buffer> = .None, made: u32 = 0, todo: Vec<folio.scene.Area> = [], put: Put = Put {}, on: bool = false, bars: Vec<u32> = [] }
+
+struct Lift {
+    /// The layer with the list's ground, while it is lifted, and where that is.
+    list: Option<u64> = .None,
+    box: folio.scene.Area = folio.scene.NOWHERE,
+    /// It is to go back into the window's buffer.
+    over: bool = false,
+    pieces: Vec<Piece> = [],
+    /// Buffers no piece holds. The compositor may still read them.
+    spare: Vec<Buffer> = [],
+}
+
+/// Which layers showed before some were hidden.
+struct Seen { from: u64 = 0, shown: Vec<bool> = [] }
+fn Seen.show(v: Seen, mut s: folio.scene.Scene) { for i in 0..v.shown.len() { s.layers[v.from + i].shown = v.shown[i] } }
+
+/// Hides the rows of the lifted list and its bar.
+fn Lift.hide(l: Lift, mut s: folio.scene.Scene) -> Seen {
+    let .Some(n) = l.list else { return Seen {} }
+    let v = Seen { from: n + 1 }
+    for i in n + 1..n + 2 + s.layers[n].rows { v.shown.push(s.layers[i].shown); s.layers[i].shown = false }
+    v
+}
+/// A buffer is free again.
+fn Lift.release(mut l: Lift, id: u32) -> bool {
+    for i in 0..l.spare.len() { if l.spare[i].id == id { l.spare[i].busy = false; return true } }
+    for i in 0..l.pieces.len() {
+        let .Some(b) = std.mem.replace(mut l.pieces[i].buffer, .None) else { continue }
+        let b = b
+        let own = b.id == id
+        if own { b.busy = false }
+        l.pieces[i].buffer = .Some(b)
+        if own { return true }
+    }
+    false
+}
+/// What was said last did not take effect, and has to be said again.
+fn Lift.forget(mut l: Lift) { for i in 0..l.pieces.len() { l.pieces[i].put = Put {} } }
+fn Lift.unmap(l: Lift) needs { folio.sys.Sys } {
+    for b in l.spare { folio.sys.Sys.munmap(b.map, (b.w * b.h).to_u64() * 4) }
+    for p in l.pieces { if p.buffer is .Some(b) { folio.sys.Sys.munmap(b.map, (b.w * b.h).to_u64() * 4) } }
+}
+/// A piece gives up its buffer.
+fn Lift.take_back(mut l: Lift, mut p: Piece) {
+    p.made = 0
+    let todo = std.mem.replace(mut p.todo, [])
+    let .Some(b) = std.mem.replace(mut p.buffer, .None) else { return }
+    let b = b
+    if !todo.is_empty() { b.shown = folio.scene.Shown.nothing() }
+    l.spare.push(b)
+}
+/// A buffer of that size for other rows. Free ones of another size go.
+fn Window.take_spare(mut w: Window, wide: i32, high: i32) -> Option<Buffer> needs { folio.sys.Sys, folio.gpu.Gl } {
+    let n: u64 = 0
+    while n < w.lift.spare.len() {
+        if w.lift.spare[n].busy { n += 1; continue }
+        let .Some(b) = w.lift.spare.try_remove(n) else { break }
+        if b.w == wide && b.h == high { return .Some(b) }
+        w.drop(b, .None)
+    }
+    if wide > 0 { w.shared(wide, high) } else { .None }
+}
+
+/// Finds out which list is scrolled, if it can be lifted. `old` is what the window shows.
+fn Window.choose(mut w: Window, s: folio.scene.Scene, old: folio.scene.Shown) {
+    let list = w.lift.list
+    if old.fits(s) { for r in s.rolls(old) { if s.layers[r.base].rows > 0 { list = .Some(r.base) } } }
+    if w.lift.over { list = .None }
+    w.lift.over = false
+    if list is .Some(n) {
+        let same = w.lift.list == list
+        if !w.can_lift(s, n) || same && s.layers[n].box != w.lift.box { list = .None } else { w.lift.box = s.layers[n].box }
+    }
+    w.lift.list = list
+}
+fn Window.can_lift(w: Window, s: folio.scene.Scene, n: u64) -> bool {
+    let one = s.scale.to_i32()
+    let b = s.layers[n].box
+    if w.ids.subcompositor == 0 || w.ids.viewporter == 0 || one.to_f64() != s.scale || !s.layers[n].shown || b.empty() { return false }
+    // The compositor rounds the corners of the window's own surface only.
+    if w.round && b.y1 == s.h && (b.x0 == 0 || b.x1 == s.w) { return false }
+    for i in n + 1..n + 2 + s.layers[n].rows {
+        let own = s.layers[i].box
+        if s.layers[i].shown && (own.x0 % one != 0 || own.x1 % one != 0 || i <= n + s.layers[n].rows && (own.y0 % one != 0 || own.y1 % one != 0)) { return false }
+    }
+    !s.is_covered(n)
+}
+
+/// Brings the lifted list's surfaces up to date, or takes them away. Answers whether anything is new
+/// for the compositor.
+fn Window.carry(mut w: Window, mut s: folio.scene.Scene, ink: folio.ink.Ink) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    let list = if w.hard { Option<u64>.None } else { w.lift.list }
+    let pieces = std.mem.replace(mut w.lift.pieces, [])
+    let new = false
+    if list is .Some(n) {
+        let rows = s.layers[n].rows
+        while pieces.len() <= rows { pieces.push(w.piece()) }
+        for i in 0..rows { new = w.place(mut pieces[i], mut s, n + 1, rows, n + 1 + i, ink) || new }
+        new = w.place(mut pieces[rows], mut s, n + 1 + rows, 1, n + 1 + rows, ink) || new
+    } else {
+        let _ = w.take_spare(0, 0)
+        for i in 0..pieces.len() {
+            new = w.take_away(mut pieces[i]) || new
+            w.lift.take_back(mut pieces[i])
+        }
+    }
+    w.lift.pieces = move pieces
+    new
+}
+/// A surface on the window's, on top of those made before, that takes no part in what is pointed at.
+fn Window.piece(mut w: Window) -> Piece {
+    let surface = w.make(w.ids.compositor, 0, [])
+    let nowhere = w.make(w.ids.compositor, 1, [])
+    w.call(surface, 5, [nowhere])
+    w.call(nowhere, 0, [])
+    let sub = w.make(w.ids.subcompositor, 1, [surface, w.ids.surface])
+    Piece { surface, sub, viewport: w.make(w.ids.viewporter, 1, [surface]) }
+}
+fn Window.take_away(mut w: Window, mut p: Piece) -> bool {
+    if !p.on { return false }
+    // Without that, wlroots 0.17 leaves some of it on the screen.
+    w.call(w.ids.surface, 9, [signed(p.put.x), signed(p.put.y), signed(p.put.wide), signed(p.put.high)])
+    p.on = false
+    p.put = Put {}
+    w.call(p.surface, 1, [0, 0, 0])
+    w.call(p.surface, 6, [])
+    true
+}
+/// Gives back the memory for a list that is not scrolled any more. One that still lies on its own
+/// surfaces has to go back first: then this answers that another frame is needed.
+fn Window.lay_down(mut w: Window) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    w.lift.over = w.lift.list.is_some()
+    let _ = w.take_spare(0, 0)
+    w.lift.over
+}
+
+/// Has a piece show the layer `n`: its rows as far as they lie in the list. Rows that are not in
+/// sight yet are painted a few at a time, so that no frame has much to do.
+fn Window.place(mut w: Window, mut p: Piece, mut s: folio.scene.Scene, first: u64, count: u64, n: u64, ink: folio.ink.Ink) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    if !s.layers[n].shown { return w.take_away(mut p) }
+    let one = s.scale.to_i32()
+    let (box, top, tall) = (s.layers[n].box, s.layers[n].at.y, s.layers[n].tall)
+    // A surface begins and ends at whole units, where there may be a bit of the rows beside its own.
+    let spare = one - 1
+    let y0 = std.num.max(floor(top, one), w.lift.box.y0)
+    let y1 = std.num.min(floor(top + tall + spare, one), w.lift.box.y1)
+    let seen = y1 > y0
+    let gone = if seen { false } else { w.take_away(mut p) }
+    let made = count.to_u32()
+    for i in first..first + count { made = folio.scene.stir(folio.scene.stir(made, s.layers[i].version), if s.layers[i].shown { signed(s.layers[i].at.y - top) } else { 0 }) }
+    let new = false
+    if made != p.made || !p.todo.is_empty() || seen && !p.on {
+        let places: Vec<(folio.scene.Spot, folio.scene.Area)> = []
+        for i in first..first + count { places.push((s.layers[i].at, s.layers[i].box)) }
+        let own = cut_out(mut s, first, count, n, folio.scene.Spot { x: box.wide(), y: tall + 2 * spare }, spare)
+        // The scroll bar is alone, and what lies under it shines through.
+        new = if count == 1 { w.show_bar(mut p, mut own, ink) } else { w.fill(mut p, own, made != p.made, seen, ink) }
+        for i in 0..count {
+            let l = std.mem.replace(mut own.layers[i], folio.scene.Layer {})
+            l.at = places[i].0
+            l.box = places[i].1
+            s.layers[first + i] = move l
+        }
+        p.made = made
+    }
+    if !seen { return gone }
+    p.on = true
+    let put = Put { x: box.x0, y: y0, from: y0 - top + spare, wide: box.wide(), high: y1 - y0 }
+    if put != p.put {
+        p.put = put
+        w.call(p.sub, 1, [signed(put.x / one), signed(put.y / one)])
+        w.call(p.viewport, 1, [0, signed(put.from * 256), signed(put.wide * 256), signed(put.high * 256)])
+        w.call(p.viewport, 2, [signed(put.wide / one), signed(put.high / one)])
+        new = true
+    }
+    if new { w.call(p.surface, 6, []) }
+    new
+}
+/// Paints rows into a piece's buffer: all that is missing if they are `seen`, else some of it.
+/// Answers whether the surface has something new.
+fn Window.fill(mut w: Window, mut p: Piece, own: folio.scene.Scene, other: bool, seen: bool, ink: folio.ink.Ink) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    let fresh = !p.on
+    if p.buffer is .Some(o) {
+        // What the compositor may be reading stays as it is, unless nothing differs in there.
+        if o.w != own.w || o.h != own.h || other && o.busy && !own.changes(o.shown, false).areas.is_empty() { w.lift.take_back(mut p) }
+    }
+    if p.buffer.is_none() { p.buffer = w.take_spare(own.w, own.h); fresh = true }
+    let .Some(b) = std.mem.replace(mut p.buffer, .None) else { w.lift.over = true; return false }
+    let b = b
+    if other { for a in own.changes(b.shown, false).areas { p.todo.push(a) }; own.note(mut b.shown) }
+    let now = if seen { std.mem.replace(mut p.todo, []) } else { some(mut p.todo, own.h / STEPS + 1) }
+    let done = folio.soft.renew(b.map, own, ink, folio.scene.Changes { areas: now.clone() }, mut w.pixels)
+    w.painted += done.0
+    if seen && (fresh || !now.is_empty()) {
+        b.busy = true
+        w.call(p.surface, 1, [b.id, 0, 0])
+        if fresh { now = [own.whole()] }
+        for a in now { w.call(p.surface, 9, [signed(a.x0), signed(a.y0), signed(a.wide()), signed(a.high())]) }
+        p.buffer = .Some(b)
+        return true
+    }
+    p.buffer = .Some(b)
+    false
+}
+/// In how many frames rows are painted ahead. They come into sight after more than that, unless a
+/// list is thrown very fast.
+priv const STEPS: i32 = 6
+/// Takes that many rows of pixels off what is to be painted.
+priv fn some(mut todo: Vec<folio.scene.Area>, rows: i32) -> Vec<folio.scene.Area> {
+    let out: Vec<folio.scene.Area> = []
+    let left = rows
+    while left > 0 {
+        let .Some(a) = todo.try_pop() else { break }
+        let a = a
+        if a.high() > left {
+            let rest = a
+            rest.y0 = a.y0 + left
+            a.y1 = rest.y0
+            todo.push(rest)
+        }
+        left -= a.high()
+        out.push(a)
+    }
+    out
+}
+priv fn floor(v: i32, one: i32) -> i32 { v - (v % one + one) % one }
+
+fn Window.show_bar(mut w: Window, mut p: Piece, mut own: folio.scene.Scene, ink: folio.ink.Ink) -> bool needs { folio.sys.Sys } {
+    let id = w.still(own.w, own.h, folio.soft.glass(mut own, ink))
+    if id == 0 { return false }
+    // The last one may still be on the screen, but not the one before.
+    p.bars.push(id)
+    if p.bars.len() > 2 { if p.bars.try_remove(0) is .Some(old) { w.call(old, 0, []) } }
+    w.call(p.surface, 1, [id, 0, 0])
+    w.call(p.surface, 9, [0, 0, signed(own.w), signed(own.h)])
+    true
+}
+
+/// Takes layers out of a scene into one of their own, in which the layer `n` begins `spare` pixels
+/// below the top.
+priv fn cut_out(mut s: folio.scene.Scene, first: u64, count: u64, n: u64, size: folio.scene.Spot, spare: i32) -> folio.scene.Scene {
+    let by = folio.scene.Spot { x: 0 - s.layers[n].box.x0, y: spare - s.layers[n].at.y }
+    let own = folio.scene.Scene { layers: [], w: size.x, h: size.y, scale: s.scale, page: s.layers[first - 1].ground }
+    for i in first..first + count {
+        let l = std.mem.replace(mut s.layers[i], folio.scene.Layer {})
+        l.at = folio.scene.Spot { x: l.at.x + by.x, y: l.at.y + by.y }
+        l.box = own.whole()
+        own.layers.push(move l)
+    }
+    own
+}

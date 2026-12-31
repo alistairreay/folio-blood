@@ -1,0 +1,775 @@
+/// The window of `folio preview`: one file, as large as there is room for, and the keys and hands
+/// that step to the next one, zoom, scroll, select and play. Nothing here waits: what has to be read
+/// or made is wished for, and comes back to `View.came`.
+namespace folio.viewer
+
+// The layers, from the bottom to the top. A long text is cut into blocks, as lists are; what lies
+// over the contents doesn't scroll.
+priv const PAGE: u64 = 0
+priv const BLOCK: u64 = 1
+priv const BLOCKS: u64 = 5
+priv const OVER: u64 = 6
+priv const DOWN: u64 = 7
+priv const ACROSS: u64 = 8
+priv const HEAD: u64 = 9
+priv const PLAYS: u64 = 10
+priv const TOP: u64 = 11
+
+// What can be pointed at.
+priv const PREVIOUS: u32 = 1
+priv const NEXT: u32 = 2
+priv const OPEN: u32 = 3
+priv const CLOSE: u32 = 4
+priv const PLAY: u32 = 5
+priv const SLIDER: u32 = 6
+priv const BAR_DOWN: u32 = 7
+priv const BAR_ACROSS: u32 = 8
+/// The contents.
+priv const BODY: u32 = 9
+
+/// The longest side of a picture, in the screen's pixels: more takes too much memory, or is more
+/// than a small graphics processor can draw.
+priv const LONGEST: f64 = if folio.sys.WORD == 4 { 4096.0 } else { 16384.0 }
+/// A layer's contents are not drawn further from its beginning than this.
+priv const FARTHEST: f64 = 16000.0
+/// How long scroll bars are seen after something moved, and how long the pointer rests on a button
+/// before it is told what that is for.
+priv const SHOWS: i64 = 900
+priv const RESTS: i64 = 600
+priv const TWICE: i64 = 400
+
+/// What an answer is for.
+@derive(Eq)
+pub enum For { List(u64), Look(u64), Title(str), Still, Thumb(u64), Page, Tile(folio.pages.Tile) }
+
+/// What the window is to have done.
+pub enum Wish {
+    Ask(For, folio.jobs.Ask),
+    Stop(For),
+    /// Nothing about the file before is waited for any longer, and it isn't played.
+    Forget,
+    Play(str, folio.jobs.Play),
+    Toggle,
+    Seek(i64),
+    Copy(str),
+    /// The file in its program, or an address in the browser.
+    Open(str),
+    Link(str),
+    Close,
+}
+
+/// A picture that is shown: its number and one more, and its size in its own pixels.
+@derive(Copy)
+struct Shown { picture: u32 = 0, w: i32 = 0, h: i32 = 0, waits: bool = false }
+
+@derive(Copy, Eq)
+enum Doing { Nothing, Pressed, Panning, Marking, Sliding, Bar, Rolling, Pinching }
+
+/// What the pointer or a finger does.
+struct Hand {
+    doing: Doing = .Nothing,
+    what: u32 = 0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    x0: f64 = 0.0,
+    y0: f64 = 0.0,
+    /// Where a scroll bar was taken hold of.
+    held: f64 = 0.0,
+    /// The fingers on the screen, or -1, and where the second one is.
+    finger: i32 = -1,
+    second: i32 = -1,
+    sx: f64 = 0.0,
+    sy: f64 = 0.0,
+    clicked: i64 = 0,
+    clicks: u32 = 0,
+    shift: bool = false,
+    ctrl: bool = false,
+    /// Turned with Control and not used yet, in 120ths.
+    turned: f64 = 0.0,
+}
+
+pub struct View {
+    pub item: folio.preview.Previewer = folio.preview.Previewer.new(),
+    pub types: folio.mime.Types,
+    pub wanted: Vec<Wish> = [],
+    pub scene: folio.scene.Scene = folio.scene.Scene.new(19),
+    pub pop: folio.popup.Popup = folio.popup.Popup.new(),
+    pub now: i64 = 0,
+    pub dirty: bool = true,
+    wide: f64 = 1100.0,
+    high: f64 = 760.0,
+    scale: f64 = 1.0,
+    epoch: u32 = 1,
+    /// Goes up with every change of the contents.
+    fresh: u32 = 1,
+    titles: Map<str, str> = Map.new(),
+
+    /// The file that is shown, as it was looked at last, and since when.
+    path: str = "",
+    version: u32 = 0,
+    since: i64 = 0,
+    /// When what it shows is to be read, or 0.
+    begins: i64 = 0,
+    /// The picture of the file itself, how large it is by itself, and that it can't be read.
+    still: Shown = Shown {},
+    own_w: f64 = 0.0,
+    own_h: f64 = 0.0,
+    failed: bool = false,
+    /// When it is made anew for another size, or 0.
+    sharpens: i64 = 0,
+    zoom: f64 = 1.0,
+    zoomed: bool = false,
+    /// Pictures of a thumbnail's size: the file's, or two from a folder.
+    small: Vec<Shown> = [],
+    /// What plays, and its newest picture.
+    reel: Option<folio.jobs.Play> = .None,
+    playing: folio.media.Now = folio.media.Now {},
+    frame: Shown = Shown {},
+    frames: u32 = 0,
+    paper: folio.paper.Paper = folio.paper.blank(),
+    pages: Option<folio.pages.Pages> = .None,
+
+    room: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+    down: folio.scroll.Scroll = folio.scroll.Scroll.new(),
+    across: folio.scroll.Scroll = folio.scroll.Scroll.new(),
+    bars_until: i64 = 0,
+    /// Something is said for a moment.
+    note: str = "",
+    note_until: i64 = 0,
+
+    hand: Hand = Hand {},
+    over: u32 = 0,
+    /// Since when the pointer is there.
+    rests: i64 = 0,
+    drawn: Drawn = Drawn {},
+}
+
+pub fn View.new(types: folio.mime.Types) -> View {
+    let v = View { types: types.clone() }
+    v.pop.preview = true
+    v
+}
+
+pub fn View.whole(v: View) -> folio.scene.Box { folio.scene.box(0.0, 0.0, v.wide, v.high) }
+pub fn View.resize(mut v: View, wide: f64, high: f64) { if wide != v.wide || high != v.high { v.wide = wide; v.high = high; v.renew() } }
+pub fn View.rescale(mut v: View, scale: f64) { if scale != v.scale { v.scale = scale; v.renew() } }
+pub fn View.size(v: View) -> (i32, i32) { (v.wide.to_i32(), v.high.to_i32()) }
+/// How large the pictures of what plays may come, in the screen's pixels.
+pub fn View.fits(v: View) -> (i32, i32) {
+    let b = v.space()
+    let (w, h) = if v.reel == .Some(.Moving) { (std.num.max(v.own_w * v.zoom, b.w - 48.0), std.num.max(v.own_h * v.zoom, b.h - 48.0)) } else { (b.w, b.h) }
+    (std.num.min(w * v.scale, LONGEST).to_i32(), std.num.min(h * v.scale, LONGEST).to_i32())
+}
+/// Another language was chosen: folders and types go by it.
+pub fn View.speak(mut v: View, language: str) {
+    v.item.language = language.clone()
+    v.item.relist()
+    v.titles = Map.new()
+    if v.item.count() > 0 { v.wanted.push(.Ask(.Title(v.item.mime()), .Title(v.item.mime(), language.clone()))) }
+}
+/// Everything has to be drawn again.
+pub fn View.renew(mut v: View) { v.epoch += 1; v.dirty = true }
+
+fn View.is_picture(v: View) -> bool { v.item.viewer is .Image | .Animated }
+fn View.is_text(v: View) -> bool { v.item.viewer is .Text | .Markdown | .Archive }
+fn View.is_media(v: View) -> bool { v.item.viewer is .Video | .Audio }
+fn View.is_pdf(v: View) -> bool { v.item.viewer == .Pdf }
+
+// ---- the file
+
+/// Does what is due, and answers when to come back, or 0.
+pub fn View.tend(mut v: View, mut k: folio.kit.Kit) -> i64 needs { folio.sys.Sys } {
+    if v.item.version != v.version { v.turn(mut k) }
+    for w in move std.mem.replace(mut v.item.wanted, []) {
+        match move w {
+            .List(n, want) => v.wanted.push(.Ask(.List(n), .Read(want))),
+            .Look(n, look) => v.wanted.push(.Ask(.Look(n), .Look(look))),
+        }
+    }
+    if v.begins != 0 && v.now >= v.begins { v.begins = 0; v.begin() }
+    if v.sharpens != 0 && v.now >= v.sharpens { v.sharpens = 0; v.ask_still() }
+    if v.note_until != 0 && v.now >= v.note_until { v.note_until = 0; v.note = ""; v.dirty = true }
+    if v.bars_until != 0 && v.now >= v.bars_until && v.hand.doing != .Bar { v.bars_until = 0; v.dirty = true }
+    let due = v.tell_tip(k)
+    for at in [v.begins, v.sharpens, v.note_until, v.bars_until] { due = folio.front.soon(due, at) }
+    due
+}
+
+/// Another file is shown, or more is known of the same.
+priv fn View.turn(mut v: View, mut k: folio.kit.Kit) {
+    v.version = v.item.version
+    v.dirty = true
+    v.fresh += 1
+    v.wanted.push(.Forget)
+    v.clear(mut k.ink.pictures)
+    let path = v.item.path()
+    // Flying through a folder only names the files; where that stops, one is read.
+    v.begins = if path == v.path || v.now - v.since > 300 { v.now } else { v.now + 150 }
+    if path != v.path { v.path = path; v.since = v.now }
+    if v.item.count() == 0 { return }
+    let mime = v.item.mime()
+    if !v.item.is_dead() && v.item.viewer != .Folder && v.titles.lookup(mime).is_none() { v.wanted.push(.Ask(.Title(mime.clone()), .Title(mime, v.item.language.clone()))) }
+    if !v.is_text() || v.item.reading { return }
+    v.paper = if v.item.viewer == .Markdown { folio.paper.marked(v.item.seen.page) }
+        else if v.item.seen.text.is_empty() { folio.paper.plain(k.words.say(v.item.seen.problem)) } else { folio.paper.plain(v.item.seen.text) }
+}
+/// Lets go of all that belongs to one file.
+priv fn View.clear(mut v: View, mut store: folio.pictures.Pictures) {
+    for s in [v.still, v.frame] { if s.picture != 0 { store.drop(s.picture - 1) } }
+    for s in v.small { if s.picture != 0 { store.drop(s.picture - 1) } }
+    if std.mem.take(mut v.pages) is .Some(found) { let p = found; p.clear(mut store) }
+    v.still = Shown {}
+    v.frame = Shown {}
+    v.small = []
+    v.paper = folio.paper.blank()
+    v.reel = .None
+    v.playing = folio.media.Now {}
+    v.own_w = 0.0
+    v.own_h = 0.0
+    v.failed = false
+    v.sharpens = 0
+    v.zoomed = false
+    v.down = folio.scroll.Scroll.new()
+    v.across = folio.scroll.Scroll.new()
+    v.bars_until = 0
+    if v.hand.doing != .Nothing { v.hand.doing = .Pressed; v.hand.what = 0 }
+}
+
+/// Asks for what the file is shown with. Texts were read already.
+priv fn View.begin(mut v: View) {
+    if v.item.count() == 0 || v.item.is_dead() || v.item.reading { return }
+    match v.item.viewer {
+        .Image => v.ask_still(),
+        .Animated => v.play(.Moving),
+        .Video => v.play(.Film),
+        .Audio => { v.play(.Sound); v.ask_small(v.path.clone(), v.item.mime(), 512) },
+        .Pdf => v.pages = .Some(folio.pages.Pages.new()),
+        .Folder => for n in 0..std.num.min(v.item.seen.peek.len(), 2) { v.ask_small(v.item.seen.peek[n].clone(), "image/*", 256) },
+        .Thumbnail | .Other => v.ask_small(v.path.clone(), v.item.mime(), 1024),
+        .Text | .Markdown | .Archive => {},
+    }
+    v.dirty = true
+}
+priv fn View.play(mut v: View, how: folio.jobs.Play) { v.reel = .Some(how); v.wanted.push(.Play(v.path.clone(), how)) }
+priv fn View.ask_small(mut v: View, move path: str, move mime: str, size: i32) {
+    let px = std.num.min((size.to_f64() * v.scale).ceil().to_i32(), 1024)
+    let n = v.small.len()
+    v.small.push(Shown { waits: true })
+    v.wanted.push(.Ask(.Thumb(n), .Picture(folio.jobs.Portrait { key: "", path, mime, size: px, most: px })))
+}
+
+/// Files named like "icon@2x.png" have two pixels for one.
+priv fn doubled(path: str) -> f64 {
+    let d: [u8] = folio.text.before(folio.text.name_of(path), ".${folio.text.extension(path)}")
+    let n = d.len()
+    if n > 3 && d[n - 1] == 'x' && d[n - 3] == '@' && d[n - 2] >= '2' && d[n - 2] <= '9' { (d[n - 2] - '0').to_f64() } else { 1.0 }
+}
+/// Asks for the picture as large as it is shown now.
+priv fn View.ask_still(mut v: View) {
+    if v.still.waits { v.wanted.push(.Stop(.Still)) }
+    v.still.waits = true
+    let by = v.scale / doubled(v.path)
+    let b = v.space()
+    let (wide, high, scale) = if v.zoomed { (LONGEST, LONGEST, v.zoom * by) } else { (std.num.min((b.w - 48.0) * v.scale, LONGEST), std.num.min((b.h - 48.0) * v.scale, LONGEST), by) }
+    v.wanted.push(.Ask(.Still, .Still { path: v.path.clone(), mime: v.item.mime(), wide, high, scale }))
+}
+/// Has it made anew if it is much larger or smaller now, once that has settled.
+priv fn View.keep_sharp(mut v: View) {
+    if v.still.waits || v.still.picture == 0 || v.failed { return }
+    let by = doubled(v.path)
+    let most = std.num.max(v.own_w, v.own_h)
+    let need = std.num.min(most * v.zoom * v.scale, LONGEST)
+    if !v.item.mime().starts_with("image/svg") { need = std.num.min(need, most * by) }
+    let have = std.num.max(v.still.w, v.still.h).to_f64()
+    let off = need > have * 1.02 + 1.0 || need < have * 0.5 && have > 512.0
+    if !off { v.sharpens = 0 } else { v.sharpens = v.now + 150 }
+}
+
+/// An answer came. `last` says that no other follows.
+pub fn View.came(mut v: View, mut k: folio.kit.Kit, what: For, move a: folio.jobs.Answer, last: bool) {
+    v.dirty = true
+    v.fresh += 1
+    match move a {
+        .Listed(list) => if what is .List(n) { v.item.listed(n, move list) },
+        .Looked(seen) => if what is .Look(n) { v.item.saw(n, move seen, v.types) },
+        .Titled(title) => if what is .Title(mime) { let _ = v.titles.insert(mime.clone(), if title.is_empty() { mime.clone() } else { title }) },
+        .Still(picture, w, h) => {
+            if last { v.still.waits = false }
+            if picture.is_empty() { if last && v.still.picture == 0 { v.failed = true }; return }
+            let by = doubled(v.path)
+            v.own_w = w.to_f64() / by
+            v.own_h = h.to_f64() / by
+            let waits = v.still.waits
+            v.still = placed(mut k.ink.pictures, v.still, move picture)
+            v.still.waits = waits
+        },
+        .Pictured(_, picture) => if what is .Thumb(n) && n < v.small.len() {
+            v.small[n] = if picture.is_empty() { Shown {} } else { placed(mut k.ink.pictures, v.small[n], move picture) }
+        },
+        .Paged(answer) => if std.mem.take(mut v.pages) is .Some(found) {
+            let p = found
+            p.came(move answer, mut k.ink.pictures)
+            v.pages = .Some(p)
+        },
+        _ => {},
+    }
+}
+/// Puts a picture in the place of another.
+priv fn placed(mut store: folio.pictures.Pictures, old: Shown, move i: folio.thumbs.Image) -> Shown {
+    if old.picture != 0 { store.drop(old.picture - 1) }
+    let (w, h) = (i.w, i.h)
+    Shown { picture: store.add(w, h, move i.pixels) + 1, w, h }
+}
+
+/// How what plays goes, and its next picture if there is a new one, whose memory is handed back for
+/// another.
+pub fn View.played(mut v: View, mut k: folio.kit.Kit, now: folio.media.Now, mut picture: folio.thumbs.Image, new: bool) {
+    let Some(how) = v.reel else { return }
+    let first = v.playing.w == 0
+    if now.title != v.playing.title || now.artist != v.playing.artist || now.problem.is_empty() != v.playing.problem.is_empty() { v.fresh += 1 }
+    v.playing = now.clone()
+    v.dirty = true
+    if how == .Moving && !now.problem.is_empty() {
+        // One that doesn't move, or that only the thumbnailers' readers know, is a picture like others.
+        v.reel = .None
+        v.ask_still()
+        return
+    }
+    if !new || picture.is_empty() { return }
+    v.fresh += 1
+    v.frames += 1
+    if first && how == .Moving { v.own_w = now.w.to_f64(); v.own_h = now.h.to_f64() }
+    if v.frame.picture != 0 && v.frame.w == picture.w && v.frame.h == picture.h { k.ink.pictures.change(v.frame.picture - 1, mut picture.pixels); return }
+    v.frame = placed(mut k.ink.pictures, v.frame, std.mem.replace(mut picture, folio.thumbs.Image {}))
+}
+
+/// Says something for a few seconds.
+pub fn View.say(mut v: View, text: str) { v.note = text.clone(); v.note_until = v.now + 6000; v.dirty = true; v.fresh += 1 }
+
+// ---- where things are
+
+fn View.head_high(k: folio.kit.Kit) -> f64 {
+    std.num.max(k.at(60.0), std.num.max(k.ink.line_height(k.style(15.0, 0).size) + 2.0 + k.ink.line_height(k.style(12.0, 0).size), k.at(36.0)).ceil() + 12.0)
+}
+priv fn plays_high(k: folio.kit.Kit) -> f64 { std.num.max(k.at(52.0), std.num.max(k.at(36.0), 48.0) + 8.0) }
+
+/// The room for the contents. Before the first frame it is that of the window that is about to open.
+fn View.space(v: View) -> folio.scene.Box { if v.room.w > 0.0 { v.room } else { folio.scene.box(0.0, 60.0, v.wide, v.high - 60.0) } }
+
+/// Works out how large everything is, and asks for what that needs.
+fn View.arrange(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    let top = View.head_high(k)
+    let foot = if v.is_media() { plays_high(k) } else { 0.0 }
+    let b = folio.scene.box(0.0, top, v.wide, std.num.max(v.high - top - foot, 1.0))
+    v.room = b
+    let (w, h) = (b.w, b.h)
+    if v.is_picture() {
+        if v.own_w > 0.0 {
+            if !v.zoomed { v.zoom = std.num.clamp(std.num.min((b.w - 48.0) / v.own_w, (b.h - 48.0) / v.own_h), 0.001, 1.0) }
+            w = std.num.max(w, v.own_w * v.zoom)
+            h = std.num.max(h, v.own_h * v.zoom)
+            v.keep_sharp()
+        }
+    } else if v.is_text() {
+        if v.paper.lay(mut k, v.column(), v.down.at + 1.5 * b.h) { v.dirty = true }
+        h = v.paper.high + 2.0 * MARGIN
+    } else if std.mem.take(mut v.pages) is .Some(found) {
+        let p = found
+        p.resize(b.w, b.h, v.scale)
+        let (wide, high) = p.extent()
+        w = std.num.max(w, wide)
+        h = std.num.max(h, high)
+        v.down.fit(h, b.h)
+        v.across.fit(w, b.w)
+        p.look(v.across.at, v.down.at, mut k.ink.pictures)
+        for wish in move std.mem.replace(mut p.wanted, []) {
+            match move wish {
+                .Ask(what) => v.wanted.push(.Ask(if what is .Draw(t) { .Tile(t) } else { .Page }, .Page(folio.pages.Ask { path: v.path.clone(), what }))),
+                .Stop(t) => v.wanted.push(.Stop(.Tile(t))),
+            }
+        }
+        v.pages = .Some(p)
+    }
+    v.down.fit(h, b.h)
+    v.across.fit(w, b.w)
+}
+/// Above and below a text.
+priv const MARGIN: f64 = 36.0
+/// How wide a text is, and where it begins.
+fn View.column(v: View) -> f64 { std.num.max(std.num.min(v.room.w - 96.0, if v.item.viewer == .Markdown { 820.0 } else { 1200.0 }).floor(), 40.0) }
+fn View.text_left(v: View) -> f64 { ((v.room.w - v.column()) / 2.0).floor() }
+/// Where a picture is in the contents.
+fn View.picture_box(v: View) -> folio.scene.Box {
+    let (w, h) = (v.own_w * v.zoom, v.own_h * v.zoom)
+    folio.scene.box(((std.num.max(v.room.w, w) - w) / 2.0).floor(), ((std.num.max(v.room.h, h) - h) / 2.0).floor(), w, h)
+}
+
+/// Moves what goes on by itself. Answers whether something still does.
+pub fn View.tick(mut v: View, seen: f64) -> bool {
+    let down = v.down.tick(seen)
+    let on = v.across.tick(seen) || down
+    if on { v.bars_until = v.now + SHOWS }
+    v.pop.tick(seen) || on
+}
+
+// ---- what keys and buttons do
+
+fn View.go(mut v: View, by: i32) needs { folio.sys.Sys } { if by > 0 { v.item.next(v.types, v.now) } else { v.item.previous(v.types, v.now) } }
+
+/// By how much the view goes when it is scrolled with the arrow keys.
+priv fn View.scrolls(v: View) -> bool { if v.pages is .Some(p) { p.count() > 1 } else { (v.is_text() || v.is_picture()) && v.down.most > 1.0 } }
+priv fn View.roll(mut v: View, by: f64, seen: f64) { v.bars_until = v.now + SHOWS; let _ = v.down.wheel((by / 96.0 * 120.0).to_i32(), seen) }
+/// Up and down scroll what is higher than the window, and step past what isn't. While a text is
+/// read it isn't known yet which of both.
+priv fn View.up_down(mut v: View, by: i32, seen: f64) needs { folio.sys.Sys } {
+    if v.item.reading { return }
+    if !v.scrolls() { v.item.step(by, v.types, v.now) }
+    else if v.is_pdf() { v.turn_page(by) }
+    else { v.roll(by.to_f64() * (if v.is_text() { 60.0 } else { 80.0 }), seen) }
+}
+priv fn View.turn_page(mut v: View, by: i32) {
+    if std.mem.take(mut v.pages) is .Some(found) { let p = found; v.down.jump(p.turn(by.to_i64())); v.pages = .Some(p); v.bars_until = v.now + SHOWS }
+}
+priv fn View.page_by(mut v: View, by: i32, seen: f64) {
+    if v.is_pdf() { v.turn_page(by) } else if v.is_text() { v.roll(by.to_f64() * (v.room.h - 60.0), seen) }
+}
+
+/// Zooms so that what is at a place of the window stays there.
+priv fn View.zoom_by(mut v: View, by: f64, x: f64, y: f64) {
+    if v.is_pdf() { v.zoom_pages(by, x, y) } else if v.is_picture() && v.own_w > 0.0 { v.zoom_to(v.zoom * by, x, y) }
+}
+/// The same for a PDF; by 0 it is as wide as fits again.
+priv fn View.zoom_pages(mut v: View, by: f64, x: f64, y: f64) {
+    let .Some(found) = std.mem.take(mut v.pages) else { return }
+    let p = found
+    if p.count() > 0 {
+        let (cx, cy) = (x - v.room.x, y - v.room.y)
+        let was = p.scale
+        let (left, _) = v.page_left(p)
+        if by == 0.0 { p.fit() } else { p.zoom(by) }
+        let k = p.scale / was
+        let (now, wide) = v.page_left(p)
+        v.across.fit(wide, v.room.w)
+        v.across.jump(now + (v.across.at + cx - left) * k - cx)
+        v.down.fit(p.extent().1, v.room.h)
+        v.down.jump((v.down.at + cy) * k - cy)
+    }
+    v.pages = .Some(p)
+    v.fresh += 1
+}
+/// Where the widest page begins, and how wide the contents are.
+priv fn View.page_left(v: View, p: folio.pages.Pages) -> (f64, f64) { let wide = std.num.max(p.extent().0, v.room.w); ((wide - p.wide()) / 2.0, wide) }
+fn View.zoom_to(mut v: View, to: f64, x: f64, y: f64) {
+    let (cx, cy) = (x - v.room.x, y - v.room.y)
+    let b = v.picture_box()
+    let (u, w) = ((v.across.at + cx - b.x) / v.zoom, (v.down.at + cy - b.y) / v.zoom)
+    v.zoomed = true
+    v.zoom = std.num.clamp(to, 0.05, 16.0)
+    let b = v.picture_box()
+    v.across.fit(std.num.max(b.w, v.room.w), v.room.w)
+    v.down.fit(std.num.max(b.h, v.room.h), v.room.h)
+    v.across.jump(b.x + u * v.zoom - cx)
+    v.down.jump(b.y + w * v.zoom - cy)
+    v.fresh += 1
+}
+priv fn View.fit(mut v: View) {
+    v.zoomed = false
+    v.fresh += 1
+    v.zoom_pages(0.0, v.room.x + v.room.w / 2.0, v.room.y)
+}
+priv fn View.seek(mut v: View, by: i64) { if v.is_media() && v.playing.duration > 0 { v.wanted.push(.Seek(std.num.clamp(v.playing.position + by, 0, v.playing.duration))) } }
+priv fn View.take_text(mut v: View) {
+    let text = if v.pages is .Some(p) { p.copied() } else if v.is_text() { v.paper.chosen() } else { "" }
+    if !text.is_empty() { v.wanted.push(.Copy(text)) }
+}
+priv fn View.open(mut v: View) { if v.item.count() > 0 && !v.item.is_dead() { v.wanted.push(.Open(v.path.clone())) } }
+
+/// Works a key. `seen` is when the next frame will be.
+pub fn View.key(mut v: View, s: folio.keyboard.Stroke, mirrored: bool, seen: f64) needs { folio.sys.Sys } {
+    v.dirty = true
+    v.rests = 0
+    if s.other || s.logo { return }
+    let sym = folio.keys.plain(s.sym)
+    if v.pop.help {
+        if sym == ' ' && !s.ctrl { v.pop.help = false; v.pop.touch() } else { v.pop.touch(); v.pop.help_key(s, seen) }
+        return
+    }
+    let middle = (v.room.x + v.room.w / 2.0, v.room.y + v.room.h / 2.0)
+    if s.ctrl {
+        match sym {
+            '=' | '+' => v.zoom_by(1.25, middle.0, middle.1),
+            '-' => v.zoom_by(0.8, middle.0, middle.1),
+            '0' => v.fit(),
+            'c' | 'C' => v.take_text(),
+            _ => {},
+        }
+        return
+    }
+    match sym {
+        ' ' | folio.keys.ESCAPE => v.wanted.push(.Close),
+        '?' => v.pop.show_help(),
+        folio.keys.RETURN => v.open(),
+        folio.keys.LEFT | folio.keys.RIGHT => {
+            let ahead = sym == folio.keys.RIGHT
+            // Time runs to the right in every language; a folder's files don't.
+            if s.shift { v.seek(if ahead { 5000 } else { -5000 }) } else { v.go(if ahead != mirrored { 1 } else { -1 }) }
+        },
+        folio.keys.UP => v.up_down(-1, seen),
+        folio.keys.DOWN => v.up_down(1, seen),
+        folio.keys.PAGE_UP => v.page_by(-1, seen),
+        folio.keys.PAGE_DOWN => v.page_by(1, seen),
+        'k' | 'K' => if v.is_media() { v.wanted.push(.Toggle) },
+        _ => {},
+    }
+}
+pub fn View.hold(mut v: View, shift: bool, ctrl: bool) { v.hand.shift = shift; v.hand.ctrl = ctrl; if !ctrl { v.hand.turned = 0.0 } }
+
+/// A mouse's buttons for back and forward.
+pub fn View.thumb(mut v: View, by: i32) needs { folio.sys.Sys } { if !v.pop.help { v.go(by); v.dirty = true } }
+
+/// What a button does.
+priv fn View.act(mut v: View, what: u32) needs { folio.sys.Sys } {
+    match what {
+        PREVIOUS => v.go(-1),
+        NEXT => v.go(1),
+        OPEN => v.open(),
+        CLOSE => v.wanted.push(.Close),
+        PLAY => v.wanted.push(.Toggle),
+        _ => {},
+    }
+}
+/// Whether a button does something now.
+fn View.is_off(v: View, what: u32) -> bool {
+    match what { PREVIOUS => v.item.index == 0, NEXT => v.item.index + 1 >= v.item.count(), OPEN => v.item.count() == 0 || v.item.is_dead(), _ => false }
+}
+
+// ---- hands
+
+priv fn View.under(v: View, x: f64, y: f64) -> u32 {
+    match v.scene.find((x * v.scale).floor().to_i32(), (y * v.scale).floor().to_i32()) {
+        .Some((_, .Some(hit))) => hit.what,
+        .Some((PAGE, _)) => BODY,
+        _ => 0,
+    }
+}
+priv fn View.point_at(mut v: View, over: u32) { if over != v.over { v.over = over; v.rests = v.now; v.dirty = true } }
+
+/// The words for the button under the pointer, once that has rested there. Answers when to look
+/// again, or 0.
+priv fn View.tell_tip(mut v: View, k: folio.kit.Kit) -> i64 {
+    let (left, right) = if k.words.mirrored { ("→", "←") } else { ("←", "→") }
+    let text = if v.rests == 0 || v.pop.help || v.is_off(v.over) { "" } else { match v.over {
+        PREVIOUS => k.words.fill(k.tr("Previous (%1)"), [left]),
+        NEXT => k.words.fill(k.tr("Next (%1)"), [right]),
+        OPEN => k.tr("Open (⏎)"),
+        CLOSE => k.tr("Close"),
+        PLAY => k.tr(if v.playing.playing { "Pause (K)" } else { "Play (K)" }),
+        _ => "",
+    } }
+    let due = if text.is_empty() { 0 } else { v.rests + RESTS }
+    if v.now < due { text = "" } else { due = 0 }
+    if text != v.pop.tip {
+        v.pop.tip = text
+        for l in [HEAD, PLAYS] { for h in v.scene.layers[l].hits { if h.what == v.over {
+            v.pop.tip_at = folio.scene.box(h.area.x0.to_f64() / v.scale, (h.area.y0 + v.scene.layers[l].at.y).to_f64() / v.scale, h.area.wide().to_f64() / v.scale, h.area.high().to_f64() / v.scale)
+        } } }
+        v.pop.touch()
+        v.dirty = true
+    }
+    due
+}
+
+/// How the pointer looks where it is.
+pub fn View.shape(v: View, mut k: folio.kit.Kit) -> folio.wayland.Shape needs { folio.sys.Sys } {
+    if v.hand.doing == .Panning { return .Grab }
+    if v.pop.help || v.over != BODY { return .Arrow }
+    let (x, y) = v.inside()
+    if v.is_text() { return if !v.paper.link(mut k, x, y).is_empty() { .Hand } else if v.paper.is_over(x, y) { .Beam } else { .Arrow } }
+    if v.pages is .Some(p) && p.is_over(x, y) { .Beam } else { .Arrow }
+}
+/// The pointer's place in the contents: of a text in its column.
+priv fn View.inside(v: View) -> (f64, f64) {
+    let (x, y) = (v.hand.x - v.room.x + v.across.at, v.hand.y - v.room.y + v.down.at)
+    if v.is_text() { (x - v.text_left(), y - MARGIN) } else { (x, y) }
+}
+
+pub fn View.motion(mut v: View, mut k: folio.kit.Kit, x: f64, y: f64) needs { folio.sys.Sys } {
+    let (dx, dy) = (x - v.hand.x, y - v.hand.y)
+    v.hand.x = x
+    v.hand.y = y
+    if v.pop.help { v.pop.motion(v.scene, TOP, mut k, x, y, v.now); v.dirty = true; return }
+    let far = (x - v.hand.x0).abs() + (y - v.hand.y0).abs()
+    match v.hand.doing {
+        .Nothing => { let over = v.under(x, y); v.point_at(over) },
+        .Pressed => if v.hand.what == BODY && v.is_picture() && far >= 6.0 && (v.down.most > 0.0 || v.across.most > 0.0) { v.hand.doing = .Panning },
+        .Panning => { v.down.jump(v.down.at - dy); v.across.jump(v.across.at - dx); v.bars_until = v.now + SHOWS; v.dirty = true },
+        .Marking => {
+            // Beyond the edge the text comes along.
+            let beyond = if y < v.room.y { y - v.room.y } else { std.num.max(y - v.room.bottom(), 0.0) }
+            if beyond != 0.0 { v.down.jump(v.down.at + beyond * 0.3) }
+            v.mark(mut k)
+        },
+        .Sliding => v.slide(),
+        .Bar => v.pull(),
+        _ => {},
+    }
+}
+priv fn View.mark(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    let (x, y) = v.inside()
+    if v.is_text() { v.paper.drag(mut k, x, y) }
+    else if std.mem.take(mut v.pages) is .Some(found) { let p = found; p.drag(x, y); v.pages = .Some(p); v.fresh += 1 }
+    v.dirty = true
+}
+pub fn View.leave(mut v: View) { if v.hand.doing == .Nothing { v.point_at(0) } }
+
+pub fn View.press(mut v: View, mut k: folio.kit.Kit, x: f64, y: f64, finger: i32 = -1) needs { folio.sys.Sys } {
+    v.dirty = true
+    v.rests = 0
+    if v.pop.help { let whole = v.whole(); let _ = v.pop.press(v.scene, TOP, mut k, x, y, whole, v.now, false); return }
+    let near = (x - v.hand.x0).abs() + (y - v.hand.y0).abs() < 12.0
+    v.hand.clicks = if near && v.now - v.hand.clicked < TWICE { v.hand.clicks + 1 } else { 1 }
+    v.hand.clicked = v.now
+    let what = v.under(x, y)
+    v.hand.x = x
+    v.hand.y = y
+    v.hand.x0 = x
+    v.hand.y0 = y
+    v.hand.finger = finger
+    v.hand.what = what
+    v.hand.doing = .Pressed
+    v.point_at(what)
+    v.rests = 0
+    match what {
+        SLIDER => { v.hand.doing = .Sliding; v.slide() },
+        BAR_DOWN | BAR_ACROSS => {
+            v.hand.doing = .Bar
+            let b = v.scene.layers[if what == BAR_DOWN { DOWN } else { ACROSS }].box
+            v.hand.held = if what == BAR_DOWN { y - b.y0.to_f64() / v.scale } else { x - b.x0.to_f64() / v.scale }
+        },
+        BODY => {
+            if v.is_picture() && v.hand.clicks == 2 && v.own_w > 0.0 { if v.zoomed && (v.zoom - 1.0).abs() < 0.01 { v.fit() } else { v.zoom_to(1.0, x, y) }; return }
+            // A finger scrolls a text, and only the pointer selects in it.
+            if finger >= 0 { return }
+            let (x, y) = v.inside()
+            if v.is_text() { v.paper.press(mut k, x, y, v.hand.clicks, v.hand.shift); v.hand.doing = .Marking }
+            else if std.mem.take(mut v.pages) is .Some(found) { let p = found; p.press(x, y); v.pages = .Some(p); v.hand.doing = .Marking; v.fresh += 1 }
+        },
+        _ => {},
+    }
+}
+pub fn View.release(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    v.dirty = true
+    if v.pop.help { v.pop.release(v.scene, TOP, v.hand.x, v.hand.y); return }
+    let was = v.hand.doing
+    v.hand.doing = .Nothing
+    v.hand.finger = -1
+    let there = v.under(v.hand.x, v.hand.y)
+    let what = v.hand.what
+    if what == BODY && there == BODY && (was == .Pressed || was == .Marking) {
+        let (x, y) = v.inside()
+        let (a, b) = v.paper.selected()
+        if v.is_media() && was == .Pressed { v.wanted.push(.Toggle) }
+        else if v.is_text() && a == b { let to = v.paper.link(mut k, x, y); if !to.is_empty() { v.wanted.push(.Link(to)) } }
+    } else if was == .Pressed && there == what && !v.is_off(what) { v.act(what) }
+    v.point_at(there)
+}
+
+/// Goes to where the slider is held.
+priv fn View.slide(mut v: View) {
+    if v.playing.duration <= 0 { return }
+    let b = v.drawn.track
+    let part = std.num.clamp((v.hand.x - b.x) / std.num.max(b.w, 1.0), 0.0, 1.0)
+    let to = (part * v.playing.duration.to_f64()).to_i64()
+    v.playing.position = to
+    v.dirty = true
+    v.wanted.push(.Seek(to))
+}
+/// Scrolls to where a bar is held.
+priv fn View.pull(mut v: View) {
+    v.dirty = true
+    if v.hand.what == BAR_DOWN {
+        let tall = folio.rows.bar_height(v.room.h, v.down.most)
+        v.down.jump((v.hand.y - v.hand.held - v.room.y - 2.0) / std.num.max(v.room.h - 4.0 - tall, 1.0) * v.down.most)
+    } else {
+        let long = folio.rows.bar_height(v.room.w, v.across.most)
+        v.across.jump((v.hand.x - v.hand.held - v.room.x - 2.0) / std.num.max(v.room.w - 4.0 - long, 1.0) * v.across.most)
+    }
+    v.bars_until = v.now + SHOWS
+}
+
+/// A wheel or a touchpad: with Control it zooms.
+pub fn View.scroll(mut v: View, x: f64, y: f64, clicks_x: i32, clicks_y: i32, stop: bool, at: u32, seen: f64) {
+    v.dirty = true
+    if v.pop.help { if y != 0.0 || clicks_y != 0 { v.pop.wheel(y, clicks_y, at, seen) }; if stop { v.pop.let_go(at, seen) }; return }
+    if v.hand.ctrl {
+        v.hand.turned -= if clicks_y != 0 { clicks_y.to_f64() } else { y * 12.0 }
+        while v.hand.turned.abs() >= 120.0 {
+            let up = v.hand.turned > 0.0
+            v.zoom_by(if up { 1.1 } else { 1.0 / 1.1 }, v.hand.x, v.hand.y)
+            v.hand.turned -= if up { 120.0 } else { 0.0 - 120.0 }
+        }
+        return
+    }
+    v.bars_until = v.now + SHOWS
+    if clicks_y != 0 { let _ = v.down.wheel(clicks_y, seen) }
+    if clicks_x != 0 { let _ = v.across.wheel(clicks_x, seen) }
+    if y != 0.0 { v.down.drag(y, at) }
+    if x != 0.0 { v.across.drag(x, at) }
+    if stop { v.down.let_go(at, seen); v.across.let_go(at, seen) }
+}
+
+pub fn View.touch_down(mut v: View, mut k: folio.kit.Kit, id: i32, x: f64, y: f64, at: u32) needs { folio.sys.Sys } {
+    if v.hand.finger < 0 {
+        // It stops what moves, and speeds count from here.
+        v.down.drag(0.0, at)
+        v.across.drag(0.0, at)
+        v.press(mut k, x, y, id)
+        v.hand.finger = id
+    } else if v.hand.second < 0 && v.hand.what == BODY && (v.is_picture() || v.is_pdf()) {
+        v.hand.second = id
+        v.hand.sx = x
+        v.hand.sy = y
+        v.hand.doing = .Pinching
+        v.hand.clicks = 0
+    }
+}
+pub fn View.touch_move(mut v: View, mut k: folio.kit.Kit, id: i32, x: f64, y: f64, at: u32) needs { folio.sys.Sys } {
+    v.dirty = true
+    let h = v.hand.clone()
+    if h.doing == .Pinching && (id == h.finger || id == h.second) {
+        let was = apart(h)
+        let (mx, my) = ((h.x + h.sx) / 2.0, (h.y + h.sy) / 2.0)
+        if id == h.finger { v.hand.x = x; v.hand.y = y } else { v.hand.sx = x; v.hand.sy = y }
+        let (nx, ny) = ((v.hand.x + v.hand.sx) / 2.0, (v.hand.y + v.hand.sy) / 2.0)
+        if was > 1.0 { v.zoom_by(apart(v.hand) / was, mx, my) }
+        v.down.jump(v.down.at - (ny - my))
+        v.across.jump(v.across.at - (nx - mx))
+        return
+    }
+    if id != h.finger { return }
+    if v.pop.help { v.pop.wheel(h.y - y, 0, at, 0.0); v.hand.x = x; v.hand.y = y; return }
+    if h.doing == .Pressed && h.what == BODY && (x - h.x0).abs() + (y - h.y0).abs() >= 8.0 { v.hand.doing = .Rolling; v.hand.x = x; v.hand.y = y; return }
+    if h.doing != .Rolling { v.motion(mut k, x, y); return }
+    v.down.drag(h.y - y, at)
+    v.across.drag(h.x - x, at)
+    v.bars_until = v.now + SHOWS
+    v.hand.x = x
+    v.hand.y = y
+}
+priv fn apart(h: Hand) -> f64 { let (dx, dy) = (h.x - h.sx, h.y - h.sy); (dx * dx + dy * dy).sqrt() }
+pub fn View.touch_up(mut v: View, mut k: folio.kit.Kit, id: i32, at: u32, seen: f64) needs { folio.sys.Sys } {
+    v.dirty = true
+    if v.hand.doing == .Pinching {
+        // The finger that stays goes on scrolling.
+        if id == v.hand.finger { v.hand.finger = v.hand.second; v.hand.x = v.hand.sx; v.hand.y = v.hand.sy } else if id != v.hand.second { return }
+        v.hand.second = -1
+        v.hand.doing = .Rolling
+        return
+    }
+    if id != v.hand.finger { return }
+    if v.pop.help { v.pop.let_go(at, seen) }
+    if v.hand.doing == .Rolling { v.down.let_go(at, seen); v.across.let_go(at, seen); v.hand.doing = .Nothing } else { v.down.stop(); v.across.stop(); v.release(mut k) }
+    v.hand.finger = -1
+    v.point_at(0)
+}
+pub fn View.touch_cancel(mut v: View) { v.hand.doing = .Nothing; v.hand.finger = -1; v.hand.second = -1; v.down.stop(); v.across.stop() }

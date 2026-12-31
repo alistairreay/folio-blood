@@ -83,27 +83,26 @@ priv fn App.reader(mut a: App, ticket: u64) -> Option<(u64, u64, u64)> {
 /// What was read about a file.
 fn App.read_of(mut a: App, ticket: u64, move f: folio.details.Facts) {
     let (i, h, turn) = a.reader(ticket) ?? return
-    let kinds = f.kinds.clone()
-    let real = f.target.is_empty()
     if !a.wins[i].front.halves[h].details.known(turn, move f) { return }
     a.wins[i].front.leave_details()
-    // Plugins say things about real files, but not about those in the trash.
-    let .Some(item) = a.wins[i].front.halves[h].details.item else { return }
-    if !real || item.trash { return }
-    let item = item.clone()
-    if std.mem.take(mut a.plugins) is .Some(p) {
-        let p = p
-        p.describe(a.wins[i].front.halves[h].pane.id, item.path, kinds, item.modified)
-        a.plugins = .Some(p)
-    }
     a.hear_plugins(i, h)
 }
 fn App.names_of(mut a: App, ticket: u64, names: str) { if a.reader(ticket) is .Some((i, h, turn)) { a.wins[i].front.halves[h].details.told(turn, names) } }
 priv fn App.look_away(mut a: App, pane: u64) { if std.mem.take(mut a.plugins) is .Some(p) { let p = p; p.look_away(pane); a.plugins = .Some(p) } }
-/// Gives a half's details the rows of plugins.
+/// Gives a half's details the rows of plugins, and asks those that weren't asked: they may have
+/// been read after the file was.
 fn App.hear_plugins(mut a: App, i: u64, h: u64) {
     let rows: Vec<(str, str)> = []
-    if a.wins[i].front.halves[h].details.item is .Some(item) && item.own.is_none() && !item.trash { if a.plugins is .Some(p) { rows = p.details(item.path, item.modified) } }
+    let d = a.wins[i].front.halves[h].details
+    if d.item is .Some(item) && d.facts is .Some(f) && std.mem.take(mut a.plugins) is .Some(found) {
+        let p = found
+        // They say things about real files, but not about those in the trash.
+        if item.own.is_none() && !item.trash && f.target.is_empty() {
+            p.describe(a.wins[i].front.halves[h].pane.id, item.path, f.kinds, item.modified)
+            rows = p.details(item.path, item.modified)
+        }
+        a.plugins = .Some(p)
+    }
     a.wins[i].front.halves[h].details.add(move rows)
 }
 

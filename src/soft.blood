@@ -72,6 +72,18 @@ priv fn shift(map: u64, row: u64, m: folio.scene.Shift) -> u64 needs { folio.sys
     rows * bytes / 4
 }
 
+/// Paints a whole scene that something shines through: colours multiplied by their alpha. That is
+/// told from how it looks on black and on white.
+pub fn glass(mut s: folio.scene.Scene, ink: folio.ink.Ink) -> Vec<u32> {
+    let (dark, light): (Vec<u32>, Vec<u32>) = ([], [])
+    s.page = 0
+    paint(s, ink, s.whole(), mut dark)
+    s.page = 0xffffff
+    paint(s, ink, s.whole(), mut light)
+    for i in 0..dark.len() { dark[i] = dark[i] & 0xffffff | 255 - ((light[i] >> 8 & 255) - std.num.min(dark[i] >> 8 & 255, light[i] >> 8 & 255)) << 24 }
+    dark
+}
+
 /// Paints one part of a scene. `out` holds its rows, and nothing else.
 pub fn paint(s: folio.scene.Scene, ink: folio.ink.Ink, a: folio.scene.Area, mut out: Vec<u32>) {
     let wide = a.wide().to_u64()

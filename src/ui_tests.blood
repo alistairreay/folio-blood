@@ -111,39 +111,44 @@ fn Win.reload(mut w: Win) needs { folio.sys.Sys } { w.front.halves[w.front.activ
 
 // ---- hands
 
-/// Presses keys, written as "Ctrl+Shift+Down" with spaces between them; a single character is typed.
+/// A key, written as "Ctrl+Shift+Down"; a single character is typed.
+fn stroke(chord: str) -> folio.keyboard.Stroke {
+    let s = folio.keyboard.Stroke { sym: 0, text: 0, shift: false, ctrl: false, other: false, logo: false, repeats: true }
+    for part in std.text.split(chord, "+") {
+        match part {
+            "Shift" => s.shift = true,
+            "Ctrl" => s.ctrl = true,
+            "Alt" => s.other = true,
+            "Super" => s.logo = true,
+            "Up" => s.sym = folio.keys.UP,
+            "Down" => s.sym = folio.keys.DOWN,
+            "Left" => s.sym = folio.keys.LEFT,
+            "Right" => s.sym = folio.keys.RIGHT,
+            "Home" => s.sym = folio.keys.HOME,
+            "End" => s.sym = folio.keys.END,
+            "PageUp" => s.sym = folio.keys.PAGE_UP,
+            "PageDown" => s.sym = folio.keys.PAGE_DOWN,
+            "Return" => s.sym = folio.keys.RETURN,
+            "Escape" => s.sym = folio.keys.ESCAPE,
+            "Backspace" => s.sym = folio.keys.BACKSPACE,
+            "Delete" => s.sym = folio.keys.DELETE,
+            "Tab" => s.sym = folio.keys.TAB,
+            "Menu" => s.sym = folio.keys.MENU,
+            "F2" => s.sym = folio.keys.F2,
+            "F5" => s.sym = folio.keys.F5,
+            "F10" => s.sym = folio.keys.F10,
+            "Insert" => s.sym = folio.keys.INSERT,
+            "Space" => { s.sym = ' '; s.text = ' ' },
+            _ => { s.sym = part.byte(0).to_u32(); s.text = s.sym },
+        }
+    }
+    if s.ctrl || s.other { s.text = 0 }
+    s
+}
+/// Presses keys, with spaces between them.
 fn Win.keys(mut w: Win, keys: str) needs { folio.sys.Sys } {
     for chord in std.text.split(keys, " ") {
-        let s = folio.keyboard.Stroke { sym: 0, text: 0, shift: false, ctrl: false, other: false, logo: false, repeats: true }
-        for part in std.text.split(chord, "+") {
-            match part {
-                "Shift" => s.shift = true,
-                "Ctrl" => s.ctrl = true,
-                "Alt" => s.other = true,
-                "Super" => s.logo = true,
-                "Up" => s.sym = folio.keys.UP,
-                "Down" => s.sym = folio.keys.DOWN,
-                "Left" => s.sym = folio.keys.LEFT,
-                "Right" => s.sym = folio.keys.RIGHT,
-                "Home" => s.sym = folio.keys.HOME,
-                "End" => s.sym = folio.keys.END,
-                "PageUp" => s.sym = folio.keys.PAGE_UP,
-                "PageDown" => s.sym = folio.keys.PAGE_DOWN,
-                "Return" => s.sym = folio.keys.RETURN,
-                "Escape" => s.sym = folio.keys.ESCAPE,
-                "Backspace" => s.sym = folio.keys.BACKSPACE,
-                "Delete" => s.sym = folio.keys.DELETE,
-                "Tab" => s.sym = folio.keys.TAB,
-                "Menu" => s.sym = folio.keys.MENU,
-                "F2" => s.sym = folio.keys.F2,
-                "F5" => s.sym = folio.keys.F5,
-                "F10" => s.sym = folio.keys.F10,
-                "Insert" => s.sym = folio.keys.INSERT,
-                "Space" => { s.sym = ' '; s.text = ' ' },
-                _ => { s.sym = part.byte(0).to_u32(); s.text = s.sym },
-            }
-        }
-        if s.ctrl || s.other { s.text = 0 }
+        let s = stroke(chord)
         folio.hand.key(mut w.front, mut w.hand, mut w.desk, s, false)
         if s.ctrl { for i in 0..w.front.halves.len() { let _ = w.front.halves[i].pane.resort(mut w.desk) } }
         w.settle()
@@ -748,6 +753,35 @@ test "each half has keys, history and size of its own" {
         assert w.front.halves[1].pane.path() == w.at && w.front.active == 0
         w.keys("Ctrl+w")
         assert w.deeds.len() == 1 && w.deeds[0] is .Unsplit
+        w.gone()
+    }
+}
+
+test "read from the right, columns go on to the left" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a/b/c/d/e/f.txt"]), .Columns, "a/b")
+        w.kit.words.mirrored = true
+        w.settle()
+        let v = w.pane().view
+        // The folder's column begins at the right edge; what is before it is out of sight there.
+        assert w.pane().here.box.x + w.pane().here.box.w == v.x + v.w
+        assert w.pane().here.box.x < w.pane().trail[1].box.x && w.pane().inside.box.x < w.pane().here.box.x
+        // What is inside is clicked where it shows.
+        w.click(w.at_row(.Inside, 0))
+        assert w.here() == "a/b/c" && w.seen() == "|d*"
+        // Left leads on, and right back.
+        w.keys("Left Left")
+        assert w.here() == "a/b/c/d/e" && w.pane().across.at > 0.0
+        w.keys("Right")
+        assert w.here() == "a/b/c/d"
+        // Turned to the left, a wheel shows more of what is there.
+        w.keys("Left")
+        let at = w.pane().across.at
+        let (x, y) = w.at_row(.Here, 0)
+        w.moves(x, y)
+        folio.hand.scroll(mut w.front, mut w.hand, mut w.desk, 0.0, 0.0, 120, 0, false, 0, w.desk.now.to_f64())
+        let _ = w.front.halves[0].pane.across.tick(w.desk.now.to_f64() + 1000.0)
+        assert w.pane().across.at < at
         w.gone()
     }
 }

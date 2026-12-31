@@ -1,0 +1,206 @@
+/// What keys and the pointer do in menus and questions. The windows are those of `ui_tests`.
+namespace folio.ui_tests
+
+fn Win.whole(w: Win) -> folio.scene.Box { folio.scene.box(0.0, 0.0, w.wide, w.high) }
+/// Opens a menu of these: "Name", "Name!" that is off, "Name>One,Two" with a menu below, "-" a line.
+fn Win.menu(mut w: Win, names: str, first: bool = false, shift: bool = false) needs { folio.sys.Sys } {
+    let all: Vec<folio.popup.Entry> = []
+    for n in std.text.split(names, " ") {
+        if n == "-" { all.push(folio.popup.line()); continue }
+        let e = folio.popup.entry(std.text.replace(folio.text.before(n, ">"), "!", ""), "", .Open(n.clone()))
+        e.off = n.ends_with("!")
+        if n.contains(">") { for b in std.text.split(folio.text.after(n, ">"), ",") { e.below.push(folio.popup.entry(b, "", .Open(b.clone()))) } }
+        if n == "Trash" { e.shifted.push(folio.popup.entry("Delete…", "", .Open("Delete…"))) }
+        all.push(e)
+    }
+    w.front.pop.open(mut w.kit, move all, 400.0, 100.0, w.whole(), first, shift)
+    w.settle()
+}
+/// What is highlighted in each menu that is open, from the first on.
+fn Win.lit(w: Win) -> str {
+    let out = ""
+    if w.front.pop.menu is .Some(m) { for l in m.levels { if !out.is_empty() { out.push("/") }; out.push(if l.current < 0 { "-" } else { l.entries[l.current.to_u64()].text }) } }
+    out
+}
+/// The middle of an entry in the `level`th menu.
+fn Win.entry(w: Win, level: u64, name: str) -> (f64, f64) needs { folio.sys.Sys } {
+    let .Some(m) = w.front.pop.menu else { return (0.0, 0.0) }
+    let l = w.front.scene.layers[folio.front.TOP + folio.popup.MENUS + level]
+    for h in l.hits {
+        if h.what == folio.popup.ENTRY && m.levels[level].entries[h.which.to_u64()].text == name { return ((h.area.x0 + h.area.x1).to_f64() / 2.0 + l.at.x.to_f64(), (h.area.y0 + h.area.y1).to_f64() / 2.0 + l.at.y.to_f64()) }
+    }
+    (0.0, 0.0)
+}
+fn Win.points(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } { w.front.top_motion(mut w.kit, p.0, p.1, w.desk.now); w.settle() }
+/// Answers whether the press stayed on top.
+fn Win.pushes(mut w: Win, p: (f64, f64)) -> bool needs { folio.sys.Sys } { let on = w.front.top_press(mut w.kit, p.0, p.1, w.whole(), w.desk.now, false); w.settle(); on }
+fn Win.lets_go(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } { w.front.top_release(p.0, p.1); w.settle() }
+/// Presses keys on what is open.
+fn Win.types(mut w: Win, keys: str) needs { folio.sys.Sys } {
+    for chord in std.text.split(keys, " ") { let s = stroke(chord); w.front.pop.key(mut w.kit, mut w.desk, s, w.whole(), (w.hand.x, w.hand.y)) }
+    w.settle()
+}
+/// What was picked since the last time.
+fn Win.picked(mut w: Win) -> str {
+    let out = ""
+    for c in std.mem.replace(mut w.front.pop.picked, []) { if c is .Open(name) { out.push(name) } }
+    out
+}
+/// The program that is marked.
+fn Win.program(w: Win) -> str { if w.front.pop.dialog is .Some(d) { d.program() } else { "" } }
+fn Win.answered(mut w: Win) -> Vec<u32> { std.mem.replace(mut w.front.pop.answers, []) }
+
+test "the menu for a file opens once the right button is up, and the list stays where it is" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let names: Vec<str> = []
+        for i in 0..60 { names.push("f${i + 10}") }
+        let w = shows(made(names), .Grid)
+        // Only the upper part of this row is in sight.
+        let y = w.pane().view.y + w.pane().view.h - 6.0
+        let row = ((w.pane().view.h - 6.0) / w.pane().grid.high).floor().to_i64()
+        let (x, _) = w.at_row(.Here, 0)
+        folio.hand.right(mut w.front, mut w.hand, mut w.desk, x, y, true)
+        w.settle()
+        assert w.deeds.is_empty() && w.folder().cursor == 0
+        folio.hand.right(mut w.front, mut w.hand, mut w.desk, x, y, false)
+        w.settle()
+        assert w.folder().cursor == row * w.pane().grid.columns && w.pane().here.scroll.at == 0.0
+        assert w.deeds.len() == 1 && w.deeds[0] is .Menu { .. }
+        // Moved away meanwhile it opens nothing.
+        folio.hand.right(mut w.front, mut w.hand, mut w.desk, x, y, true)
+        folio.hand.right(mut w.front, mut w.hand, mut w.desk, x, y - 60.0, false)
+        w.settle()
+        assert w.deeds.len() == 1
+        // A click doesn't scroll either, but a key brings its row into sight.
+        w.keys("Home")
+        w.click((x, y))
+        assert w.folder().cursor == row * w.pane().grid.columns && w.pane().here.scroll.at == 0.0
+        w.keys("Shift+Right")
+        assert w.pane().here.scroll.at > 0.0
+        w.gone()
+    }
+}
+
+test "arrows go round in a menu, past lines and what is off" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a"]), .Columns)
+        w.menu("Open With>One,Two Off! - Trash")
+        assert w.lit() == "-"
+        w.types("Return")
+        assert w.front.pop.menu.is_some() && w.picked() == ""
+        w.types("Down"); assert w.lit() == "Open"
+        w.types("Up"); assert w.lit() == "Trash"
+        w.types("Up"); assert w.lit() == "With"
+        w.types("Ctrl+Down"); assert w.lit() == "With"
+        // Into the menu below, whose first entry is lit, and back.
+        w.types("Right"); assert w.lit() == "With/One"
+        w.types("Down Left"); assert w.lit() == "With"
+        w.types("Return Down Escape"); assert w.lit() == "With"
+        w.types("Right Down Return")
+        assert w.picked() == "Two" && w.front.pop.menu.is_none()
+        // Without a pointer the last entry is the first one upwards.
+        w.menu("Open Trash")
+        w.types("Up"); assert w.lit() == "Trash"
+        w.types("Escape"); assert w.front.pop.menu.is_none()
+        w.menu("Open Trash", true)
+        assert w.lit() == "Open"
+        w.gone()
+    }
+}
+
+test "a menu follows the pointer, and opens what is below after a moment" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a"]), .Columns)
+        w.menu("Open With>One,Two - Trash")
+        w.points(w.entry(0, "With"))
+        assert w.lit() == "With"
+        let _ = w.front.pop.tend(mut w.kit, w.whole(), w.desk.now + 100)
+        assert w.lit() == "With"
+        let _ = w.front.pop.tend(mut w.kit, w.whole(), w.desk.now + 300)
+        w.settle()
+        assert w.lit() == "With/-"
+        // Beside the menus the entries stay lit.
+        w.points(w.entry(1, "Two"))
+        w.points((10.0, 700.0))
+        assert w.lit() == "With/Two"
+        w.points(w.entry(0, "Open"))
+        assert w.lit() == "Open"
+        // Only a click on one entry picks it, not one that ends on another.
+        assert w.pushes(w.entry(0, "Open"))
+        w.lets_go(w.entry(0, "Trash"))
+        assert w.picked() == "" && w.front.pop.menu.is_some()
+        w.lets_go(w.entry(0, "Trash"))
+        assert w.picked() == ""
+        assert w.pushes(w.entry(0, "Trash"))
+        w.lets_go(w.entry(0, "Trash"))
+        assert w.picked() == "Trash" && w.front.pop.menu.is_none()
+        // A press beside the menu closes it and goes on to what is there.
+        w.menu("Open")
+        assert w.front.top_aside(10.0, 700.0) && !w.front.top_aside(w.entry(0, "Open").0, w.entry(0, "Open").1)
+        assert !w.pushes((10.0, 700.0)) && w.front.pop.menu.is_none()
+        // But on the button that opened it, it only closes.
+        w.menu("Open")
+        w.front.pop.from = folio.scene.box(0.0, 690.0, 26.0, 26.0)
+        assert w.pushes((10.0, 700.0)) && w.front.pop.menu.is_none()
+        w.gone()
+    }
+}
+
+test "Shift turns Trash into Delete, but not the Shift that opened the menu" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a"]), .Columns)
+        w.menu("Open Trash", true, true)
+        w.front.pop.hold(true)
+        w.types("End Down Return")
+        assert w.picked() == "Trash"
+        w.menu("Open Trash", true, true)
+        w.front.pop.hold(false)
+        w.front.pop.hold(true)
+        w.types("Down Return")
+        assert w.picked() == "Delete…"
+        w.gone()
+    }
+}
+
+test "a question starts on its answer, but on Cancel before it erases" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a"]), .Columns)
+        for erases in [false, true] {
+            w.front.pop.ask(folio.popup.Dialog {
+                subject: .Confirm { then: .Nothing, erases }, title: "Sure?",
+                buttons: [folio.popup.Button { id: folio.popup.CANCEL, text: "Cancel" }, folio.popup.Button { id: folio.popup.OK, text: "Delete", tone: .Primary }],
+            })
+            w.settle()
+            w.types("Return")
+            assert w.answered() == [if erases { folio.popup.CANCEL } else { folio.popup.OK }]
+            // Tab goes round, both ways.
+            w.types("Tab Space Tab Space Shift+Tab Space Escape")
+            assert w.answered() == (if erases { [folio.popup.OK, folio.popup.CANCEL, folio.popup.OK, folio.popup.CANCEL] } else { [folio.popup.CANCEL, folio.popup.OK, folio.popup.CANCEL, folio.popup.CANCEL] })
+            w.front.pop.close()
+        }
+        w.gone()
+    }
+}
+
+test "programs are found by typing, and Return takes the one that is marked" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a"]), .Columns)
+        let rows = folio.popup.Rows { all: [("a", "Alpha"), ("b", "Beta"), ("g", "Gamma")], shown: [0, 1, 2] }
+        w.front.pop.ask(folio.popup.Dialog {
+            subject: .OpenWith("/a"), title: "Open With", inputs: [folio.popup.Input { field: folio.field.Field.with("") }], rows: .Some(rows),
+            buttons: [folio.popup.Button { id: folio.popup.CANCEL, text: "Cancel" }, folio.popup.Button { id: folio.popup.OK, text: "Open", tone: .Primary }],
+        })
+        w.settle()
+        w.types("Down")
+        assert w.program() == "b"
+        w.types("A Down Down Down")
+        assert w.program() == "g"
+        w.types("m")
+        assert w.program() == "g"
+        w.types("x Return")
+        assert w.program() == "" && w.answered().is_empty()
+        w.types("Backspace Return")
+        assert w.answered() == [folio.popup.OK]
+        w.gone()
+    }
+}

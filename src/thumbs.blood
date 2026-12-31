@@ -173,6 +173,9 @@ priv fn drawing(d: [u8]) -> Vec<u8> {
 priv fn picture(d: [u8], mime: str, size: u64, grow: bool) -> Option<Image> needs { folio.sys.Sys } {
     if is_drawing(mime) {
         let doc = drawing(d)
+        // Anything else would be read as a drawing with nothing in it.
+        let root: [u8] = "svg"
+        if std.bytes.find(doc, 0, doc.len(), root) == doc.len() { return .None }
         let own = svg.probe_svg_viewport(doc, 0, 0) catch { _ => return .None }
         let (w, h) = if grow || std.num.max(own.width, own.height) > size { fitted(own.width, own.height, size) } else { (own.width, own.height) }
         if folio.cairo.is_rich(doc) {
@@ -298,10 +301,10 @@ priv fn measured(d: [u8], mime: str) -> (i32, i32) {
     if how > 4 { (head.h.to_i32(), head.w.to_i32()) } else { (head.w.to_i32(), head.h.to_i32()) }
 }
 
-/// A picture for `size` pixels on its longest side, and how large it is by itself. Drawings are
-/// drawn at that size; one of pixels is never larger than it is. What the cache has of a large one
-/// is told to `first`. Nothing of this is kept.
-pub fn Thumbs.still(t: Thumbs, path: str, mime: str, size: u64, job: folio.work.Job, first: (move Image, i32, i32) -> ()) -> (Image, i32, i32) needs { folio.sys.Sys } {
+/// A picture `scale` times as large as it is, but no larger than `wide` by `high` pixels, and how
+/// large it is by itself. Drawings are drawn at that size; one of pixels never grows. What the cache
+/// has of a large one is told to `first`. Nothing of this is kept.
+pub fn Thumbs.still(t: Thumbs, path: str, mime: str, wide: f64, high: f64, scale: f64, job: folio.work.Job, first: (move Image, i32, i32) -> ()) -> (Image, i32, i32) needs { folio.sys.Sys } {
     let none = (Image {}, 0i32, 0i32)
     if job.stopped() || !(folio.sys.stat(path) is .Some(s) && s.is_file()) { return none }
     let data = folio.sys.read_file(path, MOST)
@@ -311,7 +314,11 @@ pub fn Thumbs.still(t: Thumbs, path: str, mime: str, size: u64, job: folio.work.
         if !small.is_empty() { first(move small, w, h) }
     }
     if job.stopped() { return none }
-    let i = picture(data.view_of(), mime, size, true) ?? return none
+    let most = std.num.max(std.num.max(w, h), 1).to_f64()
+    let size = most * std.num.min(scale, std.num.min(wide / std.num.max(w, 1).to_f64(), high / std.num.max(h, 1).to_f64()))
+    // Icons, for one, don't say how large they are before they are read.
+    if w == 0 { size = std.num.max(wide, high) }
+    let i = picture(data.view_of(), mime, std.num.max(size + 0.5, 1.0).to_u64(), true) ?? return none
     if w == 0 { w = i.w; h = i.h }
     (i, w, h)
 }
@@ -649,6 +656,8 @@ test "thumbnails follow the shared cache" {
         assert load(mut t, "$d/small.png", "image/png", 256).w == 32
         let red = load(mut t, "$d/small.svg", "image/svg+xml", 256)
         assert red.w == 256 && red.h == 128 && red.pixels[2570] == 0xffff0000
+        put("$d/none.svg", "no drawing")
+        assert load(mut t, "$d/none.svg", "image/svg+xml", 256).is_empty()
         // What only librsvg draws it draws, when it is there.
         put("$d/rich.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><style>.a { fill: #00ff00 }</style><rect class=\"a\" width=\"10\" height=\"10\"/></svg>")
         let rich = load(mut t, "$d/rich.svg", "image/svg+xml", 256)
@@ -814,14 +823,14 @@ test "a still picture is as large as it is shown" {
         put("$d/a.svg", "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='20'><rect width='40' height='20' fill='red'/></svg>")
         put("$d/b.png", sample(1600, 800, 0xff0000ff))
         let early: Vec<(i32, i32)> = []
-        for (name, mime, size, wide, whole) in [("a.svg", "image/svg+xml", 400u64, 400i32, (40i32, 20i32)), ("b.png", "image/png", 400, 400, (1600, 800)), ("b.png", "image/png", 4000, 1600, (1600, 800)), ("none.png", "image/png", 400, 0, (0, 0))] {
-            let (i, w, h) = t.still("$d/$name", mime, size, job, { move first, w, h => early.push((first.w, w)) })
+        for (name, mime, size, scale, wide, whole) in [("a.svg", "image/svg+xml", 4000.0f64, 10.0f64, 400i32, (40i32, 20i32)), ("b.png", "image/png", 400.0, 1.0, 400, (1600, 800)), ("b.png", "image/png", 4000.0, 2.0, 1600, (1600, 800)), ("none.png", "image/png", 400.0, 1.0, 0, (0, 0))] {
+            let (i, w, h) = t.still("$d/$name", mime, size, size, scale, job, { move first, w, h => early.push((first.w, w)) })
             assert i.w == wide && i.h == wide / 2 && (w, h) == whole
         }
         assert early.is_empty()
         // What the cache has comes first.
         t.keep(t.make("$d/b.png", "image/png", 256, job))
-        let _ = t.still("$d/b.png", "image/png", 400, job, { move first, w, h => early.push((first.w, w)) })
+        let _ = t.still("$d/b.png", "image/png", 800.0, 200.0, 1.0, job, { move first, w, h => early.push((first.w, w)) })
         assert early == [(256, 1600)]
         job.release()
     } }

@@ -133,6 +133,8 @@ pub struct Popup {
     pub menu: Option<Menu> = .None,
     pub dialog: Option<Dialog> = .None,
     pub help: bool = false,
+    /// The keys are those of a preview.
+    pub preview: bool = false,
     help_scroll: folio.scroll.Scroll = folio.scroll.Scroll.new(),
     help_view: f64 = 0.0,
     pub picked: Vec<Choice> = [],
@@ -322,7 +324,7 @@ pub fn Popup.hold(mut p: Popup, shift: bool) {
     }
 }
 
-priv fn Popup.help_key(mut p: Popup, s: folio.keyboard.Stroke, now: f64) {
+pub fn Popup.help_key(mut p: Popup, s: folio.keyboard.Stroke, now: f64) {
     let sym = folio.keys.plain(s.sym)
     let page = p.help_view - 40.0
     let by: f64 = match sym {
@@ -482,6 +484,9 @@ priv fn find(s: folio.scene.Scene, first: u64, x: f64, y: f64) -> On {
         _ => On {},
     }
 }
+priv fn beside(at: On) -> bool { at.at < MENUS || at.at >= TIP }
+/// Whether a menu is open, and this is a place beside it.
+pub fn Popup.is_beside(p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: f64) -> bool { p.menu.is_some() && beside(find(s, first, x, y)) }
 /// Whether the pointer is on text that can be edited.
 pub fn Popup.is_text(p: Popup) -> bool { p.over.what == INPUT && p.menu.is_none() }
 
@@ -543,7 +548,7 @@ pub fn Popup.press(mut p: Popup, s: folio.scene.Scene, first: u64, mut k: folio.
     p.last_press = now
     if p.menu.is_some() {
         let at = find(s, first, x, y)
-        if at.at < MENUS || at.at >= TIP { p.menu = .None; p.version += 1; return p.dialog.is_some() || p.help || p.from.has(x, y) }
+        if beside(at) { p.menu = .None; p.version += 1; return p.dialog.is_some() || p.help || p.from.has(x, y) }
         p.motion(s, first, mut k, x, y, now)
         let _ = p.tend(mut k, whole, now + RESTS)
         p.pressed = at
@@ -579,8 +584,7 @@ pub fn Popup.release(mut p: Popup, s: folio.scene.Scene, first: u64, x: f64, y: 
     p.pressed = On {}
     if p.selecting >= 0 { p.selecting = -1; return }
     if std.mem.replace(mut p.menu, .None) is .Some(m) {
-        // Let go over an entry chooses it, also when the press was what opened the menu.
-        if at.at >= MENUS && at.at < MENUS + m.levels.len() && at.what == ENTRY {
+        if same && at.at >= MENUS && at.at < MENUS + m.levels.len() && at.what == ENTRY {
             let e = m.levels[at.at - MENUS].entries[at.which.to_u64()].clone()
             if !e.off && e.below.is_empty() { p.picked.push(seen(e, m.shifted).pick.clone()); p.version += 1; return }
         }
@@ -676,7 +680,7 @@ priv fn Popup.shift(mut p: Popup, mut s: folio.scene.Scene, first: u64, k: folio
     let high = b.high().to_f64() / scale
     let tall = std.num.max(high * high / (high + c.most), 24.0)
     let y = b.y0 + ((high - tall) * c.at / c.most * scale).to_i32()
-    let x = b.x1 - (8.0 * scale).to_i32()
+    let x = if k.words.mirrored { b.x0 + (4.0 * scale).to_i32() } else { b.x1 - (8.0 * scale).to_i32() }
     let l = b.y0
     s.layers[first + BAR].begin(scale)
     s.layers[first + BAR].ground = 0
@@ -760,7 +764,7 @@ priv fn Popup.draw_dialog(mut p: Popup, mut s: folio.scene.Scene, first: u64, mu
     let place = folio.scene.box(27.0, 27.0, inner, line)
 
     let y = 27.0
-    let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.title, head)
+    let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.title, head, false, 1000, 1.0, k.near())
     y += after_title
     if d.drive is .Some(v) {
         let h = std.num.max(2.0 * line + 2.0, button)
@@ -786,7 +790,7 @@ priv fn Popup.draw_dialog(mut p: Popup, mut s: folio.scene.Scene, first: u64, mu
         let _ = k.ink.label(mut s.layers[n], k.side(folio.scene.box(left, if both { y + ((h - 2.0 * line - 2.0) / 2.0).floor() + line + 2.0 } else { y }, right - left, if both { line } else { h }), area), v.title, k.style(13.0, if both { t.second } else { t.bright }), k.near())
         y += h + gap
     }
-    if !d.message.is_empty() { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.message, st); y += message + gap }
+    if !d.message.is_empty() { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.message, st, false, 1000, 1.0, k.near()); y += message + gap }
     if !d.aside.is_empty() { let _ = k.ink.label(mut s.layers[n], folio.scene.box(27.0, y, inner, line), d.aside, k.style(13.0, t.second), k.near()); y += line + gap }
     for i in 0..d.inputs.len() {
         let own = folio.scene.box(27.0, y, inner, field)
@@ -823,11 +827,11 @@ priv fn Popup.draw_dialog(mut p: Popup, mut s: folio.scene.Scene, first: u64, mu
         let edge = if on { 0 } else if keyed { t.accent } else { folio.theme.over(t.ground, t.ink, 0.4) }
         s.layers[n].round(mut k.ink.masks, s.layers[n].area(own), k.corner(3.0) * scale, if on { t.accent } else { t.ground }, if on { 0 } else { s.layers[n].hair() }, edge)
         if on { s.layers[n].lift(); k.icon(mut s.layers[n], .Check, own, k.at(14.0), t.accent_ink, 2.0) }
-        let _ = k.ink.paragraph(mut s.layers[n], if k.words.mirrored { 27.0 } else { 27.0 + size + 10.0 }, y + (if checked > size { 0.0 } else { ((size - line) / 2.0).floor() }), inner - size - 10.0, text, k.style(13.0, if keyed { t.bright } else { t.ink }))
+        let _ = k.ink.paragraph(mut s.layers[n], if k.words.mirrored { 27.0 } else { 27.0 + size + 10.0 }, y + (if checked > size { 0.0 } else { ((size - line) / 2.0).floor() }), inner - size - 10.0, text, k.style(13.0, if keyed { t.bright } else { t.ink }), false, 1000, 1.0, k.near())
         s.layers[n].hit(s.layers[n].area(folio.scene.box(27.0, y, inner, checked)), CHECK)
         y += checked + gap
     }
-    if trouble > 0.0 { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.problem, k.style(13.0, t.red)); y += trouble + gap }
+    if trouble > 0.0 { let _ = k.ink.paragraph(mut s.layers[n], 27.0, y, inner, d.problem, k.style(13.0, t.red), false, 1000, 1.0, k.near()); y += trouble + gap }
     for i in 0..places.len() {
         let c = places[i]
         let own = k.side(folio.scene.box(27.0 + inner - used + c.x, y + c.y, c.w, c.h), area)
@@ -965,14 +969,25 @@ priv fn groups(w: folio.words.Words) -> Vec<Group> {
         ] },
     ]
 }
+priv fn previews(w: folio.words.Words) -> Vec<Group> {
+    [Group { title: "Preview", shorts: [
+        short("Previous / next file", if w.mirrored { ["→", "←", "↑", "↓"] } else { ["←", "→", "↑", "↓"] }),
+        short("Open in its app", ["⏎"]),
+        short("Scroll", ["↑ ↓", "Page_Up", "Page_Down"]),
+        short("Zoom in / out", ["Ctrl =", "Ctrl -"]),
+        short("Fit to the window", ["Ctrl 0"]),
+        short("Play or pause", ["K"]),
+        short("Back / ahead 5 seconds", ["Shift ←", "Shift →"]),
+        short("Close", ["Space", "Escape"]),
+    ] }]
+}
 /// Spreads the groups over columns that are about equally long, each in the order of the groups.
 priv fn spread(all: [Group], n: u64) -> Vec<Vec<u64>> {
     let out: Vec<Vec<u64>> = []
     let long: Vec<u64> = []
     for _ in 0..n { out.push([]); long.push(0) }
-    let order: Vec<u64> = []
-    for i in 0..all.len() { order.push(i) }
-    if n > 1 { std.slice.sort_by(mut order.view_of_mut(), { a, b => let by = all[b].shorts.len().cmp(all[a].shorts.len()); if by == .Equal { a.cmp(b) } else { by } }) }
+    // The longest are dealt out first. Of two that are equally long this is the original's order.
+    let order: [u64; 5] = if n > 1 { [2, 0, 3, 1, 4] } else { [0, 1, 2, 3, 4] }
     for g in order {
         let least: u64 = 0
         for i in 1..n { if long[i] < long[least] { least = i } }
@@ -1007,11 +1022,11 @@ priv fn ways_width(mut k: folio.kit.Kit, ways: [Vec<str>]) -> f64 needs { folio.
 priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut k: folio.kit.Kit, whole: folio.scene.Box) needs { folio.sys.Sys } {
     let t = k.theme.clone()
     let scale = s.scale
-    let all = groups(k.words)
+    let all = if p.preview { previews(k.words) } else { groups(k.words) }
     let gap = k.at(40.0)
     let room = std.num.max(whole.w - 96.0, 0.0)
-    let n = std.num.clamp(((room + gap) / (k.at(520.0) + gap)).floor().to_i64(), 1, 3).to_u64()
-    let columns = spread(all, n)
+    let n = std.num.min(std.num.clamp(((room + gap) / (k.at(520.0) + gap)).floor().to_i64(), 1, 3).to_u64(), all.len())
+    let columns: Vec<Vec<u64>> = if p.preview { [[0]] } else { spread(all, n) }
     let st = k.style(13.0, t.ink)
     let small = k.style(11.0, t.second)
     let row = k.at(25.0)
@@ -1058,7 +1073,7 @@ priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
             if y > head + 16.0 { y += 14.0 }
             s.layers[l].part()
             let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(x, y, wides[c], line), area), std.text.upper(k.tr(all[g].title)), folio.ink.Style { size: small.size, color: t.second, spacing: 1.3 }, k.near())
-            y += line + 4.0
+            y += line + 6.0
             for e in all[g].shorts {
                 let keys = ways_width(mut k, e.ways)
                 let _ = k.ink.label(mut s.layers[l], k.side(folio.scene.box(x, y, wides[c] - keys - 16.0, row), area), k.tr(e.text), st, k.near())
@@ -1082,6 +1097,7 @@ priv fn Popup.draw_help(mut p: Popup, mut s: folio.scene.Scene, first: u64, mut 
                 }
                 y += row + 2.0
             }
+            y -= 2.0
         }
         x += wides[c] + gap
     }
@@ -1092,10 +1108,8 @@ test "groups are spread over columns as evenly as they can be" {
     let all = groups(folio.words.Words.english())
     assert spread(all, 1) == [[0, 1, 2, 3, 4]]
     let two = spread(all, 2)
-    assert two.len() == 2 && two[0][0] == 0
-    let seen: u64 = 0
-    for c in two { for g in c { seen += 1 << g }; for i in 1..c.len() { assert c[i - 1] < c[i] } }
-    assert seen == 31
+    assert two == [[0, 1, 4], [2, 3]]
+    assert spread(all, 3) == [[0], [1, 3], [2, 4]]
 }
 
 test "lines in a menu only stand between entries, and the arrows pass over them" {

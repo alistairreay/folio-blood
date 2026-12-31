@@ -668,9 +668,16 @@ priv fn with_opened(text: str, plugin: str, ids: [str]) -> str {
 
 /// The items of a plugin that were opened, the latest first.
 priv fn Plugins.opened(s: Plugins, plugin: str) -> Vec<str> needs { folio.sys.Sys } { array(folio.sys.read_text(s.settings), "opened", "$plugin\\", "id") }
-priv fn Plugins.keep(mut s: Plugins, plugin: str, ids: [str]) needs { folio.sys.Sys } {
+priv fn Plugins.keep(mut s: Plugins, plugin: str, ids: [str]) needs { folio.sys.Sys } { s.change() { text => with_opened(text, plugin, ids) } }
+/// Changes the settings under the lock that `folio.settings` takes too. Those that can't be read
+/// stay as they are, or all else they say would be lost.
+priv fn Plugins.change(mut s: Plugins, change: |str| -> str) needs { folio.sys.Sys } {
     let _ = folio.sys.make_dirs(folio.text.parent_of(s.settings))
-    let _ = folio.sys.replace_file(s.settings, with_opened(folio.sys.read_text(s.settings), plugin, ids))
+    let lock = folio.sys.lock("${s.settings}.lock")
+    let error: i64 = 0
+    let now = folio.sys.read_whole(s.settings, mut error)
+    if error == 0 { let _ = folio.sys.replace_file(s.settings, change(std.text.from_utf8_lossy(now.view_of()))) }
+    folio.sys.unlock(lock)
 }
 
 /// Remembers that an item was opened. To be called when it is asked for, not once it is open: a
@@ -696,8 +703,9 @@ pub fn Plugins.forget(mut s: Plugins, path: str) needs { folio.sys.Sys } {
 /// Before there were plugins, Folio itself remembered the machines that were opened, by the names that
 /// the plugin has for them.
 priv fn Plugins.migrate(mut s: Plugins) needs { folio.sys.Sys } {
-    let text = folio.sys.read_text(s.settings)
-    if !text.contains("[opened-machines]") { return }
+    if folio.sys.read_text(s.settings).contains("[opened-machines]") { s.change() { text => migrated(text) } }
+}
+priv fn migrated(text: str) -> str {
     let old = array(text, "opened-machines", "", "host")
     let out: Vec<str> = []
     let here = false
@@ -707,7 +715,7 @@ priv fn Plugins.migrate(mut s: Plugins) needs { folio.sys.Sys } {
     }
     let rest = std.text.join(out, "\n")
     if array(rest, "opened", "tailscale\\", "id").is_empty() { rest = with_opened(rest, "tailscale", old) }
-    let _ = folio.sys.replace_file(s.settings, rest)
+    rest
 }
 
 // ---- tests, with plugins in a folder below /tmp
@@ -892,6 +900,30 @@ priv fn Trial.menu(t: Trial, files: [(str, str)]) -> Vec<str> {
     let out: Vec<str> = []
     for e in t.s.entries(paths, kinds) { out.push("${if e.share { "share" } else { "main" }}:${e.label}") }
     out
+}
+
+linear struct Setter { path: str }
+test "what is remembered and other settings don't undo each other" {
+    provide { std.Unsafe, folio.sys.Sys, std.sys.Threads.Live } {
+        let t = trial("both")
+        // As another Folio would, at the same time.
+        match std.sys.Thread.spawn(Setter { path: t.s.settings.clone() }, std.sys.Thread.Options {}, { move x => set_many(move x) }) {
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Setter { .. } = move arg },
+            .Ok(other) => {
+                for i in 0..100 { t.s.keep("tailscale", ["m$i"]) }
+                let _ = other.join()
+                let text = folio.sys.read_text(t.s.settings)
+                assert array(text, "opened", "tailscale\\", "id") == ["m99"]
+                for i in 0..100 { assert text.contains("key$i=$i\n") }
+            },
+        }
+        t.end()
+    }
+}
+priv fn set_many(move x: Setter) needs { folio.sys.Sys } {
+    let Setter { path } = move x
+    let s = folio.settings.at(path)
+    for i in 0..100 { s.set("General", "key$i", "$i") }
 }
 
 test "menus have the actions for what is selected" {

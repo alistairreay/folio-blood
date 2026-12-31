@@ -121,6 +121,8 @@ pub fn Pages.extent(p: Pages) -> (f64, f64) {
     if p.sizes.is_empty() { return (0.0, 0.0) }
     (std.num.max(p.widest * p.scale, p.view.w), p.tops[p.sizes.len()] * p.scale + (p.sizes.len() - 1).to_f64() * GAP)
 }
+/// How wide the widest page is.
+pub fn Pages.wide(p: Pages) -> f64 { p.widest * p.scale }
 priv fn Pages.top(p: Pages, n: u64) -> f64 { p.tops[n] * p.scale + n.to_f64() * GAP }
 priv fn Pages.box(p: Pages, n: u64) -> folio.scene.Box {
     let (w, h) = p.sizes[n]

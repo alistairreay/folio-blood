@@ -1,0 +1,422 @@
+/// How `folio preview` looks: the bar with the file's name, what the file shows, and the controls of
+/// what plays.
+namespace folio.viewer
+
+/// What was drawn last, to tell what has to be drawn again.
+struct Drawn {
+    page: u32 = 0,
+    /// Where the pages of a PDF were drawn from, and what was seen of them then.
+    base: f64 = 0.0,
+    from: f64 = 0.0,
+    /// The blocks of a text: which one each layer has, and how it looked.
+    blocks: [Block; 5] = [Block {}; 5],
+    over: u32 = 0,
+    head: u32 = 0,
+    plays: u32 = 0,
+    bars: [u32; 2] = [0; 2],
+    /// Where the slider goes from its beginning to its end, on the window.
+    track: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+}
+@derive(Copy, Eq)
+struct Block { number: u64 = 0, look: u32 = 0 }
+
+@inline
+priv fn mixed(values: [u32]) -> u32 { let h: u32 = 1; for v in values { h = folio.scene.stir(h, v) }; h | 1 }
+@inline
+priv fn part_of(v: f64) -> u32 { ((v * 64.0).to_i64() & 0xffff_ffff).to_u32() }
+
+/// Draws what changed.
+pub fn View.draw(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    if k.ink.full() { k.ink.forget(); v.epoch += 1 }
+    let scale = v.scale
+    v.scene.scale = scale
+    v.scene.w = (v.wide * scale + 0.5).floor().to_i32()
+    v.scene.h = (v.high * scale + 0.5).floor().to_i32()
+    v.scene.page = k.theme.dark
+    k.ink.scale = scale
+    v.arrange(mut k)
+    v.draw_page(mut k)
+    v.draw_blocks(mut k)
+    v.draw_over(mut k)
+    v.draw_bar(mut k, DOWN, v.down.at, v.down.most, v.room.h)
+    v.draw_bar(mut k, ACROSS, v.across.at, v.across.most, v.room.w)
+    v.draw_head(mut k)
+    v.draw_plays(mut k)
+    let whole = v.whole()
+    let pop = std.mem.replace(mut v.pop, folio.popup.Popup.new())
+    pop.draw(mut v.scene, TOP, mut k, whole, whole, v.epoch.to_u64())
+    v.pop = pop
+}
+
+// ---- the bar
+
+fn View.summary(v: View, w: folio.words.Words) -> str {
+    let kind = v.item.kind(v.types)
+    match kind {
+        .Broken => w.tr("Broken link"),
+        .Loop => w.tr("Link loop"),
+        .Unreadable => w.tr("Unreadable link"),
+        .Folder => { let n = v.item.seen.count.to_i64(); if n < 0 { w.tr("Folder") } else if n == 0 { w.tr("Folder · Empty") } else { w.many("Folder · %Ln items", n) } },
+        // Until the type's name is known there is nothing to say; that takes a moment at most.
+        _ => if v.titles.lookup(v.item.mime()) is .Some(title) { w.fill(w.tr("%1 · %2"), [title.clone(), w.size(v.item.row().size)]) } else { "" },
+    }
+}
+
+priv fn View.draw_head(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    let hover = if v.over <= CLOSE && v.hand.finger < 0 { v.over } else { 0 }
+    let state = mixed([v.epoch, v.version, v.item.index.to_u32(), v.item.count().to_u32(), v.titles.len().to_u32(), hover])
+    if state == v.drawn.head { return }
+    v.drawn.head = state
+    let t = k.theme.clone()
+    let whole = v.whole()
+    let high = View.head_high(k)
+    let l = std.mem.replace(mut v.scene.layers[HEAD], folio.scene.Layer {})
+    l.begin(v.scale)
+    l.ground = t.ground
+    l.box = l.area(folio.scene.box(0.0, 0.0, v.wide, high))
+    l.fill(l.area(folio.scene.box(0.0, high - 1.0, v.wide, 1.0)), folio.theme.over(t.ground, t.ink, 0.12))
+
+    let size = k.at(36.0)
+    let y = ((high - size) / 2.0).floor()
+    let x = v.wide - 12.0 - 4.0 * size - 36.0
+    let end = x - 12.0
+    for (what, icon) in [(PREVIOUS, k.backward()), (NEXT, k.onward()), (OPEN, .Open), (CLOSE, .Close)] {
+        let b = k.side(folio.scene.box(x, y, size, size), whole)
+        l.part()
+        folio.controls.icon_button(mut l, mut k, b, icon, 18.0, folio.controls.State { hover: hover == what, off: v.is_off(what) })
+        l.hit(l.area(b), what)
+        x += size + 12.0
+    }
+    if v.item.count() > 0 {
+        let small = k.style(12.0, t.second)
+        let count = k.words.fill(k.tr("%1 of %2"), [k.words.integer(v.item.index.to_i64() + 1), k.words.integer(v.item.count().to_i64())])
+        let w = k.ink.width(count, small).ceil()
+        if v.item.count() > 1 && w + 4.0 * size + 160.0 <= v.wide - 36.0 {
+            l.part()
+            let _ = k.ink.label(mut l, k.side(folio.scene.box(end - w, 0.0, w, high), whole), count, small, k.near())
+            end -= w + 12.0
+        }
+        let name = k.bold(15.0, t.bright)
+        let (first, second) = (k.ink.line_height(name.size), k.ink.line_height(small.size))
+        let top = ((high - first - 2.0 - second) / 2.0 + 0.5).floor()
+        let wide = std.num.max(end - 24.0, 0.0)
+        l.part()
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(24.0, top, wide, first), whole), folio.text.name_of(v.path), name, k.near(), true)
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(24.0, top + first + 2.0, wide, second), whole), v.summary(k.words), small, k.near())
+    }
+    l.end()
+    v.scene.layers[HEAD] = l
+}
+
+// ---- the controls
+
+/// A time as "1:05" or "1:02:03".
+priv fn clock(w: folio.words.Words, ms: i64) -> str {
+    let s = std.num.max(ms, 0) / 1000
+    let two = "${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+    if s < 3600 { return w.digits("${s / 60}:$two") }
+    w.digits("${s / 3600}:${if s / 60 % 60 < 10 { "0" } else { "" }}${s / 60 % 60}:$two")
+}
+
+/// Time runs from left to right in every language.
+priv fn View.draw_plays(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    if !v.is_media() { v.scene.layers[PLAYS].shown = false; v.drawn.plays = 0; return }
+    let t = k.theme.clone()
+    let now = v.playing.clone()
+    let small = k.style(12.0, t.ink)
+    let (gone, all) = (clock(k.words, now.position), clock(k.words, now.duration))
+    let size = k.at(36.0)
+    let left = 16.0 + size + 12.0
+    let from = left + k.ink.width(gone, small).ceil() + 12.0
+    let to = v.wide - 24.0 - k.ink.width(all, small).ceil() - 12.0
+    let high = plays_high(k)
+    let top = v.high - high
+    // The knob stays within.
+    let track = folio.scene.box(from + 13.0, top, std.num.max(to - from - 26.0, 1.0), high)
+    v.drawn.track = track
+    let part = if now.duration > 0 { std.num.clamp(now.position.to_f64() / now.duration.to_f64(), 0.0, 1.0) } else { 0.0 }
+    let hover = v.over == PLAY && v.hand.finger < 0
+    let held = v.hand.doing == .Sliding
+    let state = mixed([v.epoch, (track.w * part * v.scale).to_u32(), (now.position / 1000).to_u32(), (now.duration / 1000).to_u32(), if now.playing { 1 } else { 0 }, if hover { 1 } else { 0 }, if held { 1 } else { 0 }])
+    if state == v.drawn.plays { return }
+    v.drawn.plays = state
+    let l = std.mem.replace(mut v.scene.layers[PLAYS], folio.scene.Layer {})
+    l.begin(v.scale)
+    l.ground = t.ground
+    let own = folio.scene.box(0.0, top, v.wide, high)
+    l.box = l.area(own)
+    let b = folio.scene.box(16.0, top + ((high - size) / 2.0).floor(), size, size)
+    folio.controls.icon_button(mut l, mut k, b, if now.playing { .Pause } else { .Play }, 18.0, folio.controls.State { hover })
+    l.hit(l.area(b), PLAY)
+    l.part()
+    let _ = k.ink.label(mut l, folio.scene.box(left, top, from - left, high), gone, small, .Left)
+    l.part()
+    let _ = k.ink.label(mut l, folio.scene.box(to + 12.0, top, v.wide - to, high), all, k.style(12.0, t.second), .Left)
+    l.part()
+    let on = now.duration > 0
+    let color = if on { t.accent } else { folio.theme.over(t.ground, t.ink, 0.42) }
+    let middle = top + (high / 2.0).floor()
+    let x = track.x + track.w * part
+    l.round(mut k.ink.masks, l.area(folio.scene.box(from + 6.0, middle - 2.0, to - from - 12.0, 4.0)), 2.0 * v.scale, if on { folio.theme.over(t.ground, color, 0.33) } else { color })
+    l.lift()
+    if on { l.round(mut k.ink.masks, l.area(folio.scene.box(from + 6.0, middle - 2.0, x - from - 6.0, 4.0)), 2.0 * v.scale, color) }
+    l.lift()
+    let r = if held { 9.0 } else { 7.0 }
+    l.round(mut k.ink.masks, l.area(folio.scene.box(x - r, middle - r, 2.0 * r, 2.0 * r)), r * v.scale, color)
+    if on { l.hit(l.area(folio.scene.box(from, top, to - from, high)), SLIDER) }
+    l.end()
+    v.scene.layers[PLAYS] = l
+}
+
+// ---- the contents
+
+priv fn View.draw_page(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    let l = std.mem.replace(mut v.scene.layers[PAGE], folio.scene.Layer {})
+    let b = v.room
+    let state = mixed([v.epoch, v.fresh, v.version, part_of(v.zoom), part_of(b.w), part_of(b.h)])
+    if v.pages is .Some(p) {
+        // Drawn again only when it has gone some way.
+        let far = (v.down.at - v.drawn.from).abs() > b.h / 4.0
+        if state != v.drawn.page || far || part_of(v.across.at) != v.drawn.over {
+            v.drawn.page = state
+            v.drawn.from = v.down.at
+            v.drawn.base = (v.down.at / 4096.0).floor() * 4096.0
+            l.begin(v.scale)
+            l.ground = k.theme.dark
+            p.draw(mut l, v.drawn.base, k.theme.accent)
+            l.end()
+        }
+        l.at = folio.scene.Spot { x: l.px(b.x) - l.px(v.across.at), y: l.px(b.y) + l.px(v.drawn.base) - l.px(v.down.at) }
+    } else {
+        let large = v.is_picture() && std.num.max(v.own_w, v.own_h) * v.zoom * v.scale > FARTHEST
+        if large { state = mixed([state, part_of(v.across.at), part_of(v.down.at)]) }
+        if state != v.drawn.page {
+            v.drawn.page = state
+            l.begin(v.scale)
+            l.ground = k.theme.dark
+            v.draw_contents(mut l, mut k, large)
+            l.end()
+        }
+        l.at = folio.scene.Spot { x: l.px(b.x) - (if large { 0 } else { l.px(v.across.at) }), y: l.px(b.y) - (if large { 0 } else { l.px(v.down.at) }) }
+    }
+    l.shown = true
+    l.box = l.area(b)
+    v.scene.layers[PAGE] = l
+}
+
+/// All that isn't a long text or a PDF. `large` says that only what is seen is drawn, from the corner
+/// of the view.
+priv fn View.draw_contents(mut v: View, mut l: folio.scene.Layer, mut k: folio.kit.Kit, large: bool) needs { folio.sys.Sys } {
+    if v.item.count() == 0 { return }
+    let b = folio.scene.box(0.0, 0.0, v.room.w, v.room.h)
+    match v.item.viewer {
+        .Image | .Animated => {
+            let s = if v.frame.picture != 0 { v.frame } else { v.still }
+            if s.picture == 0 { return }
+            if large { v.draw_large(mut l, s) } else { l.show(s.picture - 1, l.area(v.picture_box()), all_of(s), 255, v.frames) }
+        },
+        .Video => if v.frame.picture != 0 { l.show(v.frame.picture - 1, l.area(within(b, v.playing.w.to_f64(), v.playing.h.to_f64(), 1e9)), all_of(v.frame), 255, v.frames) },
+        .Audio => v.draw_sound(mut l, mut k, b),
+        .Folder => v.draw_folder(mut l, mut k, b),
+        .Thumbnail | .Other => v.draw_other(mut l, mut k, b),
+        _ => {},
+    }
+}
+priv fn all_of(s: Shown) -> folio.scene.Area { folio.scene.Area { x0: 0, y0: 0, x1: s.w, y1: s.h } }
+/// The middle of a box, as large as something of that shape fits, and at most `most` times its size.
+priv fn within(b: folio.scene.Box, w: f64, h: f64, most: f64) -> folio.scene.Box {
+    let by = std.num.min(most, std.num.min(b.w / std.num.max(w, 1.0), b.h / std.num.max(h, 1.0)))
+    let m = b.middle(w * by, h * by)
+    folio.scene.box(m.x.floor(), m.y.floor(), m.w, m.h)
+}
+
+/// A picture that is so large that places in it can't be told in a layer: only its pixels that are
+/// seen, each as large as it is.
+priv fn View.draw_large(v: View, mut l: folio.scene.Layer, s: Shown) {
+    let b = v.picture_box()
+    let (x, y) = (b.x - v.across.at, b.y - v.down.at)
+    let (kx, ky) = (b.w / s.w.to_f64(), b.h / s.h.to_f64())
+    let x0 = std.num.max(((0.0 - x) / kx).floor(), 0.0)
+    let y0 = std.num.max(((0.0 - y) / ky).floor(), 0.0)
+    let x1 = std.num.min(((v.room.w - x) / kx).ceil(), s.w.to_f64())
+    let y1 = std.num.min(((v.room.h - y) / ky).ceil(), s.h.to_f64())
+    if x1 <= x0 || y1 <= y0 { return }
+    l.show(s.picture - 1, l.area(folio.scene.box(x + x0 * kx, y + y0 * ky, (x1 - x0) * kx, (y1 - y0) * ky)), folio.scene.Area { x0: x0.to_i32(), y0: y0.to_i32(), x1: x1.to_i32(), y1: y1.to_i32() })
+}
+
+priv fn View.draw_sound(mut v: View, mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    if !v.playing.problem.is_empty() { return }
+    let cover = if v.small.is_empty() { Shown {} } else { v.small[0] }
+    let title = k.bold(16.0, t.bright)
+    let artist = k.style(13.0, t.second)
+    let size: f64 = if cover.picture != 0 { 320.0 } else { 120.0 }
+    let (first, second) = (k.ink.line_height(title.size), k.ink.line_height(artist.size))
+    let high = size + 16.0 + first + if v.playing.artist.is_empty() { 0.0 } else { 16.0 + second }
+    let y = ((b.h - high) / 2.0).floor()
+    let art = folio.scene.box(((b.w - size) / 2.0).floor(), y, size, size)
+    if cover.picture != 0 { l.show(cover.picture - 1, l.area(within(art, cover.w.to_f64(), cover.h.to_f64(), 1e9)), all_of(cover)) }
+    else if !cover.waits { k.icon(mut l, .Audio, art, size, t.accent, 1.2) }
+    y += size + 16.0
+    let name = if v.playing.title.is_empty() { folio.text.name_of(v.path) } else { v.playing.title.clone() }
+    let _ = k.ink.label(mut l, folio.scene.box(24.0, y, b.w - 48.0, first), name, title, .Center)
+    y += first + 16.0
+    let _ = k.ink.label(mut l, folio.scene.box(24.0, y, b.w - 48.0, second), v.playing.artist, artist, .Center)
+}
+
+priv fn View.draw_folder(mut v: View, mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let st = k.style(13.0, t.second)
+    let line = k.ink.line_height(st.size)
+    let n = v.item.seen.peek.len()
+    let size: f64 = if n > 0 { 165.0 } else { 120.0 }
+    let y = ((b.h - size - 18.0 - line) / 2.0).floor()
+    if v.item.seen.count >= 0 && n == 0 { k.icon(mut l, .Folder, folio.scene.box(0.0, y, b.w, size), size, t.accent, 1.1) }
+    let whole = n.to_f64() * 236.0 - 16.0
+    let x = ((b.w - whole) / 2.0).floor()
+    for i in 0..v.small.len() {
+        let s = v.small[i]
+        let own = k.side(folio.scene.box(x + i.to_f64() * 236.0, y, 220.0, 165.0), b)
+        if s.picture == 0 { continue }
+        // Cut to the shape all of them have.
+        let (w, h) = (s.w.to_f64(), s.h.to_f64())
+        let by = std.num.max(220.0 / w, 165.0 / h)
+        let (cw, ch) = (std.num.min((220.0 / by + 0.5).to_i32(), s.w), std.num.min((165.0 / by + 0.5).to_i32(), s.h))
+        let (cx, cy) = ((s.w - cw) / 2, (s.h - ch) / 2)
+        l.show(s.picture - 1, l.area(own), folio.scene.Area { x0: cx, y0: cy, x1: cx + cw, y1: cy + ch })
+    }
+    let _ = k.ink.label(mut l, folio.scene.box(24.0, y + size + 18.0, b.w - 48.0, line), k.words.contents(v.item.seen.count.to_i64()), st, .Center)
+}
+
+/// The largest thumbnail there is, or what kind of file it is and how it can be opened.
+priv fn View.draw_other(mut v: View, mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box) needs { folio.sys.Sys } {
+    let s = if v.small.is_empty() { Shown { waits: v.begins != 0 || v.item.reading } } else { v.small[0] }
+    if s.picture != 0 { l.show(s.picture - 1, l.area(within(b.inset(32.0, 32.0), s.w.to_f64(), s.h.to_f64(), 1e9)), all_of(s)); return }
+    let t = k.theme.clone()
+    let st = k.style(13.0, t.second)
+    let line = k.ink.line_height(st.size)
+    let dead = v.item.is_dead()
+    let size = std.num.min(120.0, std.num.max(48.0, (b.h * 0.25).floor()))
+    let word = if dead { v.summary(k.words) } else { std.text.upper(folio.text.extension(folio.text.name_of(v.path))) }
+    let hint = if dead { "" } else if s.waits { k.tr("Making a preview…") } else { k.tr("No preview for this type. Press ⏎ to open it.") }
+    let wide = std.num.max(b.w - 48.0, 1.0)
+    let lines = if hint.is_empty() { 0.0 } else { k.ink.paragraph_height(wide, hint, st) }
+    let target = folio.text.shorten(v.item.target, k.home)
+    let high = size + (if word.is_empty() { 0.0 } else { 14.0 + line }) + (if target.is_empty() { 0.0 } else { 14.0 + line }) + (if lines > 0.0 { 14.0 + lines } else { 0.0 })
+    let y = ((b.h - high) / 2.0).floor()
+    k.icon(mut l, folio.kit.icon_of(v.item.kind(v.types)), folio.scene.box(0.0, y, b.w, size), size, t.second, 1.1)
+    y += size + 14.0
+    if !word.is_empty() { let _ = k.ink.label(mut l, folio.scene.box(24.0, y, wide, line), word, k.bold(13.0, t.accent), .Center); y += line + 14.0 }
+    if !target.is_empty() {
+        let ink = k.style(13.0, t.ink)
+        let label = k.tr("Target")
+        let most = std.num.max(std.num.min(b.w - 96.0, 640.0), 0.0)
+        let first = k.ink.width(label, st).ceil()
+        let w = std.num.min(first + 8.0 + k.ink.width(target, ink).ceil(), most)
+        let x = ((b.w - w) / 2.0).floor()
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(x, y, first, line), b), label, st, k.near())
+        let _ = k.ink.label(mut l, k.side(folio.scene.box(x + first + 8.0, y, std.num.max(w - first - 8.0, 0.0), line), b), target, ink, k.near(), true)
+    }
+    if !hint.is_empty() {
+        for (from, end) in k.ink.wrap(hint, st, wide) { let _ = k.ink.label(mut l, folio.scene.box(24.0, y, wide, line), std.text.trim(hint[from..end]).clone(), st, .Center); y += line }
+    }
+}
+
+/// The blocks of a text that are seen, the one above them, whose last lines may reach into them, and
+/// the one below, unless this frame had enough to do.
+priv fn View.draw_blocks(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    let show: [bool; 5] = [false; 5]
+    let size = (std.num.max(v.room.h, 100.0) / 2.0).ceil()
+    if v.is_text() && v.paper.high > 0.0 {
+        let last = (v.paper.high / size).floor().to_u64()
+        let from = ((v.down.at - MARGIN) / size).floor()
+        let first = if from < 1.0 { 0 } else { from.to_u64() - 1 }
+        let end = std.num.min(std.num.max((v.down.at - MARGIN + v.room.h) / size, 0.0).floor().to_u64(), last)
+        let left = v.text_left()
+        let drew = false
+        for n in first..std.num.min(end + 1, last) + 1 {
+            let at = n % BLOCKS
+            let (top, foot) = (n.to_f64() * size, (n + 1).to_f64() * size)
+            let new = Block { number: n, look: mixed([v.epoch, v.version, v.paper.look_of(top, foot)]) }
+            if v.drawn.blocks[at] != new {
+                if n > end && drew { v.dirty = true; continue }
+                drew = true
+                v.drawn.blocks[at] = new
+                let l = std.mem.replace(mut v.scene.layers[BLOCK + at], folio.scene.Layer {})
+                l.begin(v.scale)
+                v.paper.draw(mut l, mut k, left, top, foot)
+                l.end()
+                v.scene.layers[BLOCK + at] = l
+            }
+            show[at] = true
+        }
+    }
+    for n in 0..BLOCKS {
+        let l = BLOCK + n
+        if !show[n] { if v.is_text() { v.scene.layers[l].shown = false } else { v.scene.layers[l].empty(); v.drawn.blocks[n] = Block {} }; continue }
+        v.scene.layers[l].shown = true
+        v.scene.layers[l].box = v.scene.layers[l].area(v.room)
+        v.scene.layers[l].at = folio.scene.Spot { x: v.scene.layers[l].px(v.room.x), y: v.scene.layers[l].px(v.room.y + MARGIN) - v.scene.layers[l].px(v.down.at) + v.scene.layers[l].px(v.drawn.blocks[n].number.to_f64() * size) }
+    }
+}
+
+/// What stays while the contents move: why they can't be shown, and the number of the page.
+priv fn View.draw_over(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
+    let problem = if v.failed { k.tr("Couldn't read this picture.") } else { k.words.say(v.playing.problem) }
+    let label = v.note.clone()
+    if v.pages is .Some(p) {
+        if p.problem is .Some(why) { problem = k.words.fill(k.tr("Couldn't open this PDF: %1"), [why.clone()]) }
+        if label.is_empty() && p.count() > 1 { label = k.words.fill(k.tr("Page %1 of %2"), [k.words.integer(p.current().to_i64() + 1), k.words.integer(p.count().to_i64())]) }
+    }
+    if problem.is_empty() && label.is_empty() { v.scene.layers[OVER].empty(); return }
+    let t = k.theme.clone()
+    let l = std.mem.replace(mut v.scene.layers[OVER], folio.scene.Layer {})
+    l.begin(v.scale)
+    l.box = l.area(v.room)
+    let b = v.room
+    if !problem.is_empty() {
+        let st = k.style(13.0, t.ink)
+        let wide = std.num.max(b.w - 96.0, 40.0)
+        let lines = k.ink.wrap(problem, st, wide)
+        let step = k.ink.line_height(st.size)
+        let y = b.y + ((b.h - step * lines.len().to_f64()) / 2.0).floor()
+        for (from, end) in lines { let _ = k.ink.label(mut l, folio.scene.box(b.x + 48.0, y, wide, step), std.text.trim(problem[from..end]).clone(), st, .Center); y += step }
+    }
+    if !label.is_empty() {
+        let st = k.style(12.0, t.second)
+        let w = std.num.min(k.ink.width(label, st).ceil(), std.num.max(b.w - 52.0, 1.0))
+        let high = k.ink.line_height(st.size) + 10.0
+        let own = k.side(folio.scene.box(b.right() - 16.0 - w - 20.0, b.bottom() - 16.0 - high, w + 20.0, high), b)
+        l.round(mut k.ink.masks, l.area(own), k.corner(4.0) * v.scale, t.ground)
+        l.lift()
+        let _ = k.ink.label(mut l, own.inset(10.0, 5.0), label, st, .Center)
+    }
+    l.end()
+    v.scene.layers[OVER] = l
+}
+
+/// A scroll bar, drawn once and then only moved.
+priv fn View.draw_bar(mut v: View, mut k: folio.kit.Kit, n: u64, at: f64, most: f64, room: f64) {
+    let long = if most > 1.0 { folio.rows.bar_height(room, most) } else { 0.0 }
+    if long == 0.0 || v.bars_until == 0 { v.scene.layers[n].shown = false; return }
+    let what = if n == DOWN { BAR_DOWN } else { BAR_ACROSS }
+    let held = v.hand.doing == .Bar && v.hand.what == what
+    let state = mixed([v.epoch, (long * v.scale).to_u32(), if held { 1 } else { 0 }])
+    let l = std.mem.replace(mut v.scene.layers[n], folio.scene.Layer {})
+    let (w, h): (f64, f64) = if n == DOWN { (8.0, long) } else { (long, 8.0) }
+    if v.drawn.bars[n - DOWN] != state {
+        v.drawn.bars[n - DOWN] = state
+        l.begin(v.scale)
+        let own = if n == DOWN { folio.scene.box(2.0, 0.0, 4.0, h) } else { folio.scene.box(0.0, 2.0, w, 4.0) }
+        l.round(mut k.ink.masks, l.area(own), k.corner(2.0) * v.scale, folio.theme.over(k.theme.dark, k.theme.ink, if held { 0.5 } else { 0.28 }))
+        l.hit(l.area(folio.scene.box(0.0, 0.0, w, h)), what)
+        l.end()
+    }
+    let along = 2.0 + (room - 4.0 - long) * at / most
+    let b = v.room
+    let (x, y) = if n == DOWN { (if k.words.mirrored { b.x } else { b.right() - 8.0 }, b.y + along) } else { (b.x + along, b.bottom() - 8.0) }
+    l.shown = true
+    l.at = folio.scene.Spot { x: l.px(x), y: l.px(y) }
+    l.box = folio.scene.Area { x0: l.at.x, y0: l.at.y, x1: l.at.x + l.px(w), y1: l.at.y + l.px(h) + 1 }.and(l.area(b))
+    v.scene.layers[n] = l
+}
