@@ -25,6 +25,8 @@ pub enum Over {
     /// Beside the last column.
     Blank(u64),
     Slider(u64, Which),
+    /// The scroll bar below the columns.
+    Below(u64),
     Details(u64, u32, u32),
     Top(u32, u32),
 }
@@ -42,10 +44,11 @@ priv const HALF: u64 = 3
 priv const LISTS: u64 = 12
 priv const FRAME: u64 = LISTS * SLOT
 priv const DETAILS: u64 = FRAME + 1
-priv const NOTE: u64 = FRAME + 2
-priv const BAND: u64 = FRAME + 3
-priv const PILL: u64 = FRAME + 4
-priv const EACH: u64 = FRAME + 5
+priv const BELOW: u64 = FRAME + 2
+priv const NOTE: u64 = FRAME + 3
+priv const BAND: u64 = FRAME + 4
+priv const PILL: u64 = FRAME + 5
+priv const EACH: u64 = FRAME + 6
 /// The bar at the foot of a file dialog.
 priv const ASK: u64 = HALF + 2 * EACH
 /// Menus, dialogs, help and tooltips lie on top of all.
@@ -116,6 +119,8 @@ pub struct Front {
     /// The keyboard was used last, and so the cursor shows, not what the pointer is on.
     pub keyboard: bool = true,
     pub over: Over = .Nothing,
+    /// Whether that is a scroll bar which is held.
+    pub sliding: bool = false,
     /// Since when it is there, for the words about buttons.
     pub rest: folio.tips.Rest = folio.tips.Rest.new(),
     /// Goes up when everything has to be drawn anew: another scale, theme or language.
@@ -291,6 +296,7 @@ pub fn Front.split(mut f: Front, mut d: folio.desk.Desk) {
 /// Takes the second pane away, and answers which that was.
 pub fn Front.unsplit(mut f: Front, mut d: folio.desk.Desk) -> u64 {
     f.active = 0
+    f.over = .Nothing
     let gone = f.halves.try_pop() ?? return 0
     let h = gone
     h.pane.close(mut d)
@@ -399,6 +405,7 @@ priv fn Front.draw_half(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.De
         let at = slot(i, s)
         let next = if c < n { f.halves[i].pane.trail[c].next.clone() } else { "" }
         let own = look.of(w, f.over, i, next, f.keyboard)
+        own.bar = f.bar(.Slider(i, w), f.column(i, w).scroll)
         let grid = f.halves[i].pane.grid
         let mode = f.halves[i].pane.mode
         let epoch = f.epoch
@@ -411,9 +418,23 @@ priv fn Front.draw_half(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.De
     }
     for s in 0..LISTS { if !used[s] { f.halves[i].slots[s] = 0; leave(mut f.scene.layers, slot(i, s)) } }
     f.draw_details(mut k, i, scale)
+    f.draw_below(mut k, i, scale)
     f.draw_note(mut k, d, i, scale)
     f.draw_band(mut k, i, scale)
     f.draw_pill(mut k, d, i, scale)
+}
+
+priv fn Front.bar(f: Front, over: Over, s: folio.scroll.Scroll) -> folio.rows.Bar { if f.over == over && f.sliding { .Held } else if f.over == over || s.shows() { .Shown } else { .Hidden } }
+/// The scroll bar of the columns.
+priv fn Front.draw_below(mut f: Front, mut k: folio.kit.Kit, i: u64, scale: f64) {
+    let n = layer(i, BELOW)
+    if f.halves[i].pane.mode != .Columns { f.scene.layers[n].shown = false; return }
+    let view = f.halves[i].pane.view
+    let area = f.scene.layers[n].area(view)
+    let s = f.halves[i].pane.across
+    let bar = f.bar(.Below(i), s)
+    let at = (s.at, s.most)
+    slider(mut f.scene.layers[n], mut k, at, view, true, bar, mut f.halves[i].pane.across_drawn, area, scale)
 }
 
 /// What the lists of a half have in common.
@@ -715,26 +736,37 @@ pub fn Front.under(f: Front, x: f64, y: f64) -> Over {
             let i = (n - HALF) / EACH
             let part = (n - HALF) % EACH
             if part == FRAME { return if y < f.halves[i].head - 16.0 && y >= f.bar_height() { .Banner(i, what, which) } else { .Bar(i, what, which) } }
-            if part == DETAILS { return .Details(i, what, which) }
+            if part == DETAILS && !f.is_below(i, x, y) { return .Details(i, what, which) }
         }
     }
     for i in 0..f.halves.len() {
         if !f.halves[i].box.has(x, y) { continue }
         if y < f.bar_height() { return .Bar(i, 0, 0) }
         if !f.halves[i].pane.view.has(x, y) { return .Banner(i, 0, 0) }
-        if f.halves[i].pane.mode == .Columns {
-            for c in 0..f.halves[i].pane.trail.len() { if f.halves[i].pane.trail[c].box.has(x, y) { return f.in_list(i, .Trail(c), x, y) } }
-            if f.halves[i].pane.inside.box.has(x, y) { return f.in_list(i, .Inside, x, y) }
+        if f.is_below(i, x, y) { return .Below(i) }
+        let over = f.beneath(i, x, y)
+        if over is .File(_, w, _, _) | .Empty(_, w) {
+            let c = f.column(i, w)
+            if c.scroll.most > 0.5 && (if f.mirrored { x < c.box.x + 8.0 } else { x >= c.box.right() - 8.0 }) { return .Slider(i, w) }
         }
-        return if f.halves[i].pane.here.box.has(x, y) { f.in_list(i, .Here, x, y) } else { .Blank(i) }
+        return over
     }
     .Nothing
+}
+/// Whether that is on the scroll bar below the columns.
+priv fn Front.is_below(f: Front, i: u64, x: f64, y: f64) -> bool { let p = f.halves[i].pane; p.mode == .Columns && p.across.most > 0.5 && p.view.has(x, y) && y >= p.view.bottom() - 8.0 }
+/// What there is at a place among the files, whether or not a scroll bar is over it.
+pub fn Front.beneath(f: Front, i: u64, x: f64, y: f64) -> Over {
+    if f.halves[i].pane.mode == .Columns {
+        for c in 0..f.halves[i].pane.trail.len() { if f.halves[i].pane.trail[c].box.has(x, y) { return f.in_list(i, .Trail(c), x, y) } }
+        if f.halves[i].pane.inside.box.has(x, y) { return f.in_list(i, .Inside, x, y) }
+    }
+    if f.halves[i].pane.here.box.has(x, y) { f.in_list(i, .Here, x, y) } else { .Blank(i) }
 }
 priv fn Front.bar_height(f: Front) -> f64 { if f.halves.is_empty() { 0.0 } else { f.halves[0].bar_high } }
 
 priv fn Front.in_list(f: Front, i: u64, w: Which, x: f64, y: f64) -> Over {
     let c = f.column(i, w).box
-    if f.column(i, w).bar_until != 0 && (if f.mirrored { x < c.x + 8.0 } else { x >= c.x + c.w - 8.0 }) { return .Slider(i, w) }
     let row = f.row_at(i, w, x - c.x, y - c.y + f.column(i, w).scroll.at)
     if row < 0 { return .Empty(i, w) }
     let arrow = false

@@ -102,7 +102,7 @@ test "the graphics processor draws what the software draws" {
             let what = "${mode.name()} at $scale"
             let .Some(t) = g.target(r.front.scene.w, r.front.scene.h) else { assert false; return }
             for step in 0..4 {
-                if step > 0 { r.front.halves[0].pane.here.scroll.jump(step.to_f64() * 333.3); r.front.halves[0].pane.here.bar_until = r.now + 1000 }
+                if step > 0 { r.front.halves[0].pane.here.scroll.jump(step.to_f64() * 333.3); r.front.halves[0].pane.here.scroll.drag(0.0, 0) }
                 r.draw()
                 r.compare(mut g, t, 0, "$what, scrolled $step")
             }
@@ -147,9 +147,9 @@ test "scrolling sends nothing but what comes into reach, a few rows at a time" {
             let r = rig(1000, mode, 1024.0, 768.0, 2.0)
             let .Some(t) = g.target(r.front.scene.w, r.front.scene.h) else { assert false; return }
             let (quiet, busiest, most, all, blend): (u32, u64, u64, u64, i64) = (0, 0, 0, 0, 0)
-            r.front.halves[0].pane.here.bar_until = 1000000
             for step in 0..240 {
                 r.front.halves[0].pane.here.scroll.jump(step.to_f64() * 12.0)
+                r.front.halves[0].pane.here.scroll.drag(0.0, 0)
                 r.draw()
                 let (draws, sent) = (g.draws, g.sent)
                 g.paint(r.front.scene, mut r.kit.ink, 1, t, 0)
@@ -199,7 +199,7 @@ test "a buffer that is brought up to date shows what is painted anew" {
                 let by = match step % 7 { 0 => 3.0, 1 => 17.4, 2 => 0.4, 3 => 83.0, 4 => 0.0 - 30.0, 5 => 0.0 - 1.0, _ => 5.0 }
                 at = std.num.max(at + by, 0.0)
                 r.front.halves[0].pane.here.scroll.jump(at)
-                r.front.halves[0].pane.here.bar_until = if step % 10 == 9 { 0 } else { r.now + 1000 }
+                if step % 10 != 9 { r.front.halves[0].pane.here.scroll.drag(0.0, 0) }
                 if step % 11 == 5 { r.front.over = .File(0, .Here, (at / 32.0).to_i64() + 3, false); r.front.keyboard = false }
                 if step == 30 { r.front.pop.show_help() }
                 if step == 34 { r.front.pop = folio.popup.Popup.new() }

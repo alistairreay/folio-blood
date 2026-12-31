@@ -785,3 +785,84 @@ test "read from the right, columns go on to the left" {
         w.gone()
     }
 }
+
+/// The scroll bars that show: where they are, and how long.
+priv fn Win.bars(w: Win) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    for l in w.front.scene.layers {
+        if !l.shown { continue }
+        let (wide, high) = (l.box.x1 - l.box.x0, l.box.y1 - l.box.y0)
+        if wide == 8 && high > 0 || high == 8 && wide > 0 { out.push((l.box.x0, l.box.y0, std.num.max(wide, high) - 1)) }
+    }
+    out
+}
+/// Fingers on a touchpad.
+priv fn Win.strokes(mut w: Win, x: f64, y: f64, stopped: bool = false) needs { folio.sys.Sys } {
+    w.desk.now += 200
+    folio.hand.scroll(mut w.front, mut w.hand, mut w.desk, x, y, 0, 0, stopped, w.desk.now.to_u32(), w.desk.now.to_f64())
+    w.settle()
+}
+test "a scroll bar shows while its list moves or the pointer is on it, and takes what is pressed there" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let names: Vec<str> = []
+        for i in 100..160 { names.push("a/b/c/d/e/f$i") }
+        let w = shows(made(names), .Columns, "a/b/c/d/e")
+        let v = w.pane().view
+        let b = w.pane().here.box
+        let most = w.pane().here.scroll.most
+        w.moves(b.x + 50.0, b.y + 50.0)
+        assert w.bars().is_empty()
+        w.strokes(0.0, 40.0)
+        assert w.pane().here.scroll.at == 40.0 && w.bars().len() == 1
+        // Fingers that rest keep it, and it goes with them.
+        w.strokes(0.0, 0.0)
+        assert w.bars().len() == 1
+        w.strokes(0.0, 0.0, true)
+        assert w.bars().is_empty()
+        // Both ways, one after the other: neither bar stays.
+        w.strokes(0.0, 10.0)
+        w.strokes(0.0 - 10.0, 0.0)
+        w.strokes(10.0, 0.0)
+        assert w.bars().len() == 2
+        w.strokes(0.0, 0.0, true)
+        assert w.bars().is_empty()
+
+        // On it nothing else is meant, and a press beside the handle brings that there.
+        let seen = w.seen()
+        w.moves(b.right() - 4.0, b.y + 300.0)
+        assert w.front.over == .Slider(0, .Here) && w.bars().len() == 1
+        let long = folio.rows.bar_height(b.h, most)
+        w.press(b.right() - 4.0, b.y + 300.0)
+        assert (w.pane().here.scroll.at - (300.0 - 2.0 - long / 2.0) / (b.h - 4.0 - long) * most).abs() < 0.01 && w.seen() == seen
+        // Held, it follows the pointer wherever that goes.
+        w.moves(b.x, b.bottom() + 90.0)
+        assert w.pane().here.scroll.at == most && w.bars().len() == 1
+        w.release()
+        assert w.bars().is_empty()
+        // The right button means the file that lies there.
+        let y = b.y + 40.0 - w.pane().here.scroll.at % w.pane().grid.high
+        folio.hand.right(mut w.front, mut w.hand, mut w.desk, b.right() - 4.0, y, true)
+        folio.hand.right(mut w.front, mut w.hand, mut w.desk, b.right() - 4.0, y, false)
+        let wants = std.mem.replace(mut w.desk.wants, [])
+        assert wants.len() == 1 && wants[0] is .Do(_, .Menu { path, .. }) && path.starts_with("${w.at}/a/b/c/d/e/f1")
+
+        // The same below the columns.
+        w.moves(v.x + 5.0, v.bottom() - 3.0)
+        assert w.front.over == .Below(0) && w.bars().len() == 1
+        w.press(v.x + 5.0, v.bottom() - 3.0)
+        w.release()
+        assert w.pane().across.at == 0.0
+        w.kit.words.mirrored = true
+        w.settle()
+        w.press(v.x + 5.0, v.bottom() - 3.0)
+        w.release()
+        assert w.pane().across.at == w.pane().across.most
+        w.gone()
+        // Nothing to scroll, no bar.
+        let w = shows(made(["a", "b"]), .Columns)
+        let b = w.pane().here.box
+        w.moves(b.right() - 4.0, b.y + 5.0)
+        assert w.front.over == .File(0, .Here, 0, false) && w.bars().is_empty()
+        w.gone()
+    }
+}

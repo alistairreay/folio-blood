@@ -235,7 +235,7 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
             a.wins[i].front.active = 1
             folio.hand.to_files(mut a.wins[i].front, mut a.desk)
         },
-        .Unsplit => if a.wins[i].front.halves.len() > 1 { let gone = a.wins[i].front.unsplit(mut a.desk); a.leave(gone); folio.hand.to_files(mut a.wins[i].front, mut a.desk) },
+        .Unsplit => if a.wins[i].front.halves.len() > 1 { folio.hand.cancel(mut a.wins[i].front, mut a.wins[i].hand); let gone = a.wins[i].front.unsplit(mut a.desk); a.leave(gone); folio.hand.to_files(mut a.wins[i].front, mut a.desk) },
     }
 }
 /// Moves a pin to another's place. The keyboard goes with it.

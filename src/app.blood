@@ -598,7 +598,7 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
     }
     due
 }
-priv fn Win.due(mut w: Win, now: i64) -> i64 { if w.front.pop.is_moving() { return now }; let own = folio.hand.due(mut w.front, w.hand, now); folio.front.soon(own, w.front.due(now)) }
+priv fn Win.due(mut w: Win, now: i64) -> i64 { if w.front.pop.is_moving() { return now }; folio.front.soon(folio.hand.due(w.hand), w.front.due(now)) }
 priv fn tend_column(mut c: folio.pane.Column, now: i64) -> i64 { c.folder.tick(now) }
 
 // ---- watching folders

@@ -2,6 +2,10 @@
 namespace folio.rows
 
 /// How to show a folder. Nothing in it changes while a folder is scrolled.
+/// A scroll bar shows while what it belongs to moves, and while the pointer is on it.
+@derive(Copy, Eq)
+pub enum Bar { Hidden, Shown, Held }
+
 pub struct Look {
     pub zoom: f64 = 1.0,
     /// With size and date, and with arrows that open folders in place.
@@ -15,6 +19,7 @@ pub struct Look {
     pub cursor: bool = false,
     pub hover: i64 = -1,
     pub hover_arrow: bool = false,
+    pub bar: Bar = .Hidden,
     /// A folder that would take what is dragged.
     pub drop: i64 = -1,
     /// Now, in milliseconds since 1970.
@@ -131,10 +136,11 @@ priv fn thing(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fo
 }
 
 /// The slim bar that shows where a long list is, for a layer of its own that is only moved. Answers
-/// its height, or 0 without need for one.
-pub fn bar_height(view: f64, most: f64) -> f64 { if most <= 0.5 || view <= 0.0 { 0.0 } else { std.num.max((view - 4.0) * view / (view + most), 24.0) } }
-pub fn draw_bar(mut l: folio.scene.Layer, mut k: folio.kit.Kit, high: f64, held: bool) {
+/// its length, or 0 without need for one.
+pub fn bar_height(view: f64, most: f64) -> f64 { if most <= 0.5 || view <= 0.0 { 0.0 } else { (view - 4.0) * std.num.max(view / (view + most), 8.0 / view) } }
+/// `across` is one that lies below what it scrolls.
+pub fn draw_bar(mut l: folio.scene.Layer, mut k: folio.kit.Kit, long: f64, across: bool, held: bool) {
     let color = folio.theme.over(k.theme.ground, k.theme.ink, if held { 0.5 } else { 0.28 })
-    l.round(mut k.ink.masks, l.area(folio.scene.box(2.0, 0.0, 4.0, high)), k.corner(2.0) * l.scale, color)
+    l.round(mut k.ink.masks, l.area(if across { folio.scene.box(0.0, 2.0, long, 4.0) } else { folio.scene.box(2.0, 0.0, 4.0, long) }), k.corner(2.0) * l.scale, color)
     l.end()
 }
