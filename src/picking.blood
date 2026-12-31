@@ -142,11 +142,9 @@ pub fn draw_bar(mut f: folio.front.Front, mut k: folio.kit.Kit, d: folio.desk.De
     let n = folio.front.acts(i)
     let kind = bar(f, k, i)
     if kind == .Nothing { f.scene.layers[n].shown = false; f.halves[i].said_below = 0; return }
-    let b = f.halves[i].box
-    // Details beside the tiles or the list go down to the window's edge; the columns have theirs among them.
-    let wide = b.w - (if f.halves[i].pane.mode == .Columns { 0.0 } else { f.halves[i].pane.details.w })
-    let high = bar_height(f, k, d.clip, i, wide)
-    let own = k.side(folio.scene.box(b.x, b.bottom() - high, wide, high), b)
+    let b = f.halves[i].own(k)
+    let (wide, high) = (b.w, bar_height(f, k, d.clip, i, b.w))
+    let own = folio.scene.box(b.x, b.bottom() - high, wide, high)
     let over: u32 = match f.over { .Act(h, what) if h == i && !f.keyboard => what, _ => 0 }
     let picked = std.num.min(f.halves[i].pane.here.folder.selected, 2)
     let state = folio.front.stir(folio.front.stir(f.epoch, (wide * 8.0).to_u64() * 16 + over.to_u64()), (if kind == .Paste { d.clip.turn * 16 + 8 } else { picked * 4 + (if f.halves[i].shares { 1u64 } else { 0u64 }) + (if f.halves[i].pane.trashed { 2u64 } else { 0u64 }) })) | 1

@@ -268,10 +268,15 @@ pub fn Front.arrange(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk,
         if k.touch { r = 0.0; if form == .Narrow { l = 4.0 } }
         let aside: f64 = if k.touch && form == .Wide && n == 1.0 && f.detailed { f.halves[i].pane.aside(k, b.w) } else { 0.0 }
         let own = k.side(folio.scene.box(b.x + l, head, std.num.max(b.w - aside - l - r, 0.0), std.num.max(b.h - head - folio.picking.bar_height(f, k, d.clip, i, b.w - aside), 0.0)), b)
-        // They go from the bar down to the window's edge.
-        let details = if aside > 0.0 { k.side(folio.scene.box(b.right() - aside, head - 16.0, aside, std.num.max(b.h - head + 16.0, 0.0)), b) } else { nowhere() }
+        // They go from the bar down to the window's edge, beside what is said above and below the files.
+        let details = if aside > 0.0 { k.side(folio.scene.box(b.right() - aside, top, aside, std.num.max(b.h - top, 0.0)), b) } else { nowhere() }
         f.halves[i].pane.arrange(mut d, k, own, details)
     }
+}
+
+/// The half without the details beside its grid or list. The columns have theirs among them.
+fn Half.own(h: Half, k: folio.kit.Kit) -> folio.scene.Box {
+    if h.pane.mode == .Columns { h.box } else { k.side(folio.scene.box(h.box.x, h.box.y, h.box.w - h.pane.details.w, h.box.h), h.box) }
 }
 
 priv fn Half.shows_empty_trash(h: Half) -> bool { h.pane.trashed && h.pane.here.folder.count() > 0 }
@@ -689,6 +694,7 @@ priv fn Front.draw_frame(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk,
     f.halves[i].bar = own
 
     // Banners.
+    let b = f.halves[i].own(k)
     let over: (u32, u32) = match f.over { .Banner(h, what, which) if h == i && !f.keyboard => (what, which), _ => (0, 0) }
     let y = top
     let (text, wrong) = f.halves[i].saying(k.words)

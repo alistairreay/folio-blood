@@ -56,6 +56,15 @@ test "touch mode lays the files out by the window's width" {
         w.front.halves[0].pane.set_mode(mut w.desk, .List)
         w.settle()
         assert w.pane().grid.high == 48.0 && w.pane().details.w == 300.0 && w.pane().view.x == 191.0 + 20.0
+        // What is said above the files is not above the details, nor is what is below them.
+        w.front.halves[0].pane.trashed = true
+        folio.picking.pick(mut w.front, 0, true)
+        w.settle()
+        let bar = w.front.scene.layers[folio.front.acts(0)].box
+        assert w.pane().details.y == 60.0 && w.pane().details.bottom() == 768.0 && w.pane().view.y == 60.0 + 48.0 + 16.0
+        assert bar.x0 == 191 && bar.x1 == 724 && bar.y0 == 704 && w.act(folio.picking.RESTORE).0 < 724.0
+        folio.picking.pick(mut w.front, 0, false)
+        w.front.halves[0].pane.trashed = false
         // Upright, the files have all of the width.
         w.wide = 768.0
         w.settle()
