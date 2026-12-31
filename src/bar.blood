@@ -82,9 +82,11 @@ pub fn Bar.searching(b: Bar, f: folio.folder.Folder) -> bool { !f.query.is_empty
 
 /// Draws the bar into a box. `crumbs` lead to the folder, `hover` is what the pointer is on, `drop`
 /// the crumb that would take what is dragged.
+@derive(Copy)
 pub struct Look { pub hover: (u32, u32), pub drop: i64 = -1, pub can_back: bool = false, pub can_forward: bool = false, pub closable: bool = false, pub active: bool = true, pub now: i64 = 0, pub tools: Tools = Tools {} }
 
 /// What the buttons of touch mode are about.
+@derive(Copy)
 pub struct Tools {
     pub form: folio.touch.Form = .Wide,
     /// There is a folder above, the sidebar lies over the files, and files that begin with a dot show.
@@ -275,10 +277,10 @@ priv fn after(k: folio.kit.Kit, s: Look, folds: bool, searching: bool) -> Vec<To
     out
 }
 priv fn Tool.width(t: Tool, mut k: folio.kit.Kit) -> f64 needs { folio.sys.Sys } { if t.text.is_empty() { k.at(44.0) } else { folio.controls.button_width(mut k, t.text, .Plain) } }
-/// Puts buttons side by side from `x` on. Answers where the next one would be.
-priv fn row(mut l: folio.scene.Layer, mut k: folio.kit.Kit, tools: Vec<Tool>, box: folio.scene.Box, x: f64, hover: u32) -> f64 needs { folio.sys.Sys } {
+/// Puts buttons side by side, beginning at `from`. Answers where the next one would be.
+priv fn row(mut l: folio.scene.Layer, mut k: folio.kit.Kit, tools: Vec<Tool>, box: folio.scene.Box, from: f64, hover: u32) -> f64 needs { folio.sys.Sys } {
     let high = k.at(44.0)
-    let x = x
+    let x = from
     for t in tools {
         let w = t.width(mut k)
         let own = k.side(folio.scene.box(x, box.y + ((box.h - high) / 2.0).floor(), w, high), box)
