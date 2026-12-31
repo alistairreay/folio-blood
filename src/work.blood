@@ -1,0 +1,35 @@
+/// What the window's thread and one at work tell each other: how far it is, and whether to stop.
+namespace folio.work
+
+struct Told { stop: bool = false, done: i64 = 0, total: i64 = 0, items: i64 = 0, all: i64 = 0, note: str = "" }
+
+/// How far work has got, and whether it is to stop. Both sides hold one.
+pub linear struct Job { priv told: std.sync.Shared<std.sync.Mutex<Told>> }
+
+pub fn Job.new() -> Job { Job { told: std.sync.Shared.new_mutex(Told {}) } }
+pub fn Job.share(j: Job) -> Job { Job { told: j.told.share() } }
+pub fn Job.release(move j: Job) { let Job { told } = move j; std.sync.Shared.release_mutex(move told) }
+pub fn Job.stop(j: Job) { std.sync.Shared.with_mutex(j.told, { mut t => t.stop = true }) }
+pub fn Job.stopped(j: Job) -> bool { std.sync.Shared.with_mutex(j.told, { mut t => t.stop }) }
+/// Counts bytes that are done. Answers whether to go on.
+pub fn Job.add(j: Job, bytes: i64) -> bool { std.sync.Shared.with_mutex(j.told, { mut t => t.done += bytes; !t.stop }) }
+/// How many bytes there are: -1 while they are counted, 0 when they are not.
+pub fn Job.expect(j: Job, bytes: i64) { std.sync.Shared.with_mutex(j.told, { mut t => t.total = bytes }) }
+pub fn Job.count(j: Job, items: i64, all: i64) { std.sync.Shared.with_mutex(j.told, { mut t => t.items = items; t.all = all }) }
+pub fn Job.note(j: Job, text: str) { std.sync.Shared.with_mutex(j.told, { mut t => t.note = text.clone() }) }
+
+/// What a job says at the moment.
+pub struct Progress { pub done: i64, pub total: i64, pub items: i64, pub all: i64, pub note: str }
+pub fn Job.progress(j: Job) -> Progress {
+    std.sync.Shared.with_mutex(j.told, { mut t => Progress { done: t.done, total: t.total, items: t.items, all: t.all, note: t.note.clone() } })
+}
+
+test "both sides see the same job" {
+    let j = Job.new()
+    let other = j.share()
+    assert other.add(5) && other.progress().done == 5
+    j.stop()
+    assert other.stopped() && !other.add(1)
+    j.release()
+    other.release()
+}

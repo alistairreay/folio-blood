@@ -1,0 +1,163 @@
+dd/MM/yy|h:mm Ap||AM|PM||.||aa,byn,gez,sid,ssy,tig,wal,aa_DJ,aa_ER,aa_ET,byn_ER,gez_ER,gez_ET,sid_ET,ssy_ER,tig_ER,wal_ET
+dd.MM.yyyy|HH:mm|||||,||ab,ku,nb,nn,ro,ru,szl,tk,ab_GE,ku_SY,ku_TR,nb_NO,nb_SJ,nn_NO,ro_MD,ro_RO,ru_BY,ru_KG,ru_KZ,ru_MD,ru_RU,ru_UA,se_FI,szl_PL,tk_TM
+yyyy-MM-dd|HH:mm|||||,||af,gn,jgo,lt,nr,rw,se,ss,sv,tok,ts,ve,wae,af_ZA,en_SE,gn_PY,jgo_CM,lt_LT,nr_ZA,rw_RW,se_NO,se_SE,ss_ZA,sv_SE,tok_001,ts_ZA,ve_ZA,wae_CH
+d/M/yyyy|HH:mm|||||,||agq,bas,dua,dyo,ewo,ff,ksf,ln,lu,mua,nmg,rn,seh,sg,shi,yav,zgh,agq_CM,bas_CM,dua_CM,dyo_SN,ewo_CM,ff_BF,ff_CM,ff_GN,ff_GW,ff_NE,ff_NG,ff_SN,ksf_CM,ln_AO,ln_CD,ln_CF,ln_CG,lu_CD,mua_CM,nmg_CM,rn_BI,seh_MZ,sg_CF,shi_MA,yav_CM,zgh_MA
+d/M/yy|h:mm Ap||AN|ANW||.||ak,ak_GH
+dd/MM/yyyy|h:mm Ap||ጥዋት|ከሰዓት||.||am,am_ET
+d/M/yy|H:mm|||||,||an,ca,es,an_ES,ca_AD,ca_ES,ca_FR,ca_IT,es_EA,es_ES,es_GQ,es_IC
+yyyy-MM-dd|HH:mm|||||.||ann,arn,blt,bo,bss,ce,cop,ii,io,jbo,kaa,ken,mdf,mg,mgo,myv,nso,nv,pi,pis,quc,shn,sma,smj,sms,sn,st,tn,ug,vo,wa,wbp,za,ann_NG,arn_CL,blt_VN,bo_CN,bss_CM,ce_RU,cop_EG,ha_SD,ii_CN,io_001,jbo_001,kaa_UZ,ken_CM,kpe_GN,ku_IQ,ku_IR,mdf_RU,mg_MG,mgo_CM,mn_CN,myv_RU,nso_ZA,nv_US,pi_GB,pis_SB,quc_GT,shn_MM,shn_TH,sma_NO,sma_SE,smj_NO,smj_SE,sms_FI,sn_ZW,st_ZA,tn_BW,tn_ZA,ug_CN,vo_001,wa_BE,wbp_AU,za_CN
+d‏/M‏/yyyy|h:mm Ap||ص|م|٠|٫||ar,ar_BH,ar_DJ,ar_EG,ar_ER,ar_IQ,ar_JO,ar_KW,ar_LB,ar_MR,ar_OM,ar_PS,ar_QA,ar_SA,ar_SD,ar_SO,ar_SS,ar_SY,ar_TD,ar_YE
+d-M-yyyy|Ap h.mm||পূৰ্বাহ্ন|অপৰাহ্ন|০|.||as,as_IN
+dd/MM/yyyy|HH:mm|||||.||asa,bez,cgg,dav,ebu,gd,guz,jmc,kam,kde,ki,kln,ksb,kw,lag,lg,luo,luy,mas,mer,mt,nd,nyn,pcm,rof,rwk,saq,sbp,sw,teo,vun,xog,asa_TZ,bez_TZ,cgg_UG,dav_KE,ebu_KE,en_150,en_AI,en_CC,en_CK,en_CM,en_CX,en_DG,en_FK,en_GB,en_GG,en_GI,en_GS,en_IE,en_IM,en_IO,en_JE,en_KE,en_MG,en_MS,en_MT,en_MU,en_NF,en_NG,en_NR,en_NU,en_PN,en_RW,en_SC,en_SH,en_SX,en_TK,en_TV,en_TZ,en_UG,gd_GB,guz_KE,jmc_TZ,kam_KE,kde_TZ,ki_KE,kln_KE,ksb_TZ,kw_GB,lag_TZ,lg_UG,luo_KE,luy_KE,mas_KE,mas_TZ,mer_KE,mt_MT,nd_ZW,nyn_UG,pcm_NG,rof_TZ,rwk_TZ,saq_KE,sbp_TZ,sw_KE,sw_TZ,sw_UG,teo_KE,teo_UG,vun_TZ,xog_UG
+d/M/yy|HH:mm|||||,||ast,ky,scn,vi,ast_ES,ky_KG,scn_IT,vi_VN
+dd.MM.yy|HH:mm|||||,||az,de,et,fo,hy,ka,kk,lb,lld,lv,os,prg,uk,az_AZ,de_AT,de_BE,de_DE,de_IT,de_LU,et_EE,fo_DK,fo_FO,fr_CH,hy_AM,ka_GE,kk_KZ,lb_LU,lld_IT,lv_LV,os_GE,os_RU,prg_PL,uk_UA
+dd.MM.yyyy|HH:mm|||||.||ba,ba_RU,en_CH
+d/M/yy|hh:mm Ap||AM|PM||.||bal,gu,kn,bal_PK,gu_IN,kn_IN
+d.MM.yy|HH:mm|||||,||be,be_BY
+dd/MM/yyyy|h:mm Ap||uluchelo|akasuba||.||bem,bem_ZM
+d.MM.yy 'г'.|H:mm|||||,||bg,bg_BG
+yyyy-MM-dd|h:mm Ap||तडके|सांझ|०|.||bgc,bgc_IN
+yyyy-MM-dd|HH:mm||||۰|٫||bgn,lrc,mzn,az_IQ,az_IR,az_TR,bgn_AE,bgn_AF,bgn_IR,bgn_OM,bgn_PK,lrc_IR,mzn_IR
+yyyy-MM-dd|h:mm Ap||भोर|सांझ|०|.||bho,bho_IN
+M/d/yyyy|HH:mm|||||,||blo,blo_BJ
+d/M/yyyy|HH:mm|||||.||bm,dje,khq,mfe,ses,twq,bm_ML,dje_NE,en_ZW,khq_ML,mfe_MU,ses_ML,twq_NE
+d/M/yy|h:mm Ap||AM|PM|০|.||bn,bn_BD,bn_IN
+dd/MM/yyyy|HH:mm|||||,||br,co,fr,ht,kea,kgp,mgh,pt,sc,tzm,yrl,br_FR,co_FR,en_AT,en_CZ,en_DE,en_EE,en_ES,en_FR,en_GE,en_HU,en_IT,en_LT,en_LV,en_NL,en_NO,en_PL,en_PT,en_RO,en_SI,en_SK,en_UA,fr_BF,fr_BI,fr_BJ,fr_BL,fr_CD,fr_CF,fr_CG,fr_CI,fr_CM,fr_FR,fr_GA,fr_GF,fr_GN,fr_GP,fr_GQ,fr_HT,fr_KM,fr_LU,fr_MA,fr_MC,fr_MF,fr_MG,fr_ML,fr_MQ,fr_MU,fr_NC,fr_NE,fr_PF,fr_PM,fr_RE,fr_RW,fr_SC,fr_SN,fr_TG,fr_WF,fr_YT,ht_HT,kea_CV,kgp_BR,mgh_MZ,pt_BR,sc_IT,sw_CD,tzm_MA,yrl_BR
+dd-MM-yyyy|Ap नि h:mm||फुं|बेलासे||.||brx,brx_IN
+d. M. yyyy.|HH:mm|||||,||bs,sr,bs_BA,sr_BA,sr_ME,sr_RS,sr_XK
+yy/MM/dd|HH:mm|||||.||cch,kaj,kcg,cch_NG,kaj_NG,kcg_NG
+d/M/yy|h:mm Ap||AM|PM|𑄶|.||ccp,ccp_BD,ccp_IN
+M/d/yy|h:mm Ap||AM|PM||.||ceb,cic,en,fil,lkt,mus,or,osa,ceb_PH,cic_US,en_AS,en_GU,en_MH,en_MP,en_PH,en_PR,en_UM,en_US,en_VI,fil_PH,lkt_US,mus_US,or_IN,osa_US
+M/d/yy|h:mm Ap||ᏌᎾᎴ|ᏒᎯᏱᎢᏗᏢ||.||chr,chr_US
+yyyy-MM-dd|h:mm Ap||ب.ن|د.ن|٠|٫||ckb,ckb_IQ
+dd.MM.yy|H:mm|||||,||cs,cs_CZ
+yyyy-MM-dd|h:mm Ap||ᐁᒼ|ᐲᒼ||.||csw,csw_CA
+yyyy.MM.dd|HH:mm|||||,||cu,cv,cu_RU,cv_RU
+dd/MM/yy|HH:mm|||||.||cy,gv,yi,cy_GB,en_BW,en_BZ,gv_IM,so_KE,yi_UA
+dd.MM.yyyy|HH.mm|||||,||da,da_DK,da_GL
+d/M/yy|h:mm Ap||सवेर|दपैहर बाद||.||doi,doi_IN
+d.M.yy|H:mm|||||,||dsb,dsb_DE
+d-M-yy|HH:mm|||||.||dv,dv_MV,en_MV
+yyyy-MM-dd|ཆུ་ཚོད་ h སྐར་མ་ mm Ap||སྔ་ཆ་|ཕྱི་ཆ་|༠|.||dz,dz_BT
+M/d/yy|Ap 'ga' h:mm||ŋdi|ɣetrɔ||.||ee,ee_GH
+d/M/yy|h:mm Ap||π.μ.|μ.μ.||,||el,el_CY,el_GR
+yy-MM-dd|HH:mm|||||,||eo,eo_001
+yy/M/d|HH:mm|||||,||eu,sah,eu_ES,sah_RU
+yyyy/M/d|H:mm||||۰|٫||fa,ps,fa_AF,fa_IR,ps_AF,uz_AF
+d.M.yyyy|H.mm|||||,||fi,smn,fi_FI,smn_FI,sv_FI
+dd/MM/yy|HH:mm|||||,||frr,fur,gl,it,lij,nnh,tg,uz,vec,en_BE,frr_DE,fur_IT,gl_ES,it_IT,it_SM,it_VA,lij_IT,nnh_CM,pt_AO,pt_CH,pt_CV,pt_GQ,pt_GW,pt_LU,pt_MZ,pt_PT,pt_ST,pt_TL,tg_TJ,uz_UZ,vec_IT
+dd-MM-yy|HH:mm|||||,||fy,rm,fy_NL,rm_CH
+d/M/yy|HH:mm|||||.||ga,ha,ig,th,es_BR,es_BZ,ga_GB,ga_IE,ha_NE,ha_NG,ig_NG,ta_LK,th_TH
+M/d/yy|h:mm Ap||LEEBI|SHWANE||.||gaa,gaa_GH
+dd.MM.yy|HH:mm|||||.||gsw,de_CH,de_LI,gsw_CH,gsw_FR,gsw_LI,it_CH
+d/M/yy|h:mm Ap||AM|PM||.||haw,km,ml,pa,ta,trw,ur,haw_US,km_KH,ml_IN,pa_IN,ta_IN,ta_MY,ta_SG,trw_PK,ur_PK
+d.M.yyyy|H:mm|||||.||he,he_IL
+d/M/yy|h:mm Ap||am|pm||.||hi,kxv,en_AU,en_JM,en_SG,hi_IN,kxv_IN
+dd. MM. yyyy.|HH:mm|||||,||hr,hr_HR
+d.M.yy|H:mm 'hodź'.|||||,||hsb,hsb_DE
+yyyy. MM. dd.|H:mm|||||,||hu,hu_HU
+dd-MM-yyyy|HH:mm|||||,||ia,jv,nl,wo,ia_001,jv_ID,nl_AW,nl_BQ,nl_CW,nl_NL,nl_SR,nl_SX,wo_SN
+dd/MM/yy|HH.mm|||||,||id,id_ID,ms_ID
+d.M.yy|HH:mm|||||,||ie,ie_EE,sq_MK,sq_XK
+d.M.yyyy|HH:mm|||||,||is,is_IS,sv_AX
+MM/dd/yyyy|h:mm Ap||AM|PM||.||iu,iu_CA
+yyyy/MM/dd|H:mm|||||.||ja,en_JP,ja_JP
+d/M/yyyy|h:mm Ap||n tufat|n tmeddit||,||kab,kab_DZ
+dd/MM yyyy|HH:mm|||||,||kkj,kkj_CM
+yyyy-MM-dd|HH.mm|||||,||kl,kl_GL
+yy. M. d.|Ap h:mm||오전|오후||.||ko,ko_KP,ko_KR
+d-M-yy|h:mm Ap||सकाळीं|सांजे||.||kok,kok_IN
+yyyy-MM-dd|h:mm Ap||AM|PM||.||kpe,moh,ny,trv,kpe_LR,moh_CA,ny_MW,rhg_BD,trv_TW
+M/d/yy|h:mm Ap||اے ایم|پی ایم|۰|٫||ks,ks_IN
+d. M. yyyy|HH:mm|||||,||ksh,sl,ksh_DE,sl_SI
+d M yyyy|HH:mm|||||,||la,la_VA
+d/M/yyyy|H:mm|||||,||lo,lo_LA
+d/M/yy|h:mm Ap||भोर|सांझ||.||mai,mai_IN
+dd-MM-yyyy|h:mm Ap||AM|PM||.||mi,mi_NZ
+d.M.yyyy 'г'.|HH:mm|||||,||mk,mk_MK
+yyyy.MM.dd|HH:mm|||||.||mn,mn_MN
+d/M/yy|h:mm Ap||এ এম|পি এম|০|.||mni,mni_IN
+d/M/yy|h:mm Ap||AM|PM|०|.||mr,mr_IN
+d/MM/yy|h:mm Ap||PG|PTG||.||ms,ms_MY,ms_SG
+d/M/yy|H:mm||||၀|.||my,my_MM
+dd/MM/yyyy|h:mm Ap||ǁgoagas|ǃuias||.||naq,naq_NA
+d.MM.yy|'Kl'. H.mm|||||,||nds,nds_DE,nds_NL
+yy/M/d|HH:mm||||०|.||ne,ne_NP
+yyyy-MM-dd|HH:mm||||߀|.||nqo,nqo_GN
+d/MM/yyyy|h:mm Ap||RW|TŊ||.||nus,nus_SS
+dd/MM/yy|H'h'mm|||||,||oc,oc_FR
+M/d/yy|h:mm Ap||WD|WB||.||om,om_ET
+dd-MM-yyyy|HH:mm|||||.||pap,kk_CN,pap_AW,pap_CW
+d.MM.yyyy|HH:mm|||||,||pl,tr,pl_PL,tr_TR
+d/M/yy|h:mm Ap||a.m.|p.m.||.||qu,es_419,es_CU,qu_EC,qu_PE
+yyyy-MM-dd|h:mm Ap||सबेरे|सांम|०|.||raj,raj_IN
+yyyy-MM-dd|H:mm|||||.||rhg,rhg_MM
+d/M/yy|h:mm Ap||पूर्वाह्न|अपराह्न|०|.||sa,sa_IN
+d/M/yy|h:mm Ap||ᱥᱮᱛᱟᱜ|ᱧᱤᱫᱟᱹ|᱐|.||sat,sat_IN
+yyyy-MM-dd|h:mm Ap||صبح، منجهند|منجهند، شام|٠|.||sd,sd_PK
+yyyy-MM-dd|HH:mm||||٠|٫||sdh,ckb_IR,sdh_IQ,sdh_IR
+yyyy-MM-dd|HH.mm|||||.||si,si_LK
+d. M. yyyy|H:mm|||||,||sk,sk_SK
+dd/MM/yy|h:mm Ap||GH|GD||.||so,so_DJ,so_ET,so_SO
+d.M.yy|h:mm Ap||e paradites|e pasdites||,||sq,sq_AL
+d/M/yy|H.mm|||||,||su,su_ID
+d-MM-yyyy|h:mm Ap||܏ܩܛ‌|܏ܒܛ‌||.||syr,syr_IQ,syr_SY
+dd-MM-yy|h:mm Ap||AM|PM||.||te,te_IN
+M/d/yy|h:mm Ap||ቅ.ቀ.|ድ.ቀ.||.||ti,ti_ER,ti_ET
+d/M/yy|h:mm Ap||hengihengi|efiafi||.||to,to_TO
+dd/MM/yy|hh:mm Ap||AM|PM||.||tpi,tpi_PG
+dd.MM.yyyy|H:mm|||||,||tt,tt_RU
+dd/MM/yyyy|h:mm Ap||AM|PM||.||vai,en_AE,vai_LR
+M/d/yy|HH:mm|||||.||xh,zu,ee_TG,en_BI,om_KE,xh_ZA,zu_ZA
+d/M/yy|h:mm Ap||भ्यागा|दपेहरा/संजा||.||xnr,xnr_IN
+d/M/yyyy|H:m|||||.||yo,yo_BJ,yo_NG
+yyyy/M/d|Aph:mm||上晝|下晝||.||yue,yue_HK,yue_MO
+yyyy/M/d|HH:mm|||||.||zh,yue_CN,zh_CN
+yyyy-MM-dd|h:mm Ap||vm.|nm.||,||af_NA
+d‏/M‏/yyyy|h:mm Ap||ص|م||.||ar_001,ar_AE,ar_EH
+d‏/M‏/yyyy|h:mm Ap||ص|م||,||ar_DZ,ar_LY,ar_TN
+d‏/M‏/yyyy|H:mm||||٠|٫||ar_IL
+d‏/M‏/yyyy|HH:mm||||٠|٫||ar_KM
+d‏/M‏/yyyy|HH:mm|||||,||ar_MA
+yyyy-MM-dd|h:mm Ap||སྔ་དྲོ་|ཕྱི་དྲོ་||.||bo_IN
+dd/MM/yyyy|h:mm Ap||am|pm||.||en_001,en_AG,en_BB,en_BM,en_BS,en_CY,en_DM,en_ER,en_FJ,en_FM,en_GD,en_GH,en_GM,en_GY,en_KI,en_KN,en_KY,en_LC,en_LR,en_LS,en_MO,en_MW,en_MY,en_NA,en_NZ,en_PG,en_PK,en_PW,en_SB,en_SD,en_SL,en_SS,en_SZ,en_TC,en_TO,en_TT,en_VC,en_VG,en_VU,en_WS,en_ZM
+yyyy-MM-dd|h:mm Ap||a.m.|p.m.||.||en_CA
+dd/MM/yyyy|HH.mm|||||,||en_DK,en_ID
+dd/MM/yyyy|H.mm|||||,||en_FI
+d/M/yyyy|h:mm Ap||am|pm||.||en_HK
+dd/MM/yyyy|H:mm|||||.||en_IL
+dd/MM/yy|h:mm Ap||am|pm||.||en_IN
+yyyy/MM/dd|HH:mm|||||,||en_ZA
+d/M/yy|h:mm Ap||a. m.|p. m.||,||es_AR,es_BO,es_CR,es_EC,es_PH,es_PY,es_UY,es_VE
+dd-MM-yy|h:mm Ap||a. m.|p. m.||,||es_CL
+d/MM/yy|h:mm Ap||a. m.|p. m.||,||es_CO
+d/M/yy|h:mm Ap||a. m.|p. m.||.||es_DO,es_HN,es_NI,es_SV
+d/MM/yy|h:mm Ap||a. m.|p. m.||.||es_GT,es_PE
+dd/MM/yy|h:mm Ap||a.m.|p.m.||.||es_MX
+MM/dd/yy|h:mm Ap||a. m.|p. m.||.||es_PA,es_PR
+d/M/yyyy|h:mm Ap||a.m.|p.m.||.||es_US
+d/M/yyyy|h:mm Ap||subaka|kikiiɗe||,||ff_GH,ff_GM,ff_LR,ff_MR,ff_SL
+d/MM/yy|HH:mm|||||,||fr_BE
+yyyy-MM-dd|HH 'h' mm|||||,||fr_CA
+dd/MM/yyyy|h:mm Ap||AM|PM||,||fr_DJ,fr_DZ,fr_MR,fr_SY,fr_TD,fr_TN,fr_VU
+d/M/yy|h:mm Ap||Safiya|Yamma||.||ha_GH
+d. M. yy.|HH:mm|||||,||hr_BA
+yy. M. d.|HH:mm|||||.||ko_CN
+yyyy-MM-dd|h:mm Ap||AM|PM|۰|٫||lrc_IQ
+d/MM/yy|h:mm Ap||PG|PTG||,||ms_BN
+yy/M/d|h:mm Ap||पूर्वाह्न|अपराह्न|०|.||ne_IN
+d/MM/yyyy|HH:mm|||||,||nl_BE
+dd/MM/yy|H:mm|||||.||oc_ES
+dd/MM/yyyy|h:mm Ap||AM|PM|۰|٫||pa_PK
+yyyy/M/d|h:mm Ap||غ.م.|غ.و.|۰|٫||ps_PK
+dd/MM/yy|h:mm Ap||da manhã|da tarde||,||pt_MO
+d/M/yy|h:mm Ap||a.m.|p.m.||,||qu_BO
+M/d/yy|h:mm Ap||सुबुह जा|शाम जा||.||sd_IN
+yyyy-MM-dd|h:mm Ap||AM|PM||,||ss_SZ
+yyyy-MM-dd|h:mm Ap||Hoseng|Thapama||.||st_LS
+d.MM.yyyy|h:mm Ap||ÖÖ|ÖS||,||tr_CY
+d/M/yy|h:mm Ap||AM|PM|۰|٫||ur_IN
+dd/MM/yyyy|h:mm Ap||a. m.|p. m.||,||yrl_CO,yrl_VE
+d/M/yyyy|Aph:mm||上午|下午||.||zh_HK,zh_MO
+yyyy/M/d|Aph:mm||上午|下午||.||zh_MY,zh_TW
+dd/MM/yy|Aph:mm||上午|下午||.||zh_SG

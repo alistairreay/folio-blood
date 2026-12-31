@@ -1,0 +1,320 @@
+/// What Folio says, in the language picked in Omarchy, and how that language writes numbers and
+/// dates. English is what the program itself says; another language is one file, read when it is
+/// needed. The files are the original's: from the English text to the translation, or to one for
+/// each kind of count.
+namespace folio.words
+
+/// A sentence that is not yet put into a language: what works off the window's thread says, for
+/// example. `%1` to `%9` in `key` stand for `args`; `%Ln` for `count`, `%L1` for a number.
+pub struct Said { pub key: str, pub args: Vec<str> = [], pub count: i64 = -1 }
+pub fn said(key: str, move args: Vec<str> = []) -> Said { Said { key: key.clone(), args } }
+/// Nothing to say.
+pub fn nothing() -> Said { Said { key: "" } }
+pub fn Said.is_empty(s: Said) -> bool { s.key.is_empty() }
+
+struct Entry { text: str = "", forms: Vec<(str, str)> = [], regional: bool = false }
+
+/// How a place writes dates, times and numbers; see share/folio/formats.
+pub struct Format {
+    date: str = "M/d/yy", time: str = "h:mm Ap", between: str = " ", am: str = "AM", pm: str = "PM",
+    zero: u32 = 48, point: str = ".", months: str = "",
+}
+
+pub struct Words {
+    /// Its code, as Omarchy writes it: pt-BR.
+    pub language: str = "en",
+    /// Written from right to left.
+    pub mirrored: bool = false,
+    priv known: Map<str, Entry> = Map.new(),
+    priv format: Format = Format {},
+    priv dates: Format = Format {},
+}
+
+pub fn Words.english() -> Words { Words {} }
+
+/// Where a catalog lies, given what is asked for: `i18n/de.json`. Answers a full path.
+pub fn share(name: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+    if std.sys.Env.var_non_empty("FOLIO_SHARE") is .Some(d) { return "$d/$name" }
+    let own = folio.text.parent_of(folio.text.parent_of(folio.sys.read_link("/proc/self/exe")))
+    for d in ["$own/share/folio", "/usr/share/folio"] { if folio.sys.is_dir(d) { return "$d/$name" } }
+    "/usr/share/folio/$name"
+}
+
+/// The language that is picked: a code on the first line, and anything else is English.
+pub fn picked(home: str) -> str needs { folio.sys.Sys, std.sys.Env } {
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    let line = std.text.trim(folio.text.before(folio.sys.read_text("$config/omarchy/language"), "\n")).clone()
+    let d: [u8] = line
+    let n: u64 = 0
+    while n < d.len() && d[n] >= 'a' && d[n] <= 'z' { n += 1 }
+    if n < 2 || n > 3 { return "en" }
+    if d.len() == n { return line }
+    if d.len() != n + 3 || d[n] != '-' { return "en" }
+    line
+}
+
+/// The words of a language. `dates` names the locale of dates, if that is another.
+pub fn Words.load(language: str) -> Words needs { folio.sys.Sys, std.sys.Env } {
+    let w = Words { language: language.clone() }
+    let base = folio.text.before(language, "-")
+    w.mirrored = base == "ar" || base == "fa" || base == "he" || base == "ur"
+    if language != "en" {
+        w.read(folio.sys.read_file(share("i18n/$base.json")).view_of(), false)
+        if base != language { w.read(folio.sys.read_file(share("i18n/$language.json")).view_of(), true) }
+    }
+    // Omarchy's own table says which country's formats go with a language.
+    let name = ""
+    if std.sys.Env.var_non_empty("OMARCHY_PATH") is .Some(omarchy) {
+        let table = folio.sys.read_file("$omarchy/default/i18n/locales.json")
+        name = locale_of(table.view_of(), language) catch { std.json.Bad { .. } => "" }
+    }
+    if name.is_empty() { name = language.clone() }
+    let wanted = std.sys.Env.var_non_empty("LC_ALL") ?? std.sys.Env.var_non_empty("LC_TIME") ?? ""
+    let wanted = folio.text.before(folio.text.before(wanted, "."), "@")
+    if name == "en" && (wanted.is_empty() || wanted == "en_US") { return w }
+    let table = folio.sys.read_text(share("formats"))
+    w.format = format_of(table, name) ?? Format {}
+    w.dates = if wanted == "C" || wanted == "POSIX" { Format { date: "dd MMM yyyy", time: "HH:mm:ss", months: "Jan,Feb,Mar,Apr,May,Jun,Jul,Aug,Sep,Oct,Nov,Dec" } }
+        else if wanted.is_empty() { format_of(table, name) ?? Format {} }
+        else { format_of(table, wanted) ?? format_of(table, name) ?? Format {} }
+    w
+}
+
+priv fn locale_of(d: [u8], language: str) -> str fails { std.json.Bad } {
+    let c = std.json.Cursor.new(d)
+    let .Some(l) = c.get_field(language)? else { return "" }
+    l.str_or("formatLocale", "")?
+}
+
+/// The line of a locale: what its name says exactly, or what its language is written like.
+priv fn format_of(table: str, name: str) -> Option<Format> {
+    let name = std.text.replace(folio.text.before(name, "."), "-", "_")
+    let lang = folio.text.before(name, "_")
+    let general: Option<Format> = .None
+    for line in std.text.split(table, "\n") {
+        let .Some(at) = folio.text.last(line, "|") else { continue }
+        let exact = false
+        let near = false
+        let names = line[at + 1..].clone()
+        for n in std.text.split(names, ",") { if n == name { exact = true }; if n == lang { near = true } }
+        if !exact && !near { continue }
+        let p = std.text.split(line, "|")
+        let f = Format {
+            date: p[0].clone(), time: p[1].clone(), between: if p[2].is_empty() { " " } else { p[2].clone() },
+            am: p[3].clone(), pm: p[4].clone(), point: p[6].clone(), months: p[7].clone(),
+        }
+        let at: u64 = 0
+        if !p[5].is_empty() { f.zero = folio.ink.next_char(p[5], mut at) }
+        if exact { return .Some(f) }
+        general = .Some(f)
+    }
+    general
+}
+
+priv fn Words.read(mut w: Words, d: [u8], regional: bool) {
+    let c = std.json.Cursor.new(d)
+    while true {
+        let f = c.next_field() catch { std.json.Bad { .. } => return }
+        let .Some(f) = f else { return }
+        let e = Entry { regional }
+        entry(f.value, mut e) catch { std.json.Bad { .. } => continue }
+        if e.text.is_empty() && e.forms.is_empty() { continue }
+        let key = f.key_str() catch { std.json.Bad { .. } => continue }
+        let _ = w.known.insert(move key, move e)
+    }
+}
+priv fn entry(c: std.json.Cursor, mut e: Entry) fails { std.json.Bad } {
+    if c.kind()? == .Str { e.text = c.as_str()?; return }
+    let c = c
+    while c.next_field()? is .Some(f) { e.forms.push((f.key_str()?, f.value.as_str()?)) }
+}
+
+// ---- saying things
+
+/// The kind of count, by the rules of Omarchy's languages.
+pub fn plural(code: str, count: i64) -> str {
+    let n = if count < 0 { 0 - count } else { count }
+    let ten = n % 10
+    let hundred = n % 100
+    let millions = n != 0 && n % 1000000 == 0
+    let teens = hundred >= 12 && hundred <= 14
+    match code {
+        "ja" | "ko" | "zh-CN" | "zh-TW" | "th" | "vi" | "id" | "ms" => "other",
+        "hi" | "bn" | "fa" | "si" => if n <= 1 { "one" } else { "other" },
+        "fr" | "pt-BR" => if n <= 1 { "one" } else if millions { "many" } else { "other" },
+        "ca" | "es-MX" | "it" | "pt" => if n == 1 { "one" } else if millions { "many" } else { "other" },
+        "fil" => if ten == 4 || ten == 6 || ten == 9 { "other" } else { "one" },
+        "is" => if ten == 1 && hundred != 11 { "one" } else { "other" },
+        "cs" | "sk" => if n == 1 { "one" } else if n >= 2 && n <= 4 { "few" } else { "other" },
+        "pl" => if n == 1 { "one" } else if ten >= 2 && ten <= 4 && !teens { "few" } else { "many" },
+        "ru" | "uk" => if ten == 1 && hundred != 11 { "one" } else if ten >= 2 && ten <= 4 && !teens { "few" } else { "many" },
+        "hr" | "sr" => if ten == 1 && hundred != 11 { "one" } else if ten >= 2 && ten <= 4 && !teens { "few" } else { "other" },
+        "sl" => if hundred == 1 { "one" } else if hundred == 2 { "two" } else if hundred >= 3 && hundred <= 4 { "few" } else { "other" },
+        "lt" => if hundred >= 11 && hundred <= 19 { "other" } else if ten == 1 { "one" } else if ten >= 2 { "few" } else { "other" },
+        "lv" => if ten == 0 || hundred >= 11 && hundred <= 19 { "zero" } else if ten == 1 { "one" } else { "other" },
+        "ro" => if n == 1 { "one" } else if n == 0 || hundred >= 1 && hundred <= 19 { "few" } else { "other" },
+        "ar" => if n == 0 { "zero" } else if n == 1 { "one" } else if n == 2 { "two" } else if hundred >= 3 && hundred <= 10 { "few" } else if hundred >= 11 { "many" } else { "other" },
+        "he" => if n == 1 { "one" } else if n == 2 { "two" } else { "other" },
+        "ga" => if n == 1 { "one" } else if n == 2 { "two" } else if n >= 3 && n <= 6 { "few" } else if n >= 7 && n <= 10 { "many" } else { "other" },
+        _ => if n == 1 { "one" } else { "other" },
+    }
+}
+
+/// The English of one, from what is said of several.
+priv fn single(key: str) -> str {
+    let s = key.clone()
+    for (many, one) in [("items", "item"), ("Items", "Item"), ("archives", "archive"), ("files", "file"), ("clashes", "clash")] { s = std.text.replace(s, many, one) }
+    s
+}
+
+/// A text in the language, or in English.
+pub fn Words.tr(w: Words, key: str) -> str {
+    if w.known.get_view(key) is .Some(e) { if !e.text.is_empty() { return e.text.clone() } }
+    key.clone()
+}
+
+/// A text about that many: `%Ln` in it is the number.
+pub fn Words.many(w: Words, key: str, count: i64) -> str {
+    let text = ""
+    if w.known.get_view(key) is .Some(e) {
+        let code = if e.regional { w.language.clone() } else { folio.text.before(w.language, "-") }
+        let form = plural(code, count)
+        for (name, t) in e.forms { if name == form && !t.is_empty() { text = t.clone() } }
+        if text.is_empty() { for (name, t) in e.forms { if name == "other" { text = t.clone() } } }
+    }
+    if text.is_empty() { text = if count == 1 { single(key) } else { key.clone() } }
+    std.text.replace(text, "%Ln", w.integer(count))
+}
+
+/// Puts things in for `%1`, `%2` and so on, all at once: what is put in is not looked at again.
+/// `%L1` takes a number in the language's digits.
+pub fn Words.fill(w: Words, text: str, args: [str]) -> str {
+    let d: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let local = d[i] == '%' && i + 2 < d.len() && d[i + 1] == 'L'
+        let at = if local { i + 2 } else { i + 1 }
+        if d[i] == '%' && at < d.len() && d[at] >= '1' && d[at] <= '9' {
+            let n = (d[at] - '1').to_u64()
+            if n < args.len() {
+                if local { out.push_bytes(w.digits(args[n])) } else { out.push_bytes(args[n]) }
+                i = at + 1
+                continue
+            }
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn Words.say(w: Words, s: Said) -> str {
+    if s.key.is_empty() { return "" }
+    w.fill(if s.count >= 0 { w.many(s.key, s.count) } else { w.tr(s.key) }, s.args)
+}
+
+// ---- numbers and dates
+
+priv fn swap(s: str, zero: u32, point: str) -> str {
+    let out = ""
+    for c in std.text.chars(s) {
+        if c >= 48 && c <= 57 { std.text.push_char(mut out, char_of(c - 48 + zero)) }
+        else if c == '.' { out.push(point) }
+        else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+priv fn char_of(v: u32) -> std.text.Char { std.text.Char.check(v) ?? std.text.Char(0xfffd) }
+
+/// Digits and a point as the language writes them.
+pub fn Words.digits(w: Words, s: str) -> str { if w.format.zero == 48 && w.format.point == "." { s.clone() } else { swap(s, w.format.zero, w.format.point) } }
+pub fn Words.integer(w: Words, n: i64) -> str { w.digits("$n") }
+
+pub fn Words.size(w: Words, bytes: i64) -> str {
+    if bytes < 0 { return "" }
+    if bytes < 1000 { return w.fill(w.tr("%1 B"), [w.integer(bytes)]) }
+    let value = bytes.to_f64()
+    let unit: u64 = 0
+    while value >= 1000.0 && unit < 4 { value /= 1000.0; unit += 1 }
+    // To tenths, halves away from zero, as the value lies in binary.
+    let n = tenths(value)
+    w.fill(w.tr(["%1 B", "%1 KB", "%1 MB", "%1 GB", "%1 TB"][unit]), [w.digits("${n / 10}.${n % 10}")])
+}
+priv fn tenths(v: f64) -> i64 {
+    let n = (v * 10.0).floor().to_i64()
+    let rest = v * 10.0 - n.to_f64()
+    if rest > 0.5 || rest == 0.5 && n % 2 != 0 { n + 1 } else { n }
+}
+
+pub fn Words.free(w: Words, bytes: i64) -> str { w.fill(w.tr("%1 free"), [w.size(bytes)]) }
+/// What a folder holds; nothing while that is not known.
+pub fn Words.contents(w: Words, n: i64) -> str { if n < 0 { "" } else if n == 0 { w.tr("Empty") } else { w.many("%Ln items", n) } }
+
+/// A date or a time in a pattern of Qt's.
+priv fn pattern(f: Format, p: str, t: folio.sys.Tm) -> str {
+    let d: [u8] = p
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '\'' {
+            i += 1
+            while i < d.len() && d[i] != '\'' { out.push_byte(d[i]); i += 1 }
+            i += 1
+            continue
+        }
+        let n: u64 = 1
+        while i + n < d.len() && d[i + n] == c { n += 1 }
+        let twelve = p.contains("Ap")
+        match c {
+            'd' => out.push_bytes(padded(f, t.mday, n)),
+            'M' => if n >= 3 { let all = std.text.split(f.months, ","); if t.mon.to_u64() < all.len() { out.push_bytes(all[t.mon.to_u64()]) } } else { out.push_bytes(padded(f, t.mon + 1, n)) },
+            'y' => if n >= 4 { out.push_bytes(padded(f, t.year + 1900, 4)) } else { out.push_bytes(padded(f, (t.year % 100 + 100) % 100, 2)) },
+            'H' => out.push_bytes(padded(f, t.hour, n)),
+            'h' => out.push_bytes(padded(f, if twelve { (t.hour + 11) % 12 + 1 } else { t.hour }, n)),
+            'm' => out.push_bytes(padded(f, t.min, n)),
+            's' => out.push_bytes(padded(f, t.sec, n)),
+            'A' => { out.push_bytes(if t.hour < 12 { f.am } else { f.pm }); n = 2 },
+            _ => { out.push_byte(c); n = 1 },
+        }
+        i += n
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn padded(f: Format, v: i32, n: u64) -> str {
+    let s = if n >= 2 && v < 10 { "0$v" } else { "$v" }
+    if f.zero == 48 { s } else { swap(s, f.zero, ".") }
+}
+
+/// When something changed: the time for today, the date before that.
+pub fn Words.when(w: Words, t: folio.sys.Tm, now: folio.sys.Tm) -> str {
+    if t.year == now.year && t.yday == now.yday { pattern(w.dates, w.dates.time, t) } else { pattern(w.dates, w.dates.date, t) }
+}
+/// Date and time.
+pub fn Words.stamp(w: Words, t: folio.sys.Tm) -> str { "${pattern(w.dates, w.dates.date, t)}${w.dates.between}${pattern(w.dates, w.dates.time, t)}" }
+
+test "counts take the form their language has for them" {
+    for (code, n, want) in [("en", 1i64, "one"), ("en", 0i64, "other"), ("pl", 2i64, "few"), ("pl", 12i64, "many"), ("pl", 22i64, "few"), ("ru", 21i64, "one"), ("ar", 0i64, "zero"), ("ar", 105i64, "few"), ("lv", 11i64, "zero"), ("fr", 1000000i64, "many"), ("ja", 1i64, "other"), ("sl", 102i64, "two"), ("ga", 8i64, "many"), ("ro", 101i64, "few")] {
+        assert plural(code, n) == want
+    }
+}
+test "sentences are put together at once" {
+    let w = Words.english()
+    assert w.say(Said { key: "Moving %Ln items: %1 of %2…", args: ["%2", "9 MB"], count: 3 }) == "Moving 3 items: %2 of 9 MB…"
+    assert w.many("%Ln items", 1) == "1 item"
+    assert w.size(999) == "999 B" && w.size(1000) == "1.0 KB" && w.size(1_250_000) == "1.2 MB" && w.size(-1) == "" && w.size(4_700_000_000) == "4.7 GB"
+}
+test "dates are written as their place does" {
+    let table = "M/d/yy|h:mm Ap||AM|PM||.||en,en_US\nd.MM.yyyy|HH:mm|||||,||pl,pl_PL\nyyyy/M/d|H:mm||||۰|٫||fa\nd.MM.yy 'г'.|H:mm|, ||||,||bg"
+    let t = folio.sys.Tm { sec: 5, min: 7, hour: 15, mday: 3, mon: 1, year: 126, yday: 33 }
+    let w = Words {}
+    assert w.stamp(t) == "2/3/26 3:07 PM"
+    w.dates = format_of(table, "pl-PL") ?? Format {}
+    w.format = format_of(table, "pl") ?? Format {}
+    assert w.stamp(t) == "3.02.2026 15:07" && w.size(1500) == "1,5 KB"
+    w.dates = format_of(table, "bg_BG") ?? Format {}
+    assert w.stamp(t) == "3.02.26 г., 15:07"
+    w.dates = format_of(table, "fa") ?? Format {}
+    assert w.when(t, folio.sys.Tm { year: 126, yday: 40 }) == "۲۰۲۶/۲/۳" && w.when(t, t) == "۱۵:۰۷"
+}

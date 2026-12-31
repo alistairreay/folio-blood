@@ -72,7 +72,7 @@ pub struct Tm { pub sec: i32 = 0, pub min: i32 = 0, pub hour: i32 = 0, pub mday:
 @repr(C)
 pub struct Opaque { words: [u64; 64] = [0; 64] }
 
-pub extern service Sys {
+pub shareable extern service Sys {
     priv fn openat_c(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat"
     fn close(fd: i32) -> i32 = "close"
     priv fn read_c(fd: i32, mut buf: [u8]) -> std.ffi.CSsize fails { std.os.Errno } = "read"

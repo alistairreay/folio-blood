@@ -1,0 +1,40 @@
+# How this port is built
+
+One program, one thread that draws, no toolkit. It links the C library and nothing else; HarfBuzz,
+FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when something needs them.
+
+## Layers of the program
+
+| Module | What it does |
+| --- | --- |
+| `sys` | System calls. Every one answers a number, or `-errno`. No other module declares C functions. |
+| `child` | Child processes, with time limits |
+| `text`, `words` | Paths, URIs; what Folio says, in the user's language |
+| `work` | What a thread at work and the window's thread tell each other |
+| `bus` | D-Bus over its socket |
+| `scene` | A window as retained layers, and what changed in them |
+| `ink`, `raster`, `shaping`, `ligatures`, `pictures` | Text, icons and pictures, as masks and pixels all windows share |
+| `gpu`, `soft` | Two painters for the same scene |
+
+## A frame
+
+A window is about a dozen layers: the bar at the top, the sidebar, each folder, a menu. A layer
+keeps what was drawn into it, in coordinates of its own contents. Only a layer whose contents
+changed is drawn again. Scrolling changes one thing, where its contents begin.
+
+- With OpenGL ES each layer has a vertex buffer that stays with the driver. A scrolled frame sends
+  one offset for each layer and draws from the buffers as they are. No vertices are sent, no text is
+  measured and no pixel is touched by the processor.
+- Without it, a buffer of shared memory remembers what it shows. Rows that only moved are moved, and
+  just the strip that came into sight is painted.
+
+## Rules for the modules behind the window
+
+- No module but `jobs` starts threads. Work that can take long is a plain function that blocks, takes
+  all it needs as owned values and a `folio.work.Job`, checks `job.stopped()` between steps, and
+  returns an owned result. It needs `folio.sys.Sys` and nothing else that belongs to the window.
+- State that lives with the window is a struct with functions that never wait. What it wants done it
+  puts into a list (`wanted`) that the main loop takes; answers are handed back to a function.
+- What is said to the user is a `folio.words.Said`: the original's English text as the key, so that
+  the original's translations fit.
+- Tests come from the original's, and use directories below `/tmp` that they make and remove.
