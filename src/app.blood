@@ -168,6 +168,8 @@ fn App.show_in(mut a: App, mut f: folio.front.Front, path: str, within: bool) ne
     if !there || view || !within && folio.sys.is_dir(path) {
         let to = if there { path.clone() } else { a.desk.home.clone() }
         f.halves[0].pane.navigate(mut a.desk, to)
+        // What a plugin lists isn't known before it has been asked.
+        if f.halves[0].pane.path().is_empty() { f.halves[0].pane.navigate(mut a.desk, a.desk.home.clone()) }
         return
     }
     if folio.text.name_of(path).starts_with(".") { f.halves[0].pane.set_hidden(mut a.desk, true) }
