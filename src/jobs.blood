@@ -15,6 +15,7 @@ pub enum Ask {
     Picture(Portrait),
     /// Something about drives.
     Drive(folio.drives.Ask),
+    Plugin(folio.plugins.Ask),
 }
 /// `size` is the thumbnail's in the cache, `most` how many pixels are shown.
 pub struct Portrait { pub key: str, pub path: str, pub mime: str, pub size: i32, pub most: i32, pub page: Option<Paper> = .None }
@@ -28,6 +29,7 @@ pub enum Answer {
     Counted(Vec<(u32, i32)>),
     Pictured(str, folio.thumbs.Image),
     Drove(folio.drives.Answer),
+    Plugged(folio.plugins.Answer),
     Done,
 }
 
@@ -37,14 +39,14 @@ pub struct Letter { pub ticket: u64, pub answer: Answer, pub last: bool }
 /// Reading folders gets more threads than there are processors, since some may wait for a server
 /// that went away while the user goes on elsewhere.
 /// Pictures are made by two, or by one on a small processor, where one is left for the window.
-priv const LANES: [u64; 4] = [8, 1, SMALL, 4]
+priv const LANES: [u64; 6] = [8, 1, SMALL, 4, 2, 8]
 priv const SMALL: u64 = if folio.sys.WORD == 4 { 1 } else { 2 }
-priv fn lane_of(a: Ask) -> u64 { match a { .Read(_) | .Search(_) => 0, .Count(_, _) => 1, .Picture(_) => 2, .Drive(_) => 3 } }
+priv fn lane_of(a: Ask) -> u64 { match a { .Read(_) | .Search(_) => 0, .Count(_, _) => 1, .Picture(_) => 2, .Drive(_) => 3, .Plugin(p) => if p is .Act { .. } { 5 } else { 4 } } }
 priv const PICTURES: u64 = 2
 priv const STACK: u64 = 1048576
 
 linear struct Task { ticket: u64, ask: Ask, job: folio.work.Job }
-linear struct Desk { waiting: Vec<Task>, busy: [u64; 4] }
+linear struct Desk { waiting: Vec<Task>, busy: [u64; 6] }
 
 linear struct Worker {
     desk: std.sync.Shared<std.sync.Mutex<Desk>>,
@@ -74,7 +76,7 @@ linear struct Running { ticket: u64, job: folio.work.Job }
 /// `dirs` are where the system has its data files.
 pub fn Jobs.new(dirs: Vec<str>) -> Jobs needs { folio.sys.Sys } {
     Jobs {
-        desk: std.sync.Shared.new_mutex(Desk { waiting: Vec.new_linear(), busy: [0; 4] }), letters: std.sync.Shared.new_mutex([]),
+        desk: std.sync.Shared.new_mutex(Desk { waiting: Vec.new_linear(), busy: [0; 6] }), letters: std.sync.Shared.new_mutex([]),
         types: std.sync.Shared.new_mutex(.None), studio: std.sync.Shared.new_mutex(.None), threads: Vec.new_linear(), running: Vec.new_linear(), next: 1, dirs: dirs.clone(), bell: folio.sys.bell(),
     }
 }
@@ -168,7 +170,7 @@ priv fn work(move w: Worker) needs { folio.sys.Sys } {
         // Whoever looks at the window goes first.
         folio.sys.be_nice(5)
         thumbs = std.sync.Shared.with_mutex(w.studio, { mut s => std.mem.replace(mut s, .None) })
-        if thumbs.is_none() { thumbs = .Some(folio.thumbs.Thumbs.new()) }
+        if thumbs.is_none() { thumbs = .Some(folio.thumbs.Thumbs.new(w.dirs)) }
     }
     while true {
         // Taking the last one and giving up are one step, so that nothing is left lying.
@@ -238,7 +240,8 @@ priv fn Worker.perform(w: Worker, move ask: Ask, job: folio.work.Job, ticket: u6
             folio.listing.search(want, job, left) { move l => w.finish(mut l, want); w.post(ticket, .Found(move l), false) }
             .Done
         },
-        .Drive(ask) => .Drove(folio.drives.perform(move ask, folio.bus.system(), job)),
+        .Drive(ask) => .Drove(folio.drives.perform(move ask, folio.sys.env("DBUS_SYSTEM_BUS_ADDRESS") ?? "unix:path=/run/dbus/system_bus_socket", job)),
+        .Plugin(ask) => .Plugged(folio.plugins.perform(move ask, job)),
         .Picture(_) => .Done,
         .Count(folders, hidden) => {
             folio.listing.count_all(folders, hidden, job) { move some => w.post(ticket, .Counted(move some), false) }

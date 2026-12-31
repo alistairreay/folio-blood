@@ -28,8 +28,8 @@ pub struct Thumbs {
     temporary: str,
 }
 
-pub fn Thumbs.new() -> Thumbs needs { folio.sys.Sys } {
-    let dirs = folio.mime.data_dirs()
+/// `dirs` are where the system has its data files, the user's first.
+pub fn Thumbs.new(dirs: Vec<str>) -> Thumbs needs { folio.sys.Sys } {
     let home = folio.sys.env("HOME") ?? ""
     let places: Vec<str> = []
     for d in dirs { places.push("$d/thumbnailers") }
@@ -41,6 +41,8 @@ pub fn Thumbs.new() -> Thumbs needs { folio.sys.Sys } {
         temporary: folio.sys.env("TMPDIR") ?? "/tmp",
     }
 }
+
+priv fn program(name: str) -> str needs { folio.sys.Sys } { folio.child.find_in(name, folio.sys.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin") }
 
 // ---- names and times
 
@@ -310,7 +312,7 @@ priv fn Thumbs.look(mut t: Thumbs) needs { folio.sys.Sys } {
             }
             // One left behind by a program that is gone would mark every file as failed.
             let argv = folio.apps.words(exec) ?? []
-            if argv.is_empty() || folio.child.find(argv[0]).is_empty() || !try_exec.is_empty() && folio.child.find(try_exec).is_empty() { continue }
+            if argv.is_empty() || program(argv[0]).is_empty() || !try_exec.is_empty() && program(try_exec).is_empty() { continue }
             for m in mimes {
                 let _ = t.commands.insert(t.types.unaliased(m), exec.clone())
                 named.push((m.clone(), exec.clone()))
@@ -476,7 +478,7 @@ priv fn Thumbs.generate(mut t: Thumbs, path: str, mime: str, size: u64, job: fol
         if picture(data.view_of(), mime, size, true) is .Some(i) && !i.is_empty() { return i }
     }
     let command = t.command_for(mime)
-    if command.is_empty() && (mime != "application/pdf" || folio.child.find("pdftoppm").is_empty()) || job.stopped() { return none }
+    if command.is_empty() && (mime != "application/pdf" || program("pdftoppm").is_empty()) || job.stopped() { return none }
     tried = true
     let i = t.ask(command, path, size, job)
     if std.num.max(i.w, i.h).to_u64() <= size { return i }
