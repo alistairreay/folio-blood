@@ -9,6 +9,18 @@ namespace folio.ops
 
 /// A piece of work to be done on a thread. `id` finds the pane again.
 pub struct Ask { pub id: u64, home: Home, what: What }
+/// Whether new files are written somewhere in `root`.
+pub fn Ask.writes_in(a: Ask, root: str) -> bool {
+    match a.what {
+        .Transfer { folder, .. } => folio.text.inside(folder, root),
+        .Compress { paths } | .Extract { archives: paths } => any_in(paths, root),
+        .Place { unpacked, .. } => { for u in unpacked { if folio.text.inside(u.into, root) { return true } }; false },
+        .Flip { steps, .. } => { for s in steps { if folio.text.inside(s.path, root) || folio.text.inside(s.other, root) { return true } }; false },
+        _ => false,
+    }
+}
+priv fn any_in(paths: [str], root: str) -> bool { for p in paths { if folio.text.inside(p, root) { return true } }; false }
+
 /// What came of it.
 pub struct Answer { pub id: u64, run: Run, left: u64 = 0, stopped: bool }
 
