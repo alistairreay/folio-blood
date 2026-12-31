@@ -85,7 +85,9 @@ END
     not='a command runs in its plugin.s folder|an action gets its files and target|as deep as a path goes|a finger throws a list as fast'
     mapfile -t tests < <("$blood" test --list | sed -n 's/ (depth .*//p' | grep -Ev "$not")
     [ "${#tests[@]}" -gt 100 ] || { echo "only ${#tests[@]} tests found" >&2; exit 1; }
-    exec "$blood" test --exact "${tests[@]}"
+    pick=()
+    for test in "${tests[@]}"; do pick+=(-k "$test"); done
+    exec "$blood" test --exact "${pick[@]}"
 fi
 
 (cd tree/folio && BLOOD_CC="$work/bin/$triple-clang" "$blood" build -o folio --target linux-armv7 --cpu cortex-a9 --opt 2 --lto full --strip-blame)
