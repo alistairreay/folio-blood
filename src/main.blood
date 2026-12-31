@@ -108,6 +108,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
     a.clock()
     a.looks.read(mut a.kit)
     a.desk.language = a.looks.language.clone()
+    a.places.speak(a.looks.language)
     let path = if o.path.starts_with("file:/") { folio.text.path_of(o.path) } else if o.path.is_empty() || folio.folder.is_view(o.path) { o.path.clone() } else { folio.text.clean(if o.path.starts_with("/") { o.path.clone() } else { folio.text.join(folio.sys.here(), o.path) }) }
     let jobs = folio.jobs.Jobs.new(folio.mime.data_dirs())
     if o.service != .None {

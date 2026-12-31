@@ -24,6 +24,7 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `pdf` | PDFs through Poppler: pages as pictures, their text to select |
 | `media` | Films and sound through FFmpeg and ALSA: a player with one end in the window and one on a thread |
 | `animation` | GIFs and WebPs that move, through the same player |
+| `pixmap` | Old kinds of pictures: Netpbm's bitmaps and gray maps, X11's bitmaps and pixmaps |
 | `bus` | D-Bus over its socket |
 | `places`, `drives`, `disks` | The sidebar's folders and drives, and what UDisks does to disks |
 | `mounter` | Servers and phones, through GVfs |

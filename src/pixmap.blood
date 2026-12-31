@@ -1,0 +1,187 @@
+/// Old kinds of pictures that need no library: bitmaps and gray maps of Netpbm, and the X Window
+/// System's bitmaps and pixmaps, which are pieces of C.
+namespace folio.pixmap
+
+/// The picture in `d`, or nothing when it is of another kind or broken.
+pub fn read(d: [u8], most: u64) -> Option<image.Image> {
+    if d.len() < 8 { return .None }
+    if d[0] == 'P' && (d[1] == '1' || d[1] == '2' || d[1] == '4' || d[1] == '5') { return netpbm(d, most) }
+    let head = d[0..std.num.min(d.len(), 4096)]
+    if has(head, "XPM") && has(head, "\"") { return xpm(d, most) }
+    if has(head, "#define") && has(head, "_width") { return xbm(d, most) }
+    .None
+}
+priv fn has(d: [u8], what: str) -> bool { let w: [u8] = what; std.bytes.find(d, 0, d.len(), w) < d.len() }
+
+/// Pixels of one picture, as they are read.
+priv struct Sheet { w: u64, h: u64, rgba: Vec<u8> = [] }
+priv fn sheet(w: u64, h: u64, most: u64) -> Option<Sheet> { if w == 0 || h == 0 || w > most || h > most || w * h > most { .None } else { .Some(Sheet { w, h }) }  }
+priv fn Sheet.gray(mut s: Sheet, v: u8) { for _ in 0..3 { s.rgba.push(v) }; s.rgba.push(255) }
+priv fn Sheet.done(move s: Sheet) -> Option<image.Image> {
+    // What was cut off stays empty.
+    while s.rgba.len() < s.w * s.h * 4 { s.rgba.push(0) }
+    .Some(image.Image { w: s.w.to_u32(), h: s.h.to_u32(), pixels: s.rgba })
+}
+
+// ---- Netpbm
+
+/// The next number, past spaces and remarks.
+priv fn number(d: [u8], mut at: u64) -> Option<u64> {
+    while at < d.len() && !std.text.is_ascii_digit(d[at]) {
+        if d[at] == '#' { while at < d.len() && d[at] != '\n' { at += 1 } } else { at += 1 }
+    }
+    if at >= d.len() { return .None }
+    let v: u64 = 0
+    while at < d.len() && std.text.is_ascii_digit(d[at]) && v < 1 << 32 { v = v * 10 + (d[at] - '0').to_u64(); at += 1 }
+    .Some(v)
+}
+priv fn netpbm(d: [u8], most: u64) -> Option<image.Image> {
+    let at: u64 = 2
+    let w = number(d, mut at) ?? return .None
+    let h = number(d, mut at) ?? return .None
+    let bits = d[1] == '1' || d[1] == '4'
+    let top = if bits { 1 } else { std.num.clamp(number(d, mut at) ?? return .None, 1, 65535) }
+    let s = sheet(w, h, most) ?? return .None
+    match d[1] {
+        '1' => while at < d.len() && s.rgba.len() < w * h * 4 { if d[at] == '0' { s.gray(255) } else if d[at] == '1' { s.gray(0) }; at += 1 },
+        '2' => while s.rgba.len() < w * h * 4 { let v = number(d, mut at) ?? break; s.gray((std.num.min(v, top) * 255 / top).to_u8()) },
+        '4' => {
+            at += 1
+            let row = (w + 7) / 8
+            for y in 0..h { for x in 0..w {
+                let n = at + y * row + x / 8
+                if n >= d.len() { return s.done() }
+                s.gray(if d[n] >> (7 - x % 8).to_u8() & 1 == 1 { 0 } else { 255 })
+            } }
+        },
+        _ => {
+            at += 1
+            let size: u64 = if top > 255 { 2 } else { 1 }
+            for n in 0..w * h {
+                let i = at + n * size
+                if i + size > d.len() { break }
+                let v = if size == 2 { d[i].to_u64() * 256 + d[i + 1].to_u64() } else { d[i].to_u64() }
+                s.gray((std.num.min(v, top) * 255 / top).to_u8())
+            }
+        },
+    }
+    s.done()
+}
+
+// ---- X11
+
+/// The number after a `#define` whose name ends so.
+priv fn defined(d: [u8], what: str) -> Option<u64> {
+    let w: [u8] = what
+    let at = std.bytes.find(d, 0, d.len(), w)
+    if at >= d.len() { return .None }
+    at += what.len()
+    number(d, mut at)
+}
+priv fn hex(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let c = c | 32
+    if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else { .None }
+}
+priv fn xbm(d: [u8], most: u64) -> Option<image.Image> {
+    let w = defined(d, "_width") ?? return .None
+    let h = defined(d, "_height") ?? return .None
+    let s = sheet(w, h, most) ?? return .None
+    let open: [u8] = "{"
+    let at = std.bytes.find(d, 0, d.len(), open)
+    // Every row begins with a new byte, whose lowest bit is the leftmost.
+    while at + 2 < d.len() && s.rgba.len() < w * h * 4 {
+        if d[at] != '0' || d[at + 1] != 'x' && d[at + 1] != 'X' { if d[at] == '}' { break }; at += 1; continue }
+        at += 2
+        let v: u64 = 0
+        while at < d.len() { let n = hex(d[at]) ?? break; v = (v * 16 + n.to_u64()) & 0xffff; at += 1 }
+        let x = s.rgba.len() / 4 % w
+        for bit in 0..std.num.min(8, w - x) { s.gray(if v >> bit & 1 == 1 { 0 } else { 255 }) }
+    }
+    s.done()
+}
+
+/// The next text between quotes.
+priv fn quoted(d: [u8], mut at: u64) -> Option<(u64, u64)> {
+    while at < d.len() && d[at] != '"' { at += 1 }
+    let from = at + 1
+    at = from
+    while at < d.len() && d[at] != '"' { at += 1 }
+    if at >= d.len() { return .None }
+    at += 1
+    .Some((from, at - 1))
+}
+priv fn xpm(d: [u8], most: u64) -> Option<image.Image> {
+    let at: u64 = 0
+    let (from, to) = quoted(d, mut at) ?? return .None
+    let n: u64 = 0
+    let head = d[from..to]
+    let w = number(head, mut n) ?? return .None
+    let h = number(head, mut n) ?? return .None
+    let colors = number(head, mut n) ?? return .None
+    let size = number(head, mut n) ?? return .None
+    if size == 0 || size > 4 || colors > 65536 { return .None }
+    let s = sheet(w, h, most) ?? return .None
+    let table: std.Map<u32, u32> = std.Map.new()
+    for _ in 0..colors {
+        let (from, to) = quoted(d, mut at) ?? return .None
+        if to - from < size { return .None }
+        table.insert(key(d[from..from + size]), color(std.text.from_utf8_lossy(d[from + size..to])))
+    }
+    for y in 0..h {
+        let (from, to) = quoted(d, mut at) ?? break
+        for x in 0..w {
+            let i = from + x * size
+            let c = if i + size <= to { table.get(key(d[i..i + size])) ?? 0 } else { 0 }
+            for shift in [24u32, 16, 8, 0] { s.rgba.push((c >> shift & 255).to_u8()) }
+        }
+    }
+    s.done()
+}
+priv fn key(d: [u8]) -> u32 { let k: u32 = 0; for c in d { k = k << 8 | c.to_u32() }; k }
+
+/// The colour for screens of all those a line names, as red, green, blue and how much covers.
+priv fn color(line: str) -> u32 {
+    let words: Vec<str> = []
+    for w in line.replace("\t", " ").split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let i: u64 = 0
+    while i + 1 < words.len() && words[i] != "c" { i += 1 }
+    if i + 1 >= words.len() { return 0xff }
+    let name = std.text.lower(words[i + 1])
+    if name.starts_with("#") {
+        let each = (name.len() - 1) / 3
+        if each == 0 { return 0xff }
+        let v: u32 = 0
+        for part in 0..3 {
+            let high = hex(name.byte(1 + part * each)) ?? 0
+            let low = if each == 1 { high } else { hex(name.byte(2 + part * each)) ?? 0 }
+            v = v << 8 | (high * 16 + low).to_u32()
+        }
+        return v << 8 | 0xff
+    }
+    // By the names of the web, as Qt has it.
+    if svg.lookup_named_color(name, svg.Span { start: 0, end: name.len() }) is .Some(v) { return v.r.to_u32() << 24 | v.g.to_u32() << 16 | v.b.to_u32() << 8 | 0xff }
+    if name == "none" { 0 } else { 0xff }
+}
+/// A picture as rows of letters: "#" for black, "." for white, " " for nothing, "?" for else.
+priv fn told(d: [u8]) -> str {
+    let .Some(i) = read(d, 10000) else { return "none" }
+    let out = ""
+    for y in 0..i.h.to_u64() {
+        for x in 0..i.w.to_u64() {
+            let p = (y * i.w.to_u64() + x) * 4
+            out.push(if i.pixels[p + 3] == 0 { " " } else if i.pixels[p] == 0 && i.pixels[p + 2] == 0 { "#" } else if i.pixels[p] == 255 && i.pixels[p + 1] == 255 { "." } else { "?" })
+        }
+        out.push("|")
+    }
+    out
+}
+test "old kinds of pictures are read" {
+    assert told("P1\n# made by hand\n3 2\n1 0 1\n010") == "#.#|.#.|" && told("P2 2 2 15 0 15\n7 15") == "#.|?.|"
+    assert told(b"P4 10 2\n\xa0\x40\x40\x80") == "#.#......#|.#......#.|" && told(b"P5 2 1 255\n\x00\xff") == "#.|" && told(b"P5 2 1 1023\n\x00\x00\x03\xff") == "#.|"
+    assert told("#define a_width 10\n#define a_height 2\nstatic char a_bits[] = { 0x05, 0x02,\n 0x02, 0X01 };") == "#.#......#|.#......#.|"
+    let x = "/* XPM */\nstatic char *a[] = {\n\"3 2 4 1\",\n\"  c None\",\n\"x s dark c black m white\",\n\"o\tc #FFF\",\n\"+ c #123456789abc\",\n\"xo \",\n\"+ox\"};"
+    assert told(x) == "#. |?.#|"
+    // What is cut off is empty, and what is too large or something else isn't read.
+    assert told(b"P5 2 2 255\n\x00\xff\x00") == "#.|# |" && told("P5 99999 99999 255\n") == "none" && told("P5 what is this") == "none" && told("int main() { return 0; }") == "none"
+}

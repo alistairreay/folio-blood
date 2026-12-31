@@ -21,6 +21,8 @@ pub struct Places {
     pub changed: bool = false,
     /// What went wrong, to be said.
     pub failed: Vec<folio.words.Said> = [],
+    /// Whose alphabet the folders in home follow.
+    priv language: str = "",
     /// The names of folders in home that aren't listed.
     priv hidden: Vec<str> = [],
     priv complained: bool = false,
@@ -38,6 +40,13 @@ pub fn Places.new(home: str, config: str, data: str) -> Places needs { folio.sys
 
 priv fn Places.pins_file(p: Places) -> str { "${p.config}/folio/bookmarks.json" }
 priv fn Places.hidden_file(p: Places) -> str { "${p.config}/folio/hidden-in-home" }
+
+/// Sorts by another language's alphabet from now on.
+pub fn Places.speak(mut p: Places, language: str) needs { folio.sys.Sys } {
+    if p.language == language { return }
+    p.language = language.clone()
+    p.refresh()
+}
 
 /// Looks at the folders and the files anew.
 pub fn Places.refresh(mut p: Places) needs { folio.sys.Sys } {
@@ -67,30 +76,6 @@ priv fn Places.known(p: Places) -> Vec<(str, str)> needs { folio.sys.Sys } {
     out
 }
 
-/// Names in the order of the alphabet, whatever their case, and "9" before "10".
-priv fn order(a: str, b: str) -> Ordering {
-    let x = std.text.lower(a)
-    let y = std.text.lower(b)
-    let i: u64 = 0
-    let j: u64 = 0
-    while i < x.len() && j < y.len() {
-        let (n, m) = (digits(x, i), digits(y, j))
-        if n > i && m > j {
-            let (u, v) = (std.text.parse_u64(x[i..n]) catch { _ => 0 }, std.text.parse_u64(y[j..m]) catch { _ => 0 })
-            if u != v { return u.cmp(v) }
-            i = n
-            j = m
-            continue
-        }
-        if x.byte(i) != y.byte(j) { return x.byte(i).cmp(y.byte(j)) }
-        i += 1
-        j += 1
-    }
-    let rest = (x.len() - i).cmp(y.len() - j)
-    if rest == .Equal { std.text.cmp(a, b) } else { rest }
-}
-priv fn digits(s: str, from: u64) -> u64 { let i = from; while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }; i }
-
 /// Capitalized, as the usual ones are: go as Go.
 priv fn title(name: str) -> str {
     let n = std.num.min(std.text.scalar_len(name.byte(0)), name.len())
@@ -108,7 +93,8 @@ priv fn Places.list_home(mut p: Places) needs { folio.sys.Sys } {
         let _ = folio.sys.each_name(dir, { name, kind => if !name.starts_with(".") && !p.hidden.contains(name) && (kind == 4 || (kind == 10 || kind == 0) && folio.sys.is_dir("${p.home}/$name")) { names.push(name.clone()) } })
         let _ = folio.sys.Sys.close(dir)
     }
-    names.sort_by { a, b => order(a, b) }
+    let order = folio.order.Order.of(p.language)
+    names.sort_by { a, b => let o = order.compare(a, b); if o == .Equal { std.text.cmp(a, b) } else { o } }
     let known = p.known()
     let out: Vec<Place> = []
     for n in names {
@@ -374,16 +360,19 @@ test "home lists its folders by name, but for those that are hidden" {
         let _ = folio.sys.symlink("${t.home}/notes.txt", "${t.home}/Notes")
         t.places.changed = false
         t.places.refresh()
-        assert t.places.changed && names_of(t.places.folders) == ["Documents", "Go", "go", "Linked", "Musik", "Omarchy", "Work 9", "Work 10", "Élan", "Ønsker"]
-        assert t.places.folders[0].icon == "documents" && t.places.folders[4].icon == "music" && t.places.folders[5].icon == "omarchy" && t.places.folders[1].icon == "folder"
+        assert t.places.changed && names_of(t.places.folders) == ["Documents", "Élan", "Go", "go", "Linked", "Musik", "Omarchy", "Ønsker", "Work 9", "Work 10"]
+        assert t.places.folders[0].icon == "documents" && t.places.folders[5].icon == "music" && t.places.folders[6].icon == "omarchy" && t.places.folders[1].icon == "folder"
         assert t.places.views[0].path == "recent:" && t.places.views[1].path == "${t.home}/.local/share/Trash/files"
+        t.places.speak("da")
+        assert names_of(t.places.folders)[9] == "Ønsker"
+        t.places.speak("en")
         // Nothing new says nothing.
         t.places.changed = false
         t.places.refresh()
         assert !t.places.changed
         t.places.hide("${t.home}/go/", true)
         t.places.hide("${t.home}/Documents/deeper", true)
-        assert t.places.changed && names_of(t.places.folders)[1] == "Go" && names_of(t.places.folders)[2] == "Linked" && t.places.is_hidden("${t.home}/go")
+        assert t.places.changed && names_of(t.places.folders)[2] == "Go" && names_of(t.places.folders)[3] == "Linked" && t.places.is_hidden("${t.home}/go")
         assert folio.sys.read_text("${t.home}/.config/folio/hidden-in-home") == "[\n    \"go\"\n]\n"
         // Its place among the hidden goes with a new name, and out of home there is none.
         let _ = folio.sys.rename("${t.home}/go", "${t.home}/gone")

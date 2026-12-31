@@ -106,6 +106,9 @@ priv fn take(mut list: Vec<(u32, u64)>, id: u32) -> Option<u64> {
 pub const MANAGER: str = "org.freedesktop.FileManager1"
 pub const MANAGER_AT: str = "/org/freedesktop/FileManager1"
 
+/// What it answers to whoever asks what it can do.
+priv const ABOUT: str = "<node><interface name=\"org.freedesktop.FileManager1\"><method name=\"ShowFolders\"><arg name=\"uris\" type=\"as\" direction=\"in\"/><arg name=\"startupId\" type=\"s\" direction=\"in\"/></method><method name=\"ShowItems\"><arg name=\"uris\" type=\"as\" direction=\"in\"/><arg name=\"startupId\" type=\"s\" direction=\"in\"/></method><method name=\"ShowItemProperties\"><arg name=\"uris\" type=\"as\" direction=\"in\"/><arg name=\"startupId\" type=\"s\" direction=\"in\"/></method></interface></node>"
+
 /// A folder to open in a new window, and what to select in it. When it can't be opened, that window
 /// shows home and says why.
 @derive(Eq)
@@ -114,6 +117,12 @@ pub struct Show { pub folder: str, pub select: str = "" }
 /// Answers a call to the file manager. Folio shows one place at a time: the first that is on this
 /// machine. There is no window for properties; the preview shows the same.
 pub fn serve(mut bus: folio.bus.Bus, m: folio.bus.Message) -> Option<Show> {
+    if m.interface == "org.freedesktop.DBus.Introspectable" && m.member == "Introspect" {
+        let b = folio.bus.Body.new()
+        b.text(ABOUT)
+        bus.answer(m, "s", b)
+        return .None
+    }
     let items = m.member == "ShowItems" || m.member == "ShowItemProperties"
     if m.interface != MANAGER && !m.interface.is_empty() || !items && m.member != "ShowFolders" { bus.refuse(m); return .None }
     if m.signature != "ass" { bus.fail(m, "org.freedesktop.DBus.Error.InvalidArgs", "Expected addresses and a startup id"); return .None }

@@ -32,9 +32,7 @@ priv const BODY: u32 = 9
 priv const LONGEST: f64 = if folio.sys.WORD == 4 { 4096.0 } else { 16384.0 }
 /// A layer's contents are not drawn further from its beginning than this.
 priv const FARTHEST: f64 = 16000.0
-/// How long scroll bars are seen after something moved, and how long the pointer rests on a button
-/// before it is told what that is for.
-priv const SHOWS: i64 = 900
+/// How long the pointer rests on a button before it is told what that is for.
 priv const RESTS: i64 = 600
 priv const TWICE: i64 = 400
 
@@ -132,7 +130,10 @@ pub struct View {
     room: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
     down: folio.scroll.Scroll = folio.scroll.Scroll.new(),
     across: folio.scroll.Scroll = folio.scroll.Scroll.new(),
-    bars_until: i64 = 0,
+    /// Something moved by itself the last time.
+    scrolled: bool = false,
+    /// It is read from the right.
+    mirrored: bool = false,
     /// Something is said for a moment.
     note: str = "",
     note_until: i64 = 0,
@@ -189,9 +190,8 @@ pub fn View.tend(mut v: View, mut k: folio.kit.Kit) -> i64 needs { folio.sys.Sys
     if v.begins != 0 && v.now >= v.begins { v.begins = 0; v.begin() }
     if v.sharpens != 0 && v.now >= v.sharpens { v.sharpens = 0; v.ask_still() }
     if v.note_until != 0 && v.now >= v.note_until { v.note_until = 0; v.note = ""; v.dirty = true }
-    if v.bars_until != 0 && v.now >= v.bars_until && v.hand.doing != .Bar { v.bars_until = 0; v.dirty = true }
     let due = v.tell_tip(k)
-    for at in [v.begins, v.sharpens, v.note_until, v.bars_until] { due = folio.front.soon(due, at) }
+    for at in [v.begins, v.sharpens, v.note_until] { due = folio.front.soon(due, at) }
     due
 }
 
@@ -231,7 +231,6 @@ priv fn View.clear(mut v: View, mut store: folio.pictures.Pictures) {
     v.zoomed = false
     v.down = folio.scroll.Scroll.new()
     v.across = folio.scroll.Scroll.new()
-    v.bars_until = 0
     if v.hand.doing != .Nothing { v.hand.doing = .Pressed; v.hand.what = 0 }
 }
 
@@ -408,7 +407,9 @@ fn View.picture_box(v: View) -> folio.scene.Box {
 pub fn View.tick(mut v: View, seen: f64) -> bool {
     let down = v.down.tick(seen)
     let on = v.across.tick(seen) || down
-    if on { v.bars_until = v.now + SHOWS }
+    // The bars go when it stands still.
+    if !on && v.scrolled { v.dirty = true }
+    v.scrolled = on
     v.pop.tick(seen) || on
 }
 
@@ -418,7 +419,7 @@ fn View.go(mut v: View, by: i32) needs { folio.sys.Sys } { if by > 0 { v.item.ne
 
 /// By how much the view goes when it is scrolled with the arrow keys.
 priv fn View.scrolls(v: View) -> bool { if v.pages is .Some(p) { p.count() > 1 } else { (v.is_text() || v.is_picture()) && v.down.most > 1.0 } }
-priv fn View.roll(mut v: View, by: f64, seen: f64) { v.bars_until = v.now + SHOWS; let _ = v.down.wheel((by / 96.0 * 120.0).to_i32(), seen) }
+priv fn View.roll(mut v: View, by: f64, seen: f64) { let _ = v.down.wheel((by / 96.0 * 120.0).to_i32(), seen) }
 /// Up and down scroll what is higher than the window, and step past what isn't. While a text is
 /// read it isn't known yet which of both.
 priv fn View.up_down(mut v: View, by: i32, seen: f64) needs { folio.sys.Sys } {
@@ -428,7 +429,7 @@ priv fn View.up_down(mut v: View, by: i32, seen: f64) needs { folio.sys.Sys } {
     else { v.roll(by.to_f64() * (if v.is_text() { 60.0 } else { 80.0 }), seen) }
 }
 priv fn View.turn_page(mut v: View, by: i32) {
-    if std.mem.take(mut v.pages) is .Some(found) { let p = found; v.down.jump(p.turn(by.to_i64())); v.pages = .Some(p); v.bars_until = v.now + SHOWS }
+    if std.mem.take(mut v.pages) is .Some(found) { let p = found; v.down.jump(p.turn(by.to_i64())); v.pages = .Some(p) }
 }
 priv fn View.page_by(mut v: View, by: i32, seen: f64) {
     if v.is_pdf() { v.turn_page(by) } else if v.is_text() { v.roll(by.to_f64() * (v.room.h - 60.0), seen) }
@@ -548,9 +549,16 @@ fn View.is_off(v: View, what: u32) -> bool {
 priv fn View.under(v: View, x: f64, y: f64) -> u32 {
     match v.scene.find((x * v.scale).floor().to_i32(), (y * v.scale).floor().to_i32()) {
         .Some((_, .Some(hit))) => hit.what,
-        .Some((PAGE, _)) => BODY,
+        .Some((PAGE, _)) => if v.has_bar(v.down) && y >= v.room.y && (if v.mirrored { x < v.room.x + 8.0 } else { x >= v.room.right() - 8.0 }) { BAR_DOWN }
+            else if v.has_bar(v.across) && y >= v.room.bottom() - 8.0 { BAR_ACROSS } else { BODY },
         _ => 0,
     }
+}
+priv fn View.has_bar(v: View, s: folio.scroll.Scroll) -> bool { s.most > 1.0 && !v.pop.help }
+/// Whether a scroll bar shows: while something moves, and while the pointer is where it is.
+fn View.shows_bar(v: View, what: u32) -> bool {
+    let s = if what == BAR_DOWN { v.down } else { v.across }
+    v.has_bar(s) && (s.shows() || v.over == what || v.hand.doing == .Panning || v.hand.doing == .Bar && v.hand.what == what)
 }
 priv fn View.point_at(mut v: View, over: u32) { if over != v.over { v.over = over; v.rests = v.now; v.dirty = true } }
 
@@ -629,7 +637,7 @@ pub fn View.motion(mut v: View, mut k: folio.kit.Kit, x: f64, y: f64) needs { fo
     match v.hand.doing {
         .Nothing => { let over = v.under(x, y); v.point_at(over) },
         .Pressed => if v.hand.what == BODY && v.is_picture() && far >= 6.0 && (v.down.most > 0.0 || v.across.most > 0.0) { v.hand.doing = .Panning },
-        .Panning => { v.down.jump(v.down.at - dy); v.across.jump(v.across.at - dx); v.bars_until = v.now + SHOWS; v.dirty = true },
+        .Panning => { v.down.jump(v.down.at - dy); v.across.jump(v.across.at - dx); v.dirty = true },
         .Marking => {
             // Beyond the edge the text comes along.
             let beyond = if y < v.room.y { y - v.room.y } else { std.num.max(y - v.room.bottom(), 0.0) }
@@ -670,8 +678,12 @@ pub fn View.press(mut v: View, mut k: folio.kit.Kit, x: f64, y: f64, finger: i32
         SLIDER => { v.hand.doing = .Sliding; v.slide() },
         BAR_DOWN | BAR_ACROSS => {
             v.hand.doing = .Bar
-            let b = v.scene.layers[if what == BAR_DOWN { DOWN } else { ACROSS }].box
-            v.hand.held = if what == BAR_DOWN { y - b.y0.to_f64() / v.scale } else { x - b.x0.to_f64() / v.scale }
+            // Beside its handle, that comes to the pointer.
+            let (at, most, from, room) = if what == BAR_DOWN { (v.down.at, v.down.most, y - v.room.y, v.room.h) } else { (v.across.at, v.across.most, x - v.room.x, v.room.w) }
+            let long = folio.rows.bar_height(room, most)
+            let held = from - 2.0 - (room - 4.0 - long) * at / most
+            v.hand.held = if held < 0.0 || held > long { long / 2.0 } else { held }
+            v.pull()
         },
         BODY => {
             if v.is_picture() && v.hand.clicks == 2 && v.own_w > 0.0 { if v.zoomed && (v.zoom - 1.0).abs() < 0.01 { v.fit() } else { v.zoom_to(1.0, x, y) }; return }
@@ -721,7 +733,6 @@ priv fn View.pull(mut v: View) {
         let long = folio.rows.bar_height(v.room.w, v.across.most)
         v.across.jump((v.hand.x - v.hand.held - v.room.x - 2.0) / std.num.max(v.room.w - 4.0 - long, 1.0) * v.across.most)
     }
-    v.bars_until = v.now + SHOWS
 }
 
 /// A wheel or a touchpad: with Control it zooms.
@@ -737,7 +748,6 @@ pub fn View.scroll(mut v: View, x: f64, y: f64, clicks_x: i32, clicks_y: i32, st
         }
         return
     }
-    v.bars_until = v.now + SHOWS
     if clicks_y != 0 { let _ = v.down.wheel(clicks_y, seen) }
     if clicks_x != 0 { let _ = v.across.wheel(clicks_x, seen) }
     if y != 0.0 { v.down.drag(y, at) }
@@ -779,7 +789,6 @@ pub fn View.touch_move(mut v: View, mut k: folio.kit.Kit, id: i32, x: f64, y: f6
     if h.doing != .Rolling { v.motion(mut k, x, y); return }
     v.down.drag(h.y - y, at)
     v.across.drag(h.x - x, at)
-    v.bars_until = v.now + SHOWS
     v.hand.x = x
     v.hand.y = y
 }

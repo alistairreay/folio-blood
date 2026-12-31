@@ -29,6 +29,7 @@ priv fn part_of(v: f64) -> u32 { ((v * 64.0).to_i64() & 0xffff_ffff).to_u32() }
 pub fn View.draw(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
     if k.ink.full() { k.ink.forget(); v.epoch += 1 }
     let scale = v.scale
+    v.mirrored = k.words.mirrored
     v.scene.scale = scale
     v.scene.w = (v.wide * scale + 0.5).floor().to_i32()
     v.scene.h = (v.high * scale + 0.5).floor().to_i32()
@@ -398,8 +399,8 @@ priv fn View.draw_over(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys 
 /// A scroll bar, drawn once and then only moved.
 priv fn View.draw_bar(mut v: View, mut k: folio.kit.Kit, n: u64, at: f64, most: f64, room: f64) {
     let long = if most > 1.0 { folio.rows.bar_height(room, most) } else { 0.0 }
-    if long == 0.0 || v.bars_until == 0 { v.scene.layers[n].shown = false; return }
     let what = if n == DOWN { BAR_DOWN } else { BAR_ACROSS }
+    if long == 0.0 || !v.shows_bar(what) { v.scene.layers[n].shown = false; return }
     let held = v.hand.doing == .Bar && v.hand.what == what
     let state = mixed([v.epoch, (long * v.scale).to_u32(), if held { 1 } else { 0 }])
     let l = std.mem.replace(mut v.scene.layers[n], folio.scene.Layer {})
