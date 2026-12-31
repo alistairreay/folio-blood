@@ -24,7 +24,8 @@ where this port has it, and how anyone knows that it works.
   Samba on the same machine, UDisks 2.10.1, and mako for notifications. The drives were files on loop devices, which
   something between UDisks and the port made look like USB sticks.
 
-None of this was done on a real GPU, a real touch screen, Hyprland or an ARM device: see
+None of this was done on a real GPU, a real touch screen, Hyprland or an ARM device. Only scrolling was
+measured on a third iPad, with its GPU: see
 [what nobody has seen](#what-nobody-has-seen).
 
 ## Windows and views
@@ -212,15 +213,17 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 
 Until someone tries it there, this is not known to work:
 
-- a third iPad, or any ARM device. The program for ARMv7, compiled for speed, passed the tests in an emulated
-  Cortex-A9, but for four that the emulator can't run. It drew the same picture there, pixel by pixel, as on x86-64;
-  only pictures shown at half their size are shrunk in another way, since the usual one crashes on 32 bits;
+- most of it on a third iPad, or any ARM device. There `folio --bench` scrolled the three views under labwc
+  ([the numbers](../README.md#on-a-third-ipad)), and nothing else was reported. The program for ARMv7, compiled for
+  speed, passed the tests in an emulated Cortex-A9, but for four that the emulator can't run. It drew the same picture
+  there, pixel by pixel, as on x86-64; only pictures shown at half their size are shrunk in another way, since the usual
+  one crashes on 32 bits;
 - aarch64: only built and tested once GitHub does it;
-- a real GPU. OpenGL ES was Mesa's imitation, and its pictures were only compared off the screen with those drawn in
-  software (no colour differs by more than 2 of 255). No compositor has shown one;
+- a real GPU other than that iPad's. Whether pictures are right was only compared off the screen, with Mesa's imitation
+  of OpenGL ES against those drawn in software (no colour differs by more than 2 of 255);
 - fingers on a real screen;
 - Hyprland, its round corners, its rules for windows;
 - a real USB stick, an encrypted drive, the kernel's own drivers for FAT and exFAT, a drive pulled out during a burn;
 - a server on another machine, or anything GVfs reaches in other ways than SSH and Samba, such as a phone;
 - the real xdg-desktop-portal, Tailscale, Dropbox and LocalSend;
-- how fast any of it is on slow machines.
+- how fast anything but scrolling is on slow machines.

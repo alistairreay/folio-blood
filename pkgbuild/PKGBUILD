@@ -36,8 +36,9 @@ optdepends=('mesa: drawing with the GPU'
             'dropbox-cli: links to files in Dropbox, and whether they are synced'
             'localsend: sending files with LocalSend'
             'imagemagick: transcoding pictures')
-provides=('folio')
-conflicts=('folio')
+# folio-touch is Omarchy A's build of the original, which its omarchy-a needs by that name.
+provides=('folio' 'folio-touch')
+conflicts=('folio' 'folio-touch')
 options=('!debug')
 
 _blood=0.0.28

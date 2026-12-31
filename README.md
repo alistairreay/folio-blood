@@ -47,18 +47,33 @@ one without a GPU, as this was, pays for that, and showed a few frames less.
 [docs/measuring.md](docs/measuring.md) says what each number means and where it
 misleads; `tools/measure` makes the table on your own machine.
 
-At the size of the third iPad's screen, 2048 by 1536, this port needed between 0.2 and
-0.9 ms of that processor for a frame, and 14 ms for the worst one, in the grid.
+### On a third iPad
 
-**What these numbers don't show.** They come from a virtual x86-64 machine without
-a screen and without a GPU: OpenGL was imitated by Mesa there. The program for
-32-bit ARM ran in an emulator of the Cortex-A9, which tells that it works and
-nothing about how fast it is. Nobody has seen the port yet
+It scrolls at 60 pictures a second there, **if the display's driver shows a picture at
+every refresh**. `folio --bench` on the device (PowerVR SGX543MP4, Omarchy A with labwc,
+2048 by 1472 pixels), in `/usr/bin` with its 2,465 files, drawn by the GPU:
 
-- on a third iPad, or any other ARM device,
-- with a real GPU: what OpenGL drew was compared with the software's pictures off
-  the screen, and never shown by a compositor,
-- with fingers on a real screen,
+| View, scrolled    | Frames | Missed | Processor, mean | Worst  | Most memory |
+|-------------------|-------:|-------:|----------------:|-------:|------------:|
+| Columns, steadily |    115 |      1 |          2.7 ms | 6.5 ms |     27.9 MB |
+| Columns, flicked  |    116 |      0 |          2.3 ms | 3.0 ms |     27.9 MB |
+| List, steadily    |    117 |      0 |          2.7 ms | 5.2 ms |     27.9 MB |
+| List, flicked     |    116 |      0 |          2.6 ms | 3.6 ms |     27.9 MB |
+| Grid, steadily    |    116 |      0 |          3.2 ms | 7.4 ms |     37.5 MB |
+| Grid, flicked     |    116 |      0 |          2.7 ms | 3.4 ms |     31.3 MB |
+
+A frame has 16.7 ms. The GPU was busy 28 % of the time, with 2.6 ms for each pass, of
+which a frame takes two: this program's and labwc's.
+
+That was with `apple_sgx.latch_mode=Y`. With that kernel's default, `N`, its driver waits
+for two refreshes to show one picture. Then everything on the screen stops at 30 a second,
+this program too: it missed every other one in every view, drawn by the GPU or in software.
+The original was not measured on the iPad.
+
+**What these numbers don't show.** Those in the first table come from a virtual x86-64
+machine without a screen and without a GPU. Nobody has reported yet how the port does
+
+- with fingers on a real screen: the bench moves the lists by itself,
 - with a real USB stick: drives were formatted and burned through the real UDisks,
   but they were files that looked like sticks,
 - under Hyprland, or with the real xdg-desktop-portal between it and another program.
@@ -75,8 +90,8 @@ x86-64, and on aarch64, where nobody has tried it:
 This fetches the Blood compiler for the build only and runs the tests. The
 compiler keeps a cache in `~/.cache/blood`, which you can delete.
 
-The package `folio-blood` takes the place of the original's package, `folio`:
-pacman asks before it removes that one. Your settings stay. The program is called
+The package `folio-blood` takes the place of the original's package, `folio`, and of
+Omarchy A's, `folio-touch`: pacman asks before it removes that one. Your settings stay. The program is called
 `folio` here, too. pacman lists what it can use besides, such as `poppler-glib` for
 PDFs; without one of those, only what needs it is missing. To remove it again,
 `sudo pacman -R folio-blood`.
@@ -156,6 +171,9 @@ Sway: it types, drags, answers questions, and looks at what became of the files.
 - Wayland only. The original also runs on X11, through Qt.
 - On a touch screen a tap opens, a swipe scrolls, and a finger that rests opens the
   menu. In the original a tap opens the menu and a swipe doesn't scroll a list.
+- `folio-touch`, the original as Omarchy A changes it for tablets, has a touch mode with
+  larger buttons and rows, a mode for selecting, and layouts for narrow windows. This is
+  a port of the original, and has none of that.
 - Emptying the trash and deleting for good follow no links and don't go into other
   drives, where the original does.
 - Drawings (SVG) with text or filters need librsvg. Films need FFmpeg 6 to 9. Sound

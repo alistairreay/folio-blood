@@ -89,3 +89,8 @@ prints for each line the frames, those missed, the processor's time for one (mea
 calls, what was sent to the graphics processor and what was painted in software, and the most memory.
 `--renderer gpu` or `--renderer software` tries only one. For 60 frames a second nothing should be missed,
 and the worst processor time should stay well below 16 ms.
+
+If every line misses as many frames as it shows, however little each took, it isn't the program: something shows
+a picture only at every second refresh. On the iPad 3 that was the display's driver, which waits for two of them unless
+`apple_sgx.latch_mode` is `Y`. `/sys/kernel/debug/apple-sgx/flip_stats` tells: `extra_vbi` then grows with each picture.
+`/sys/kernel/debug/apple-sgx/gpu`, read before and after, gives the time the graphics processor was busy.
