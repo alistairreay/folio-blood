@@ -39,6 +39,8 @@ pub fn Scroll.fit(mut s: Scroll, contents: f64, view: f64) {
 priv fn Scroll.put(mut s: Scroll, at: f64) { s.at = std.num.clamp(at, 0.0, s.most) }
 
 pub fn Scroll.is_moving(s: Scroll) -> bool { s.moving == .Gliding || s.moving == .Coasting }
+/// Whether it moves or fingers hold it, and so its scroll bar shows.
+pub fn Scroll.shows(s: Scroll) -> bool { s.moving != .Still }
 /// Stops where it is, as a finger put on it does.
 pub fn Scroll.stop(mut s: Scroll) { s.moving = .Still; s.samples.clear() }
 pub fn Scroll.jump(mut s: Scroll, at: f64) { s.stop(); s.put(at) }

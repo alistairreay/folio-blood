@@ -52,6 +52,7 @@ priv fn find(f: folio.front.Front, over: folio.front.Over, x: f64, y: f64) -> Pl
         // The last one is the folder that is shown.
         .Bar(i, folio.bar.CRUMB, n) if n + 1 < f.halves[i].bar.crumbs => .Crumb(i, n),
         .File(i, w, _, _) | .Empty(i, w) | .Slider(i, w) => in_list(f, i, w, x, y),
+        .Below(i) => find(f, f.beneath(i, x, y), x, y),
         _ => .Nowhere,
     }
 }

@@ -109,7 +109,8 @@ pub fn Bench.step(mut b: Bench, mut a: folio.app.App) -> bool needs { folio.sys.
         let turns = (way / most).floor()
         let on = way - turns * most
         a.wins[0].front.halves[0].pane.here.scroll.jump(if turns.to_u64() % 2 == 0 { on } else { most - on })
-        a.wins[0].front.halves[0].pane.here.bar_until = now + 900
+        // As if fingers did it, so that the scroll bar shows.
+        a.wins[0].front.halves[0].pane.here.scroll.drag(0.0, 0)
     }
     false
 }

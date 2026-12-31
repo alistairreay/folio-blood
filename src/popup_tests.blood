@@ -146,6 +146,23 @@ test "a menu follows the pointer, and opens what is below after a moment" {
     }
 }
 
+test "a menu that opens under the pointer has the entry there marked" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a"]), .List)
+        w.menu("Open With>Alpha,Beta Copy")
+        for (name, lit) in [("With", "With"), ("Copy", "Copy")] {
+            let p = w.entry(0, name)
+            w.menu("Open With>Alpha,Beta Copy")
+            w.front.pop.begin(mut w.kit, p.0, p.1, w.desk.now)
+            assert w.lit() == lit
+        }
+        // Beside its entries there is nothing to mark.
+        w.menu("Open With>Alpha,Beta Copy")
+        w.front.pop.begin(mut w.kit, 400.0, 100.0, w.desk.now)
+        assert w.lit() == "-"
+        w.gone()
+    }
+}
 test "Shift turns Trash into Delete, but not the Shift that opened the menu" {
     provide { std.Unsafe, folio.sys.Sys } {
         let w = shows(made(["a"]), .Columns)
@@ -203,4 +220,51 @@ test "programs are found by typing, and Return takes the one that is marked" {
         assert w.answered() == [folio.popup.OK]
         w.gone()
     }
+}
+
+test "the keys have a scroll bar that can be taken" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a"]), .List)
+        w.high = 460.0
+        w.front.pop.show_help()
+        w.settle()
+        let l = w.front.scene.layers[folio.front.TOP + folio.popup.BAR].box
+        let long = (l.y1 - l.y0 - 1).to_f64()
+        assert long > 100.0
+        // Taken in the middle and drawn down to the end.
+        let (x, y) = (l.x0.to_f64() + 4.0, l.y0.to_f64() + long / 2.0)
+        assert w.pushes((x, y)) && w.front.pop.scrolled().0 == 0.0
+        w.points((x - 200.0, y + 300.0))
+        let (at, most) = w.front.pop.scrolled()
+        assert at == most && at > 0.0
+        w.points((x, y))
+        assert w.front.pop.scrolled().0 == 0.0
+        // Let go beside the card, that doesn't close it.
+        w.lets_go((2.0, 2.0))
+        assert w.front.pop.help
+        w.gone()
+    }
+}
+test "many programs scroll under a wheel and under fingers" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = shows(made(["a"]), .List)
+        let rows = folio.popup.Rows { all: [] }
+        for i in 0..12u64 { rows.all.push(("$i", "Program $i")); rows.shown.push(i) }
+        w.front.pop.ask(folio.popup.Dialog { subject: .OpenWith("a"), title: "Open With", rows: .Some(rows) })
+        w.settle()
+        w.points(w.entry_of(folio.popup.ROW, 0))
+        // A click of the wheel is 72 pixels, and a row 34 high.
+        w.front.pop.wheel(0.0, 120, 0, 0.0)
+        assert w.first() == 2
+        for _ in 0..4 { w.front.pop.wheel(0.0 - 20.0, 0, 0, 0.0) }
+        assert w.first() == 0
+        w.front.pop.wheel(0.0, 1200, 0, 0.0)
+        assert w.first() == 7
+        w.gone()
+    }
+}
+priv fn Win.first(w: Win) -> u64 { if w.front.pop.dialog is .Some(d) { if d.rows is .Some(r) { return r.from } }; 99 }
+priv fn Win.entry_of(w: Win, what: u32, which: u32) -> (f64, f64) {
+    for l in w.front.scene.layers { if !l.shown { continue }; for h in l.hits { if h.what == what && h.which == which { let a = h.area.moved(l.at); return ((a.x0 + 9).to_f64(), (a.y0 + 9).to_f64()) } } }
+    (0.0, 0.0)
 }
