@@ -514,8 +514,8 @@ priv fn Gpu.use_program(mut g: Gpu, r: Run, s: folio.scene.Scene, layer: u64, qu
     g.programs[n.to_u64()] = p
 }
 priv const SCISSOR: u64 = 0x0C11
-/// Pixels of pictures sent before one frame: a bit more than four large thumbnails.
-priv const BUDGET: i64 = 400000
+/// Pixels of pictures sent before one frame, and what is left of the last one: three large thumbnails.
+priv const BUDGET: i64 = 140000
 
 /// Has the driver read vertices from the thing number `base` on.
 priv fn Gpu.point_at(g: Gpu, base: u64) needs { folio.sys.Sys } {

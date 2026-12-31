@@ -28,7 +28,7 @@ pub fn Area.moved(a: Area, by: Spot) -> Area { Area { x0: a.x0 + by.x, y0: a.y0 
 pub fn Area.has(a: Area, x: i32, y: i32) -> bool { x >= a.x0 && x < a.x1 && y >= a.y0 && y < a.y1 }
 pub fn Area.wide(a: Area) -> i32 { a.x1 - a.x0 }
 pub fn Area.high(a: Area) -> i32 { a.y1 - a.y0 }
-pub fn Area.size(a: Area) -> i64 { a.wide().to_i64() * a.high().to_i64() }
+pub fn Area.size(a: Area) -> i64 { if a.empty() { 0 } else { a.wide().to_i64() * a.high().to_i64() } }
 
 /// A place in the screen's pixels.
 @derive(Copy, Eq)

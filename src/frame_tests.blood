@@ -71,33 +71,103 @@ priv fn differ(g: folio.gpu.Gpu, t: folio.gpu.Target, s: folio.scene.Scene, soft
     (worst, off)
 }
 
+/// Has both painters draw what the window shows, and compares. The pictures' pixels are kept for the
+/// next time, though the driver has them.
+priv fn Rig.compare(mut r: Rig, mut g: folio.gpu.Gpu, t: folio.gpu.Target, quarters: i32, what: str) needs { folio.sys.Sys, folio.gpu.Gl } {
+    let soft: Vec<u32> = []
+    folio.soft.paint(r.front.scene, r.kit.ink, r.front.scene.whole(), mut soft)
+    let pictures = r.kit.ink.pictures.clone()
+    for _ in 0..20 { g.paint(r.front.scene, mut r.kit.ink, 1, t, quarters); if !g.is_late(1) { break } }
+    r.kit.ink.pictures = move pictures
+    let (worst, off) = differ(g, t, r.front.scene, soft, quarters)
+    // The software rounds products of 8 bits; the other keeps more of them until the end.
+    if worst > 2 || off > 0 { assert what == "off by $worst, and by more than 4 in $off pixels" }
+    assert !g.failed()
+}
+
+/// The driver for tests, unless there is none here.
+priv fn driver() -> Option<folio.gpu.Gpu> needs { folio.sys.Sys, folio.gpu.Gl } {
+    match folio.gpu.open(-1, []) {
+        .Err(why) => { let _ = folio.sys.write_all(2, "left out, because $why\n"); .None },
+        .Ok(g) => .Some(g),
+    }
+}
+
 test "the graphics processor draws what the software draws" {
     provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
         for mode in [folio.pane.Mode.Columns, folio.pane.Mode.List, folio.pane.Mode.Grid] { for scale in [1.0f64, 2.0f64] {
+            let .Some(g) = driver() else { return }
+            let g = g
             let r = rig(120, mode, 900.0, 600.0, scale)
-            match folio.gpu.open(-1, []) {
-                .Err(why) => { let _ = folio.sys.write_all(2, "no gpu: $why\n") },
-                .Ok(g) => {
-                    let g = g
-                    let .Some(t) = g.target(r.front.scene.w, r.front.scene.h) else { assert false; return }
-                    for step in 0..4 {
-                        if step > 0 { r.front.halves[0].pane.here.scroll.jump(step.to_f64() * 333.3); r.front.halves[0].pane.here.bar_until = r.now + 1000 }
-                        r.draw()
-                        let (draws, sent) = (g.draws, g.sent)
-                        let soft: Vec<u32> = []
-                        folio.soft.paint(r.front.scene, r.kit.ink, r.front.scene.whole(), mut soft)
-                        let pictures = r.kit.ink.pictures.clone()
-                        g.paint(r.front.scene, mut r.kit.ink, 1, t, 0)
-                        r.kit.ink.pictures = move pictures
-                        let (worst, off) = differ(g, t, r.front.scene, soft, 0)
-                        let _ = folio.sys.write_all(2, "${mode.name()} $scale step $step: worst $worst off $off draws ${g.draws - draws} sent ${g.sent - sent} failed ${g.failed()}\n")
-                    }
-                    g.drop(t)
-                    g.close()
-                },
+            let what = "${mode.name()} at $scale"
+            let .Some(t) = g.target(r.front.scene.w, r.front.scene.h) else { assert false; return }
+            for step in 0..4 {
+                if step > 0 { r.front.halves[0].pane.here.scroll.jump(step.to_f64() * 333.3); r.front.halves[0].pane.here.bar_until = r.now + 1000 }
+                r.draw()
+                r.compare(mut g, t, 0, "$what, scrolled $step")
             }
+            let whole = folio.scene.box(0.0, 0.0, r.w, r.h)
+            r.front.pop.open(mut r.kit, [folio.popup.entry("Open", "Return", .Nothing), folio.popup.line(), folio.popup.entry("Move to Trash", "Delete", .Nothing)], 500.0, 200.0, whole, true, false)
+            r.draw()
+            r.compare(mut g, t, 0, "$what, menu")
+            r.front.pop.ask(folio.popup.Dialog { subject: .Clash, title: "Replace the file?", message: "Another file with the same name is there already.", buttons: [folio.popup.Button { id: 0, text: "Cancel" }, folio.popup.Button { id: 1, text: "Replace", tone: .Primary }] })
+            r.draw()
+            r.compare(mut g, t, 0, "$what, dialog")
+            r.front.pop.show_help()
+            r.draw()
+            r.compare(mut g, t, 2, "$what, help upside down")
+            g.drop(t)
+            let .Some(t) = g.target(r.front.scene.h, r.front.scene.w) else { assert false; return }
+            for quarters in [1i32, 3i32] { r.compare(mut g, t, quarters, "$what, turned by $quarters") }
+            g.drop(t)
+            g.close()
             r.clean()
         } }
+    }
+}
+
+/// How many pixels of a scene are mixed with what is under them.
+priv fn mixed(s: folio.scene.Scene, ink: folio.ink.Ink) -> i64 {
+    let sum: i64 = 0
+    for l in s.layers {
+        if !l.shown { continue }
+        let seen = l.box.and(s.whole())
+        for f in l.flats { if f.color >> 24 < 255 { sum += f.area.moved(l.at).and(seen).size() } }
+        for t in l.shots { if !ink.pictures.list[t.picture.to_u64()].solid { sum += t.area.moved(l.at).and(seen).size() } }
+        for t in l.stamps { let m = ink.masks.list[t.mask.to_u64()]; sum += folio.scene.Area { x0: t.x, y0: t.y, x1: t.x + m.w, y1: t.y + m.h }.moved(l.at).and(seen).size() }
+    }
+    sum
+}
+
+test "scrolling sends nothing but what comes into reach, a few rows at a time" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        for mode in [folio.pane.Mode.Columns, folio.pane.Mode.List, folio.pane.Mode.Grid] {
+            let .Some(g) = driver() else { return }
+            let g = g
+            let r = rig(1000, mode, 1024.0, 768.0, 2.0)
+            let .Some(t) = g.target(r.front.scene.w, r.front.scene.h) else { assert false; return }
+            let (quiet, busiest, most, all, blend): (u32, u64, u64, u64, i64) = (0, 0, 0, 0, 0)
+            r.front.halves[0].pane.here.bar_until = 1000000
+            for step in 0..240 {
+                r.front.halves[0].pane.here.scroll.jump(step.to_f64() * 12.0)
+                r.draw()
+                let (draws, sent) = (g.draws, g.sent)
+                g.paint(r.front.scene, mut r.kit.ink, 1, t, 0)
+                if step < 60 { continue }
+                if g.sent == sent { quiet += 1 }
+                all += g.sent - sent
+                busiest = std.num.max(busiest, g.sent - sent)
+                most = std.num.max(most, g.draws - draws)
+                blend = std.num.max(blend, mixed(r.front.scene, r.kit.ink))
+            }
+            // Of 180 frames 14 bring half a view of rows into reach. Pictures are many bytes, but few at a time.
+            if quiet < 160 || busiest > (if mode == .Grid { 700000 } else { 80000 }) || most > 40 || blend > 250000 {
+                assert "${mode.name()}: $quiet frames sent nothing, others up to $busiest bytes, ${all / 180} on average; $most draws, $blend pixels mixed" == ""
+            }
+            g.drop(t)
+            g.close()
+            r.clean()
+        }
     }
 }
 
