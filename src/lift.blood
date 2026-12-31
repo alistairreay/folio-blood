@@ -62,6 +62,15 @@ fn Lift.unmap(l: Lift) needs { folio.sys.Sys } {
     for b in l.spare { folio.sys.Sys.munmap(b.map, (b.w * b.h).to_u64() * 4) }
     for p in l.pieces { if p.buffer is .Some(b) { folio.sys.Sys.munmap(b.map, (b.w * b.h).to_u64() * 4) } }
 }
+/// A piece gives up its buffer.
+fn Lift.take_back(mut l: Lift, mut p: Piece) {
+    p.made = 0
+    let todo = std.mem.replace(mut p.todo, [])
+    let .Some(b) = std.mem.replace(mut p.buffer, .None) else { return }
+    let b = b
+    if !todo.is_empty() { b.shown = folio.scene.Shown.nothing() }
+    l.spare.push(b)
+}
 /// A buffer of that size for other rows. Free ones of another size go.
 fn Window.take_spare(mut w: Window, wide: i32, high: i32) -> Option<Buffer> needs { folio.sys.Sys, folio.gpu.Gl } {
     let n: u64 = 0
@@ -114,8 +123,7 @@ fn Window.carry(mut w: Window, mut s: folio.scene.Scene, ink: folio.ink.Ink) -> 
         let _ = w.take_spare(0, 0)
         for i in 0..pieces.len() {
             new = w.take_away(mut pieces[i]) || new
-            pieces[i].made = 0
-            if std.mem.replace(mut pieces[i].buffer, .None) is .Some(b) { w.lift.spare.push(b) }
+            w.lift.take_back(mut pieces[i])
         }
     }
     w.lift.pieces = move pieces
@@ -193,20 +201,14 @@ fn Window.place(mut w: Window, mut p: Piece, mut s: folio.scene.Scene, first: u6
 /// Paints rows into a piece's buffer: all that is missing if they are `seen`, else some of it.
 /// Answers whether the surface has something new.
 fn Window.fill(mut w: Window, mut p: Piece, own: folio.scene.Scene, other: bool, seen: bool, ink: folio.ink.Ink) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
-    let old = std.mem.replace(mut p.buffer, .None)
-    let b = Buffer { id: 0, map: 0, w: 0, h: 0 }
     let fresh = !p.on
-    if old is .Some(o) {
+    if p.buffer is .Some(o) {
         // What the compositor may be reading stays as it is, unless nothing differs in there.
-        let same = o.w == own.w && o.h == own.h
-        if same && (!other || !o.busy || own.changes(o.shown, false).areas.is_empty()) { b = o } else { w.lift.spare.push(o) }
+        if o.w != own.w || o.h != own.h || other && o.busy && !own.changes(o.shown, false).areas.is_empty() { w.lift.take_back(mut p) }
     }
-    if b.id == 0 {
-        let .Some(o) = w.take_spare(own.w, own.h) else { return false }
-        b = o
-        p.todo.clear()
-        fresh = true
-    }
+    if p.buffer.is_none() { p.buffer = w.take_spare(own.w, own.h); fresh = true }
+    let .Some(b) = std.mem.replace(mut p.buffer, .None) else { w.lift.over = true; return false }
+    let b = b
     if other { for a in own.changes(b.shown, false).areas { p.todo.push(a) }; own.note(mut b.shown) }
     let now = if seen { std.mem.replace(mut p.todo, []) } else { some(mut p.todo, own.h / STEPS + 1) }
     let done = folio.soft.renew(b.map, own, ink, folio.scene.Changes { areas: now.clone() }, mut w.pixels)
