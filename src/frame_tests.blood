@@ -258,11 +258,12 @@ test "the details slide over the files without sending anything" {
             let item = folio.details.Item { path: "${r.at}/few/a file with a name 1.png", name: "a file with a name 1.png", mime: "image/png", kind: .Image, size: 1234 }
             r.front.halves[0].details.show(.Some(item), [], r.now)
             let .Some(t) = g.target(r.front.scene.w, r.front.scene.h) else { assert false; return }
-            // The pictures arrive in the first few frames, and all parts of it are in sight.
-            r.front.sheet.pull(0.5)
+            // Another layout puts it away; then the pictures arrive in the first few frames.
+            r.draw()
+            r.front.sheet.pull(0.1)
             for step in 0..6 { r.draw(); r.compare(mut g, t, 0, "before it moves, $step") }
             let (sent, drawn) = (g.sent, r.front.scene.layers[SHEET].version)
-            for step in [6u32, 7, 8, 9, 10, 4, 2, 5, 10] {
+            for step in 1..=10 {
                 r.front.sheet.pull(step.to_f64() / 10.0)
                 r.draw()
                 r.compare(mut g, t, 0, "$wide wide, step $step")
