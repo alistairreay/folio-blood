@@ -213,11 +213,12 @@ pub fn Layer.fill(mut l: Layer, a: Area, color: u32) {
     l.grow(a, color, 1)
 }
 
-/// `area` is where the picture goes; `version` says when it looks different.
-pub fn Layer.show(mut l: Layer, picture: u32, area: Area, from: Area, fade: u32 = 255) {
+/// `area` is where the picture goes, `from` what of it. `turn` is another number when the picture
+/// has another content.
+pub fn Layer.show(mut l: Layer, picture: u32, area: Area, from: Area, fade: u32 = 255, turn: u32 = 0) {
     if area.empty() || from.empty() { return }
     l.shots.push(Shot { picture, area, from, fade })
-    l.grow(area, picture << 8 ^ fade, bits(from.x0) ^ bits(from.y0) << 8 ^ bits(from.x1) << 16 ^ bits(from.y1) << 4)
+    l.grow(area, stir(picture << 8 ^ fade, turn), bits(from.x0) ^ bits(from.y0) << 8 ^ bits(from.x1) << 16 ^ bits(from.y1) << 4)
 }
 
 @inline
