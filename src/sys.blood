@@ -125,6 +125,7 @@ pub shareable extern service Sys {
     priv fn copy_range_c(from: i32, a: std.ffi.CSize, to: i32, b: std.ffi.CSize, n: std.ffi.CSize, flags: u32) -> std.ffi.CSsize fails { std.os.Errno } = "copy_file_range"
     priv fn ioctl_c(fd: i32, request: std.ffi.CLong, ...arg: i32) -> i32 fails { std.os.Errno } = "ioctl"
     priv fn fsync_c(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    priv fn flock_c(fd: i32, how: i32) -> i32 = "flock"
     priv fn listxattr_c(@ptr path: [u8], @ptr mut list: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "llistxattr"
     priv fn getxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr mut value: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "lgetxattr"
     priv fn setxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], n: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
@@ -148,6 +149,8 @@ pub shareable extern service Sys {
     priv fn getpwuid_c(uid: u32) -> std.ffi.CSize = "getpwuid"
     priv fn gethostname_c(@ptr mut out: [u8], n: std.ffi.CSize) -> i32 = "gethostname"
     fn umask(mode: u32) -> u32 = "umask"
+    /// Ends the program at once, whatever its threads are doing.
+    fn exit(code: i32) = "_exit"
     // HarfBuzz and FreeType.
     @indirect priv fn with_text_c(fp: u64, buffer: std.ffi.CSize, @ptr text: [u8], n: i32, from: u32, len: i32) -> std.ffi.CSize
     @indirect priv fn with_words_c(fp: u64, a: std.ffi.CSize, n: u32, @ptr words: [u8]) -> std.ffi.CSize
@@ -382,6 +385,22 @@ pub fn each_name(fd: i32, visit: |str, u8| -> ()) -> i64 needs { Sys } {
             at = next
         }
     }
+    0
+}
+
+/// Reads entries of the open directory `fd` as the system has them: inode u64, offset u64, length
+/// u16, kind u8, name with a zero after it. Answers how many bytes, 0 at the end, or `-errno`.
+pub fn entries(fd: i32, mut b: [u8]) -> i64 needs { Sys } { Sys.getdents_c(fd, mut b).to_i64() catch { std.os.Errno { code } => bad(code) } }
+
+/// Mode, size, time changed in ms and device of a file in the open directory `dir`, whose name in
+/// `path` has a zero after it. Answers 0 or `-errno`. For lists of thousands.
+pub fn glance(dir: i32, path: [u8], follow: bool, mut mode: u32, mut bytes: i64, mut modified: i64, mut device: u64) -> i64 needs { Sys } {
+    let b: [u8; 256] = [0; 256]
+    let _ = Sys.statx_c(dir, path, if follow { 0x800 } else { 0x900 }, 0x243, mut b) catch { std.os.Errno { code } => return bad(code) }
+    mode = b[28].to_u32() | b[29].to_u32() << 8
+    bytes = u64_at(b, 40).cast_signed()
+    modified = u64_at(b, 112).cast_signed() * 1000 + (u32_at(b, 120) / 1_000_000).to_i64()
+    device = u32_at(b, 136).to_u64() << 32 | u32_at(b, 140).to_u64()
     0
 }
 
@@ -626,6 +645,14 @@ pub fn watched(fd: i32) -> Vec<(i32, u32, str)> needs { Sys } {
 }
 
 // ---- time and the user
+
+/// Takes a lock that other programs of this kind take too, and waits for it. The file stays.
+pub fn lock(path: str) -> i32 needs { Sys } {
+    let fd = Sys.openat(AT_FDCWD, path, O_WRONLY | O_CREAT, 0o600)
+    if fd >= 0 { let _ = Sys.flock_c(fd, 2) }
+    fd
+}
+pub fn unlock(fd: i32) needs { Sys } { if fd >= 0 { let _ = Sys.close(fd) } }
 
 /// Milliseconds on a clock that only moves forward.
 pub fn now_ms() -> i64 { (std.perf.now_ns() / 1_000_000).to_i64() }

@@ -1,0 +1,704 @@
+/// A folder as a view shows it: what is listed and in which order, which folders are opened in
+/// place, what is selected and where the cursor is. It never waits. What has to be read goes into
+/// `wanted`, and answers come back through `done`.
+namespace folio.folder
+
+/// A row as it is shown: in which part it is listed, where, and how deep in the tree.
+@derive(Copy)
+pub struct Ref { pub part: u32, pub row: u32, pub depth: u32 }
+
+/// A list: the folder's own, or that of one opened in place under it.
+struct Part { path: str, listing: folio.listing.Listing, read: bool, tag: u64 }
+
+pub enum Wish { Ask(u64, folio.jobs.Ask), Stop(u64) }
+pub enum News {
+    /// A list is there, or there again.
+    Loaded,
+    /// A folder opened in place couldn't be read and was closed.
+    Closed(folio.words.Said),
+}
+
+pub struct Folder {
+    pub path: str = "",
+    pub hidden: bool = false,
+    pub sort: folio.listing.Sort = .Name,
+    pub folders_first: bool = false,
+    pub language: str = "en",
+    pub filter: Vec<str> = [],
+    /// Looked for here and in every folder below.
+    pub query: str = "",
+    /// What names of this folder have to hold to be shown.
+    pub narrow: str = "",
+    /// What a plugin's view lists.
+    pub items: Vec<folio.listing.Item> = [],
+    pub loading: bool = false,
+    pub error: folio.words.Said = folio.words.nothing(),
+    pub shown: Vec<Ref> = [],
+    pub selected: u64 = 0,
+    /// The row the keyboard is on, and the one a range starts from; -1 for none.
+    pub cursor: i64 = -1,
+    pub anchor: i64 = -1,
+    /// Goes up when what is seen changed.
+    pub version: u64 = 1,
+    pub wanted: Vec<Wish> = [],
+    pub news: Vec<News> = [],
+    priv parts: Vec<Part> = [],
+    priv tag: u64 = 0,
+    /// The reading, search and count that are waited for.
+    priv reading: u64 = 0,
+    priv searched: str = "",
+    /// Whether the search that runs was asked before: then its answer replaces what is shown at once.
+    priv again: bool = false,
+    priv gathered: folio.listing.Listing = folio.listing.nothing(),
+    priv announced: bool = false,
+    priv counting: u64 = 0,
+    priv counted: Vec<(u32, u32)> = [],
+    priv recount: bool = false,
+    /// When a list that no longer fits the path is cleared, and when a changed folder is read again.
+    priv stale: i64 = 0,
+    priv due: i64 = 0,
+}
+
+/// Lists seen lately, so that going back shows them in the same frame.
+pub struct Cache { priv kept: Vec<(str, folio.listing.Listing)> = [] }
+priv const KEPT: u64 = 64
+/// In bytes of names. A few enormous folders don't push the memory up for good.
+priv const KEPT_BYTES: u64 = 2097152
+
+pub fn Cache.get(c: Cache, key: str) -> Option<folio.listing.Listing> {
+    for (k, l) in c.kept { if k == key { return .Some(l.clone()) } }
+    .None
+}
+pub fn Cache.put(mut c: Cache, key: str, l: folio.listing.Listing) {
+    c.drop(key)
+    if l.names.len() > KEPT_BYTES / 2 { return }
+    c.kept.push((key.clone(), l.clone()))
+    let bytes: u64 = 0
+    for (_, l) in c.kept { bytes += l.names.len() }
+    while c.kept.len() > KEPT || bytes > KEPT_BYTES { if c.kept.try_remove(0) is .Some((_, l)) { bytes -= l.names.len() } }
+}
+pub fn Cache.drop(mut c: Cache, key: str) { c.kept.retain({ k => k.0 != key }) }
+
+pub const TRASH: str = "trash:"
+pub const RECENT: str = "recent:"
+pub fn is_plugin_view(path: str) -> bool { path.starts_with("plugin:") && !path.contains("/") }
+/// Recents and plugins' views: lists of their own, not folders.
+pub fn is_view(path: str) -> bool { path == RECENT || is_plugin_view(path) }
+
+pub fn Folder.new() -> Folder { let f = Folder {}; f.parts.push(Part { path: "", listing: folio.listing.Listing.new(""), read: false, tag: 0 }); f }
+
+// ---- what is in a row
+
+pub fn Folder.count(f: Folder) -> u64 { f.shown.len() }
+pub fn Folder.row(f: Folder, i: u64) -> folio.listing.Row { let r = f.shown[i]; f.parts[r.part.to_u64()].listing.rows[r.row.to_u64()] }
+pub fn Folder.name(f: Folder, i: u64) -> str { f.parts[f.shown[i].part.to_u64()].listing.name(f.row(i)) }
+pub fn Folder.path_of(f: Folder, i: u64) -> str { f.parts[f.shown[i].part.to_u64()].listing.path(f.row(i)) }
+pub fn Folder.kind(f: Folder, i: u64) -> folio.mime.Kind { f.parts[f.shown[i].part.to_u64()].listing.kind(f.row(i)) }
+pub fn Folder.mime(f: Folder, i: u64) -> str { f.parts[f.shown[i].part.to_u64()].listing.mime(f.row(i)) }
+pub fn Folder.extension(f: Folder, i: u64) -> str { f.parts[f.shown[i].part.to_u64()].listing.extension(f.row(i)) }
+pub fn Folder.is_dir(f: Folder, i: u64) -> bool { f.row(i).kind == folio.listing.FOLDER }
+pub fn Folder.item(f: Folder, i: u64) -> Option<folio.listing.Item> {
+    let r = f.row(i)
+    if r.kind != folio.listing.ITEM { return .None }
+    .Some(f.parts[f.shown[i].part.to_u64()].listing.items[r.count.to_u64()].clone())
+}
+/// The path the cursor is on, or nothing.
+pub fn Folder.current(f: Folder) -> str { if f.cursor >= 0 && f.cursor.to_u64() < f.count() { f.path_of(f.cursor.to_u64()) } else { "" } }
+
+/// Where a path is shown, or -1.
+pub fn Folder.row_of(f: Folder, path: str) -> i64 {
+    if path.is_empty() { return -1 }
+    for k in 0..f.parts.len() {
+        let l = f.parts[k].listing
+        // The name alone is compared; what comes before it is the same for all.
+        let own = if l.folder.is_empty() || l.folder == "/" { path.clone() } else if path.starts_with(l.folder) && path.len() > l.folder.len() + 1 && path.byte(l.folder.len()) == '/' { path[l.folder.len() + 1..].clone() } else { continue }
+        let own = if l.folder == "/" { own[1..].clone() } else { own }
+        for i in 0..f.shown.len() {
+            let s = f.shown[i]
+            if s.part.to_u64() != k { continue }
+            let r = l.rows[s.row.to_u64()]
+            if r.kind == folio.listing.ITEM { if l.items[r.count.to_u64()].path == path { return i.to_i64() }; continue }
+            if r.len.to_u64() == own.len() && l.names[r.at.to_u64()..(r.at + r.len).to_u64()] == own { return i.to_i64() }
+        }
+    }
+    -1
+}
+/// Among the folder's own things, not those of a folder opened in place.
+pub fn Folder.row_named(f: Folder, name: str) -> i64 {
+    for i in 0..f.shown.len() { if f.shown[i].depth == 0 && f.name(i) == name { return i.to_i64() } }
+    -1
+}
+/// The row of the folder a row is listed under, or -1.
+pub fn Folder.parent_row(f: Folder, i: i64) -> i64 {
+    if i < 0 || i.to_u64() >= f.count() { return -1 }
+    let above = i - 1
+    while above >= 0 && f.shown[above.to_u64()].depth >= f.shown[i.to_u64()].depth { above -= 1 }
+    above
+}
+
+// ---- reading
+
+priv fn Folder.key(f: Folder) -> str {
+    let k = "${f.path}\n${f.hidden}\n${f.sort.name()}\n${f.folders_first}\n${f.language}"
+    for one in f.filter { k.push("\n"); k.push(one) }
+    k
+}
+priv fn Folder.want(f: Folder, folder: str) -> folio.listing.Want {
+    folio.listing.Want { folder: folder.clone(), hidden: f.hidden, sort: f.sort, folders_first: f.folders_first, language: f.language.clone(), filter: f.filter.clone() }
+}
+priv fn Folder.ask(mut f: Folder, move ask: folio.jobs.Ask) -> u64 { f.tag += 1; f.wanted.push(.Ask(f.tag, ask)); f.tag }
+priv fn Folder.stop(mut f: Folder, tag: u64) { if tag != 0 { f.wanted.push(.Stop(tag)) } }
+
+/// Goes to a folder, already in its order. An empty path is a column with nothing to show yet.
+pub fn Folder.go(mut f: Folder, path: str, sort: folio.listing.Sort, folders_first: bool, now: i64, mut cache: Cache) {
+    let other = path != f.path
+    let resort = sort != f.sort || folders_first != f.folders_first
+    f.sort = sort
+    f.folders_first = folders_first
+    if !other { if resort { f.reload(now) }; return }
+    f.path = path.clone()
+    f.query = ""
+    f.searched = ""
+    f.recount = false
+    f.version += 1
+    // Narrowing and folders opened in place belong to the folder that is left. Until the new list is
+    // there the old one stays on screen, so that there is no empty frame between them.
+    if !f.narrow.is_empty() || f.parts.len() > 1 { f.narrow = ""; f.own_only() }
+    f.select_none()
+    if path.is_empty() {
+        f.overtake()
+        f.loading = false
+        f.error = folio.words.nothing()
+        f.clear()
+        return
+    }
+    if cache.get(f.key()) is .Some(l) {
+        f.stale = 0
+        f.error = folio.words.nothing()
+        f.replace(0, move l)
+        f.news.push(.Loaded)
+    } else if f.stale == 0 { f.stale = now + 150 }
+    f.reload(now)
+}
+/// Closes what is opened in place.
+priv fn Folder.own_only(mut f: Folder) {
+    let here = f.current()
+    let start = f.anchor_path()
+    for i in 1..f.parts.len() { let t = f.parts[i].tag; f.stop(t) }
+    f.parts.truncate(1)
+    f.arrange_at(here, start)
+}
+priv fn Folder.clear(mut f: Folder) {
+    f.stale = 0
+    if f.shown.is_empty() && f.parts[0].listing.rows.is_empty() { return }
+    f.own_only()
+    f.replace(0, folio.listing.Listing.new(f.path))
+}
+priv fn Folder.overtake(mut f: Folder) {
+    f.stop(f.reading)
+    f.stop(f.counting)
+    f.reading = 0
+    f.counting = 0
+    for i in 1..f.parts.len() { let t = f.parts[i].tag; f.stop(t); f.parts[i].tag = 0 }
+    f.due = 0
+}
+
+pub fn Folder.reload(mut f: Folder, now: i64) {
+    if f.path.is_empty() { return }
+    f.overtake()
+    f.loading = true
+    f.version += 1
+    let want = f.want(f.path)
+    if !f.query.is_empty() && !is_view(f.path) && f.path != TRASH {
+        want.query = f.query.clone()
+        // A new search fills in as it finds things. The same one again, because the folder changed,
+        // leaves up what it had.
+        let fresh = f.query != f.searched
+        f.searched = f.query.clone()
+        f.announced = false
+        f.error = folio.words.nothing()
+        f.again = !fresh
+        if fresh { f.clear() } else { f.gathered = folio.listing.Listing.new(f.path) }
+        f.stale = 0
+        f.reading = f.ask(.Search(want))
+        return
+    }
+    f.searched = ""
+    want.query = f.query.clone()
+    want.items = f.items.clone()
+    f.reading = f.ask(.Read(want))
+    for i in 1..f.parts.len() { let w = f.want(f.parts[i].path); let t = f.ask(.Read(w)); f.parts[i].tag = t }
+}
+
+/// The folder, or one opened in it, changed. It is read again when that has quietened down.
+pub fn Folder.changed(mut f: Folder, now: i64) { if f.due == 0 { f.due = now + 250 } }
+/// What to watch: the folder and those opened in place.
+pub fn Folder.watched(f: Folder) -> Vec<str> {
+    if f.path.is_empty() || is_view(f.path) || f.path == TRASH { return [] }
+    let out: Vec<str> = [f.path.clone()]
+    for i in 1..f.parts.len() { out.push(f.parts[i].path.clone()) }
+    out
+}
+/// Does what is due. Answers when to come back, or 0.
+pub fn Folder.tick(mut f: Folder, now: i64) -> i64 {
+    if f.stale != 0 && now >= f.stale { f.clear(); f.version += 1 }
+    if f.due != 0 && now >= f.due { f.reload(now) }
+    if f.stale == 0 { f.due } else if f.due == 0 { f.stale } else { std.num.min(f.stale, f.due) }
+}
+
+pub fn Folder.set_hidden(mut f: Folder, hidden: bool, now: i64) { if hidden != f.hidden { f.hidden = hidden; f.reload(now) } }
+pub fn Folder.set_sort(mut f: Folder, sort: folio.listing.Sort, folders_first: bool, now: i64) {
+    if sort == f.sort && folders_first == f.folders_first { return }
+    f.sort = sort
+    f.folders_first = folders_first
+    f.reload(now)
+}
+pub fn Folder.set_filter(mut f: Folder, filter: Vec<str>, now: i64) { if filter != f.filter { f.filter = filter.clone(); f.reload(now) } }
+pub fn Folder.set_items(mut f: Folder, items: Vec<folio.listing.Item>, now: i64) { f.items = items.clone(); if is_plugin_view(f.path) { f.reload(now) } }
+
+pub fn Folder.set_query(mut f: Folder, query: str, now: i64, mut cache: Cache) {
+    if query == f.query { return }
+    f.query = query.clone()
+    f.version += 1
+    if !query.is_empty() && (!f.narrow.is_empty() || f.parts.len() > 1) { f.narrow = ""; f.own_only() }
+    f.select_none()
+    if query.is_empty() { if cache.get(f.key()) is .Some(l) { f.replace(0, move l) } }
+    f.reload(now)
+}
+/// Shows only what has `narrow` in its name, of what is listed here already.
+pub fn Folder.set_narrow(mut f: Folder, narrow: str) {
+    if narrow == f.narrow || !narrow.is_empty() && !f.query.is_empty() { return }
+    if f.narrow.is_empty() {
+        f.own_only()
+        // What still shows is the folder before, and none of this one's.
+        if f.stale != 0 { f.clear() }
+    }
+    f.narrow = narrow.clone()
+    f.arrange()
+    if narrow.is_empty() && !f.loading { f.count_folders(false) }
+}
+
+/// Takes an answer. Those that were overtaken are ignored.
+pub fn Folder.done(mut f: Folder, tag: u64, move answer: folio.jobs.Answer, last: bool, now: i64, mut cache: Cache) {
+    match move answer {
+        .Listed(l) => {
+            if tag != f.reading { f.opened(tag, move l); return }
+            f.reading = 0
+            f.stale = 0
+            f.loading = false
+            f.version += 1
+            let same = !f.parts[0].listing.rows.is_empty() && l.error.key == f.error.key && f.parts[0].listing.same(l)
+            f.error = l.error.clone()
+            if !same { f.replace(0, move l) }
+            f.news.push(.Loaded)
+            if f.error.is_empty() { f.remember(mut cache) } else { cache.drop(f.key()) }
+            f.count_folders(std.mem.replace(mut f.recount, false))
+        },
+        .Found(l) => if tag == f.reading { f.found(move l) },
+        .Counted(some) => if tag == f.counting {
+            for (at, n) in some {
+                let (part, row) = f.counted[at.to_u64()]
+                f.parts[part.to_u64()].listing.rows[row.to_u64()].count = n
+            }
+            f.version += 1
+            if last { f.counting = 0 }
+        },
+        .Done => {
+            if tag == f.counting { f.counting = 0; f.recount = false; f.remember(mut cache) }
+            if tag != f.reading { return }
+            f.reading = 0
+            f.loading = false
+            f.version += 1
+            if f.again {
+                f.again = false
+                let l = std.mem.replace(mut f.gathered, folio.listing.nothing())
+                l.sort(f.sort, f.folders_first, folio.order.Order.of(f.language))
+                if !f.parts[0].listing.same(l) { f.replace(0, move l) }
+            }
+            f.news.push(.Loaded)
+            f.count_folders(std.mem.replace(mut f.recount, false))
+        },
+    }
+}
+priv fn Folder.remember(f: Folder, mut cache: Cache) {
+    if f.query.is_empty() && f.path != RECENT && !f.path.is_empty() { cache.put(f.key(), f.parts[0].listing) }
+}
+
+/// Puts a newer list in a part's place. What was selected and counted stays with its path.
+priv fn Folder.replace(mut f: Folder, part: u64, move l: folio.listing.Listing) {
+    let here = f.current()
+    let start = f.anchor_path()
+    let old = std.mem.replace(mut f.parts[part].listing, move l)
+    // Both are in the same order as a rule, so a name is found close to where the last one was.
+    let next: u64 = 0
+    for r in old.rows {
+        if r.kind == folio.listing.ITEM || !(r.selected || r.kind == folio.listing.FOLDER && r.count >= 0) { continue }
+        let own = old.names[r.at.to_u64()..(r.at + r.len).to_u64()].clone()
+        let n = f.parts[part].listing.rows.len()
+        for step in 0..n {
+            let i = if next + step < n { next + step } else { next + step - n }
+            let t = f.parts[part].listing.rows[i]
+            if t.len != r.len || t.kind == folio.listing.ITEM || f.parts[part].listing.names[t.at.to_u64()..(t.at + t.len).to_u64()] != own { continue }
+            f.parts[part].listing.rows[i].selected = r.selected
+            // A folder that changed is counted again.
+            if t.modified == r.modified && t.kind == r.kind { f.parts[part].listing.rows[i].count = r.count }
+            next = i + 1
+            break
+        }
+    }
+    f.arrange_at(here, start)
+}
+
+/// Puts what was found into its place among what is shown.
+priv fn Folder.found(mut f: Folder, move l: folio.listing.Listing) {
+    if f.again { f.gathered.append(l); return }
+    let from = f.parts[0].listing.rows.len()
+    f.parts[0].listing.append(l)
+    let order = folio.order.Order.of(f.language)
+    let here = f.current()
+    let start = f.anchor_path()
+    let out: Vec<Ref> = []
+    let i: u64 = 0
+    let k = from
+    let all = f.parts[0].listing
+    while i < f.shown.len() || k < all.rows.len() {
+        let new = k < all.rows.len() && (i == f.shown.len() || all.before(all.rows[k], all.rows[f.shown[i].row.to_u64()], f.sort, f.folders_first, order))
+        if new { out.push(Ref { part: 0, row: k.to_u32(), depth: 0 }); k += 1 } else { out.push(f.shown[i]); i += 1 }
+    }
+    f.shown = move out
+    f.cursor = f.row_of(here)
+    f.anchor = f.row_of(start)
+    f.version += 1
+    if !f.announced { f.announced = true; f.news.push(.Loaded) }
+}
+
+/// Works out which rows are shown. The cursor stays on its file, and what is out of sight is not
+/// selected, so that nothing unseen is copied, moved or deleted.
+priv fn Folder.arrange(mut f: Folder) { f.arrange_at(f.current(), f.anchor_path()) }
+priv fn Folder.arrange_at(mut f: Folder, here: str, start: str) {
+    let out: Vec<Ref> = Vec.with_capacity(f.parts[0].listing.rows.len())
+    let narrow: Option<folio.listing.Query> = if f.narrow.is_empty() { .None } else { .Some(folio.listing.Query.of(f.narrow)) }
+    f.flatten(0, 0, narrow, mut out)
+    f.shown = move out
+    f.selected = 0
+    if !f.narrow.is_empty() {
+        let seen: Vec<bool> = Vec.filled(f.parts[0].listing.rows.len(), false)
+        for r in f.shown { seen[r.row.to_u64()] = true }
+        for i in 0..seen.len() { if !seen[i] { f.parts[0].listing.rows[i].selected = false } }
+    }
+    for i in 0..f.shown.len() { if f.row(i).selected { f.selected += 1 } }
+    let at = f.row_of(here)
+    // A file that is gone leaves the cursor where it was.
+    f.cursor = if at >= 0 || here.is_empty() { at } else { std.num.min(f.cursor, f.shown.len().to_i64() - 1) }
+    f.anchor = f.row_of(start)
+    f.version += 1
+}
+priv fn Folder.flatten(f: Folder, part: u64, depth: u32, narrow: Option<folio.listing.Query>, mut out: Vec<Ref>) {
+    let l = f.parts[part].listing
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        if narrow is .Some(q) { if !q.fits(l.names[(r.at + r.skip).to_u64()..(r.at + r.len).to_u64()], r.kind == folio.listing.FOLDER) { continue } }
+        out.push(Ref { part: part.to_u32(), row: i.to_u32(), depth })
+        if f.parts.len() == 1 || r.kind != folio.listing.FOLDER { continue }
+        let path = l.path(r)
+        for k in 1..f.parts.len() { if f.parts[k].path == path { f.flatten(k, depth + 1, narrow, mut out) } }
+    }
+}
+priv fn Folder.anchor_path(f: Folder) -> str { if f.anchor >= 0 && f.anchor.to_u64() < f.shown.len() { f.path_of(f.anchor.to_u64()) } else { "" } }
+
+/// Counts what folders hold: those not counted yet, or `all` of them again.
+pub fn Folder.count_folders(mut f: Folder, all: bool) {
+    if f.loading { f.recount = f.recount || all; return }
+    f.stop(f.counting)
+    f.counting = 0
+    let paths: Vec<str> = []
+    f.counted = []
+    for i in 0..f.shown.len() {
+        let r = f.row(i)
+        if r.kind != folio.listing.FOLDER || r.count >= 0 && !all { continue }
+        paths.push(f.path_of(i))
+        f.counted.push((f.shown[i].part, f.shown[i].row))
+    }
+    if paths.is_empty() { return }
+    f.recount = all
+    f.counting = f.ask(.Count(paths, f.hidden))
+}
+
+// ---- folders opened in place
+
+pub fn Folder.expandable(f: Folder) -> bool { !f.path.is_empty() && !is_view(f.path) && f.path != TRASH && f.query.is_empty() && f.narrow.is_empty() }
+pub fn Folder.is_open(f: Folder, i: u64) -> bool {
+    if f.parts.len() == 1 || !f.is_dir(i) { return false }
+    let path = f.path_of(i)
+    for k in 1..f.parts.len() { if f.parts[k].path == path { return true } }
+    false
+}
+pub fn Folder.open(mut f: Folder, i: u64) {
+    if i >= f.count() || !f.is_dir(i) || !f.expandable() || f.is_open(i) { return }
+    let path = f.path_of(i)
+    let tag = f.ask(.Read(f.want(path)))
+    f.parts.push(Part { listing: folio.listing.Listing.new(path), path, read: false, tag })
+    f.version += 1
+}
+/// Closes a folder and those opened inside it.
+pub fn Folder.close(mut f: Folder, i: u64) { if i < f.count() && f.is_open(i) { f.shut(f.path_of(i)) } }
+priv fn Folder.shut(mut f: Folder, path: str) {
+    // The cursor doesn't go with what is closed.
+    let here = f.current()
+    let inside = here.starts_with("$path/")
+    if inside { here = path.clone() }
+    let start = f.anchor_path()
+    let k: u64 = 1
+    while k < f.parts.len() {
+        if f.parts[k].path != path && !f.parts[k].path.starts_with("$path/") { k += 1; continue }
+        let t = f.parts[k].tag
+        f.stop(t)
+        let _ = f.parts.try_remove(k)
+    }
+    f.arrange_at(here, start)
+    if inside { f.go_to(f.cursor) }
+    // Parts have moved, so counts that are on their way can't be placed.
+    if f.counting != 0 { f.count_folders(false) }
+}
+pub fn Folder.close_all(mut f: Folder) {
+    if f.parts.len() == 1 { return }
+    f.own_only()
+    if f.counting != 0 { f.count_folders(false) }
+}
+priv fn Folder.opened(mut f: Folder, tag: u64, move l: folio.listing.Listing) {
+    let k: u64 = 1
+    while k < f.parts.len() && f.parts[k].tag != tag { k += 1 }
+    if k >= f.parts.len() || tag == 0 { return }
+    f.parts[k].tag = 0
+    if !l.error.is_empty() {
+        let path = f.parts[k].path.clone()
+        f.news.push(.Closed(folio.words.Said { key: "%1: %2", args: [folio.text.name_of(path)], inner: l.error.key.clone() }))
+        f.shut(path)
+        return
+    }
+    let first = !f.parts[k].read
+    f.parts[k].read = true
+    if first || !f.parts[k].listing.same(l) { f.replace(k, move l) }
+    if !f.loading { f.count_folders(false) }
+}
+
+// ---- selecting
+
+priv fn Folder.mark(mut f: Folder, i: u64, on: bool) {
+    let r = f.shown[i]
+    let was = f.parts[r.part.to_u64()].listing.rows[r.row.to_u64()].selected
+    if was == on { return }
+    f.parts[r.part.to_u64()].listing.rows[r.row.to_u64()].selected = on
+    if on { f.selected += 1 } else { f.selected -= 1 }
+    f.version += 1
+}
+pub fn Folder.is_selected(f: Folder, i: i64) -> bool { i >= 0 && i.to_u64() < f.count() && f.row(i.to_u64()).selected }
+pub fn Folder.select_none(mut f: Folder) { if f.selected == 0 { return }; for i in 0..f.count() { f.mark(i, false) } }
+pub fn Folder.select_all(mut f: Folder) { for i in 0..f.count() { f.mark(i, true) } }
+pub fn Folder.select_only(mut f: Folder, i: i64) {
+    f.select_none()
+    if i >= 0 && i.to_u64() < f.count() { f.mark(i.to_u64(), true) }
+}
+pub fn Folder.toggle(mut f: Folder, i: i64) { if i >= 0 && i.to_u64() < f.count() { f.mark(i.to_u64(), !f.is_selected(i)) } }
+pub fn Folder.select_range(mut f: Folder, from: i64, to: i64, add: bool) {
+    if f.count() == 0 { return }
+    let end = f.count().to_i64() - 1
+    let a = std.num.clamp(std.num.min(from, to), 0, end)
+    let b = std.num.clamp(std.num.max(from, to), 0, end)
+    for i in 0..f.count() { let on = i.to_i64() >= a && i.to_i64() <= b; if on || !add { f.mark(i, on) } }
+}
+/// Selects just these rows, as a band drawn over them does.
+pub fn Folder.select_rows(mut f: Folder, rows: [i64]) {
+    let on: Vec<bool> = Vec.filled(f.count(), false)
+    for r in rows { if r >= 0 && r.to_u64() < on.len() { on[r.to_u64()] = true } }
+    for i in 0..on.len() { f.mark(i, on[i]) }
+}
+/// In the order they are shown, not the one they were picked in.
+pub fn Folder.selection(f: Folder) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.selected > 0 { for i in 0..f.count() { if f.row(i).selected { out.push(f.path_of(i)) } } }
+    out
+}
+
+/// A click: one, or with Shift from the anchor to here, or with Ctrl or Alt one more or less.
+pub fn Folder.click(mut f: Folder, i: i64, shift: bool, adding: bool) {
+    if i < 0 || i.to_u64() >= f.count() { return }
+    if shift {
+        if f.anchor < 0 { f.anchor = i }
+        f.select_range(f.anchor, i, adding)
+    } else {
+        if adding { f.toggle(i) } else { f.select_only(i) }
+        f.anchor = i
+    }
+    f.cursor = i
+    f.version += 1
+}
+/// Puts the cursor on a row, or on the first if there is no such one. `keep` leaves a selection
+/// alone, for a folder that was only read again.
+pub fn Folder.select(mut f: Folder, row: i64, keep: bool) {
+    f.cursor = if row >= 0 && row < f.count().to_i64() { row } else if f.count() > 0 { 0 } else { -1 }
+    if !(keep && f.selected > 0) { f.select_only(f.cursor); f.anchor = f.cursor }
+    f.version += 1
+}
+/// No cursor, as a click on nothing leaves it. What is selected stays.
+pub fn Folder.let_go(mut f: Folder) { f.cursor = -1; f.anchor = -1; f.version += 1 }
+
+/// Moves the cursor `by` rows with an arrow key. `Extend` selects from the anchor to there, and
+/// `Alone` leaves what is selected as it is. Answers whether the key was for it.
+@derive(Copy, Eq)
+pub enum Way { Select, Extend, Alone }
+pub fn Folder.step(mut f: Folder, by: i64, way: Way) -> bool {
+    let n = f.count().to_i64()
+    match way {
+        .Alone => {
+            if f.cursor < 0 || n == 0 { return false }
+            if f.cursor + by >= 0 && f.cursor + by < n { f.cursor += by; f.version += 1 }
+        },
+        .Extend => f.extend(f.cursor + by),
+        .Select => {
+            if n == 0 { return true }
+            let to = f.cursor + by
+            // Off an end nothing moves, as a grid's last row may be short.
+            if to >= 0 && to < n { f.go_to(to) } else if f.cursor < 0 { f.go_to(0) }
+        },
+    }
+    true
+}
+pub fn Folder.extend(mut f: Folder, to: i64) {
+    if to < 0 || to >= f.count().to_i64() { return }
+    if f.anchor < 0 { f.anchor = std.num.max(0, f.cursor) }
+    f.cursor = to
+    f.select_range(f.anchor, to, false)
+    f.version += 1
+}
+pub fn Folder.go_to(mut f: Folder, to: i64) { f.cursor = to; f.select_only(to); f.anchor = to; f.version += 1 }
+
+// ---- tests
+
+/// Does what a folder wants done, here and now.
+priv fn settle(mut f: Folder, now: i64, mut cache: Cache) needs { folio.sys.Sys } {
+    let job = folio.work.Job.new()
+    let types = folio.mime.Types.load([])
+    while !f.wanted.is_empty() {
+        for w in std.mem.replace(mut f.wanted, []) {
+            let .Ask(tag, ask) = w else { continue }
+            match ask {
+                .Read(want) => {
+                    let l = folio.listing.read(want, job)
+                    l.tell(types, want.filter)
+                    l.sort(want.sort, want.folders_first, folio.order.Order.of(want.language))
+                    f.done(tag, .Listed(l), true, now, mut cache)
+                },
+                .Search(want) => {
+                    let all = folio.listing.Listing.new(want.folder)
+                    folio.listing.search(want, job, 1000) { move l => all.append(l) }
+                    all.tell(types, want.filter)
+                    all.sort(want.sort, want.folders_first, folio.order.Order.of(want.language))
+                    f.done(tag, .Found(all), false, now, mut cache)
+                    f.done(tag, .Done, true, now, mut cache)
+                },
+                .Count(folders, hidden) => {
+                    let all: Vec<(u32, i32)> = []
+                    folio.listing.count_all(folders, hidden, job) { move some => for x in some { all.push(x) } }
+                    f.done(tag, .Counted(all), false, now, mut cache)
+                    f.done(tag, .Done, true, now, mut cache)
+                },
+            }
+        }
+    }
+    job.release()
+}
+priv fn seen(f: Folder) -> str {
+    let out = ""
+    for i in 0..f.count() {
+        if i > 0 { out.push(" ") }
+        for _ in 0..f.shown[i].depth { out.push(">") }
+        if f.cursor == i.to_i64() { out.push("|") }
+        out.push(f.name(i))
+        if f.is_selected(i.to_i64()) { out.push("*") }
+    }
+    out
+}
+test "a folder keeps its place while files come and go" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let at = "/tmp/folio-folder-${folio.sys.Sys.getpid()}"
+        let _ = folio.sys.make_dirs("$at/d/e")
+        for n in ["a", "c", "d/x", "d/e/y"] { let _ = folio.sys.replace_file("$at/$n", "1") }
+        let cache = Cache {}
+        let f = Folder.new()
+        f.go(at, .Name, false, 1000, mut cache)
+        assert f.loading && f.count() == 0
+        settle(mut f, 1000, mut cache)
+        assert !f.loading && seen(f) == "a c d" && f.news.len() == 1 && f.row(2).count == 2
+        f.select(1, false)
+        assert seen(f) == "a |c* d" && f.current() == "$at/c"
+        let _ = folio.sys.replace_file("$at/b", "1")
+        f.changed(2000)
+        assert f.tick(2100) == 2250 && f.wanted.is_empty()
+        let _ = f.tick(2250)
+        settle(mut f, 2250, mut cache)
+        assert seen(f) == "a b |c* d" && f.selected == 1
+
+        // Opened in place, the things in it are rows like any other.
+        f.open(3)
+        settle(mut f, 2300, mut cache)
+        assert seen(f) == "a b |c* d >e >x" && f.is_open(3) && f.parent_row(5) == 3 && f.row(4).count == 1
+        f.open(4)
+        settle(mut f, 2300, mut cache)
+        assert seen(f) == "a b |c* d >e >>y >x" && f.watched().len() == 3
+        f.click(5, false, true)
+        assert f.selected == 2 && f.selection()[1] == "$at/d/e/y"
+        f.close(3)
+        assert seen(f) == "a b c |d*"
+
+        // Narrowed, only what is seen is selected.
+        f.select_all()
+        f.set_narrow("B")
+        assert seen(f) == "|b*" && f.selected == 1
+        f.set_narrow("")
+        assert f.count() == 4 && f.selected == 1
+
+        // A search finds what lies deeper.
+        f.set_query("y", 3000, mut cache)
+        settle(mut f, 3000, mut cache)
+        assert f.count() == 1 && f.name(0) == "d/e/y" && f.path_of(0) == "$at/d/e/y"
+        f.set_query("", 3100, mut cache)
+        assert f.count() == 4
+
+        for n in ["a", "b", "c", "d/x", "d/e/y"] { let _ = folio.sys.unlink("$at/$n") }
+        for d in ["d/e", "d", ""] { let _ = folio.sys.rmdir("$at/$d") }
+        f.reload(4000)
+        settle(mut f, 4000, mut cache)
+        assert f.count() == 0 && f.error.key == "This folder no longer exists."
+    }
+}
+test "clicks and arrow keys select as they do elsewhere" {
+    let f = Folder.new()
+    for n in ["a", "b", "c", "d", "e"] {
+        let l = f.parts[0].listing
+        l.rows.push(folio.listing.Row { at: l.names.len().to_u32(), len: 1, kind: 4 - 4 })
+        l.names.push(n)
+        f.parts[0].listing = l
+    }
+    f.arrange()
+    f.click(1, false, false)
+    f.click(3, true, false)
+    assert seen(f) == "a b* c* |d* e"
+    f.click(0, false, true)
+    assert seen(f) == "|a* b* c* d* e" && f.anchor == 0
+    assert f.step(1, .Alone) && seen(f) == "a* |b* c* d* e"
+    f.toggle(f.cursor)
+    assert f.selected == 3
+    let _ = f.step(1, .Select)
+    assert seen(f) == "a b |c* d e"
+    let _ = f.step(1, .Extend)
+    let _ = f.step(1, .Extend)
+    assert seen(f) == "a b c* d* |e*"
+    let _ = f.step(1, .Extend)
+    let _ = f.step(-4, .Extend)
+    assert seen(f) == "|a* b* c* d e"
+    f.let_go()
+    assert !f.step(1, .Alone) && f.selected == 3
+    let _ = f.step(1, .Select)
+    assert seen(f) == "|a* b c d e"
+}

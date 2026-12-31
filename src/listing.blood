@@ -1,0 +1,553 @@
+/// What a folder holds, read in one go on a thread of its own: a folder, a search below one, the
+/// trash of every drive, or files used recently.
+///
+/// A list of ten thousand files is a few blocks of memory, not ten thousand: the names stand one
+/// after the other in one text, and a row says where its name is.
+namespace folio.listing
+
+@derive(Copy, Eq)
+pub enum Sort { Name, Kind, Newest, Oldest, Size }
+
+/// As the settings have them, for which folders may have other orders than the rest.
+pub const SORTS: [(str, Sort); 5] = [("name", .Name), ("kind", .Kind), ("modified", .Newest), ("oldest", .Oldest), ("size", .Size)]
+pub fn sort_named(name: str) -> Option<Sort> { for (n, s) in SORTS { if n == name { return .Some(s) } }; .None }
+pub fn Sort.name(s: Sort) -> str { for (n, t) in SORTS { if t == s { return n.clone() } }; "name" }
+
+/// A file's type, and what kind of thing that is.
+pub struct Type { pub mime: str, pub kind: folio.mime.Kind }
+
+pub const FOLDER: u16 = 0
+pub const BROKEN: u16 = 1
+pub const LOOP: u16 = 2
+pub const UNREADABLE: u16 = 3
+pub const ITEM: u16 = 4
+@derive(Copy)
+pub struct Row {
+    /// Where its name stands, how long it is, and how much of it is the way there and not shown.
+    pub at: u32,
+    pub len: u32,
+    pub skip: u32 = 0,
+    pub kind: u16,
+    pub selected: bool = false,
+    /// How many things are in a folder; -1 until they are counted.
+    pub count: i32 = -1,
+    /// -1 for what can't be read.
+    pub size: i64 = 0,
+    /// In ms since 1970; 0 when that isn't known.
+    pub modified: i64 = 0,
+}
+
+priv const UNTOLD: u16 = 0xffff
+
+/// Something a plugin lists that isn't a file.
+pub struct Item { pub name: str, pub path: str, pub icon: str, pub subtitle: str, pub details: Vec<(str, str)> }
+
+pub struct Listing {
+    /// Where the names begin; empty when each is a whole path.
+    pub folder: str = "",
+    pub names: str = "",
+    pub rows: Vec<Row> = [],
+    pub types: Vec<Type> = [],
+    pub items: Vec<Item> = [],
+    pub error: folio.words.Said = folio.words.nothing(),
+}
+
+pub fn nothing() -> Listing { Listing {} }
+pub fn Listing.new(folder: str) -> Listing {
+    let l = Listing { folder: folder.clone() }
+    l.types.push(Type { mime: folio.mime.FOLDER, kind: .Folder })
+    for kind in [folio.mime.Kind.Broken, folio.mime.Kind.Loop, folio.mime.Kind.Unreadable] { l.types.push(Type { mime: "inode/symlink", kind }) }
+    l.types.push(Type { mime: "", kind: .Other })
+    l
+}
+pub fn Listing.name(l: Listing, r: Row) -> str {
+    if r.kind == ITEM { return l.items[r.count.to_u64()].name.clone() }
+    l.names[(r.at + r.skip).to_u64()..(r.at + r.len).to_u64()].clone()
+}
+pub fn Listing.path(l: Listing, r: Row) -> str {
+    if r.kind == ITEM { return l.items[r.count.to_u64()].path.clone() }
+    let own = l.names[r.at.to_u64()..(r.at + r.len).to_u64()].clone()
+    if l.folder.is_empty() { own } else { folio.text.join(l.folder, own) }
+}
+pub fn Listing.is_dir(l: Listing, r: Row) -> bool { r.kind == FOLDER }
+pub fn Listing.kind(l: Listing, r: Row) -> folio.mime.Kind { l.types[r.kind.to_u64()].kind }
+pub fn Listing.mime(l: Listing, r: Row) -> str { l.types[r.kind.to_u64()].mime.clone() }
+/// A file's extension in capitals, or what a plugin says below its item.
+pub fn Listing.extension(l: Listing, r: Row) -> str {
+    if r.kind == ITEM { return l.items[r.count.to_u64()].subtitle.clone() }
+    let name = folio.text.name_of(l.name(r))
+    match folio.text.last(name, ".") { .Some(at) if r.kind != FOLDER => std.text.upper(name[at + 1..].clone()), _ => "" }
+}
+
+/// Whether two lists of the same folder say the same. What was counted or selected since doesn't
+/// matter.
+pub fn Listing.same(a: Listing, b: Listing) -> bool {
+    if a.rows.len() != b.rows.len() || a.folder != b.folder || a.names != b.names { return false }
+    for i in 0..a.rows.len() {
+        let x = a.rows[i]
+        let y = b.rows[i]
+        if x.at != y.at || x.len != y.len || x.size != y.size || x.modified != y.modified || a.kind(x) != b.kind(y) || a.mime(x) != b.mime(y) { return false }
+        if x.kind == ITEM {
+            let s = a.items[x.count.to_u64()]
+            let t = b.items[y.count.to_u64()]
+            if s.name != t.name || s.path != t.path || s.icon != t.icon || s.subtitle != t.subtitle || s.details != t.details { return false }
+        }
+    }
+    true
+}
+
+// ---- reading
+
+/// What to read, and how to show it.
+pub struct Want {
+    pub folder: str,
+    pub hidden: bool = false,
+    pub sort: Sort = .Name,
+    pub folders_first: bool = false,
+    pub language: str = "en",
+    /// What a file chooser asks for; empty for everything.
+    pub filter: Vec<str> = [],
+    /// What names have to hold; with it, every folder below is searched too.
+    pub query: str = "",
+    /// What a plugin's view lists.
+    pub items: Vec<Item> = [],
+    /// Folders whose contents are shown as one, instead of `folder`'s: each drive's trash.
+    pub several: Vec<str> = [],
+}
+
+/// Searches stop here.
+pub const MOST: u64 = 1000
+
+/// Reads a folder whole. The names are told apart by `sorted` later.
+pub fn read(w: Want, job: folio.work.Job) -> Listing needs { folio.sys.Sys } {
+    if w.folder.starts_with("plugin:") { return listed(w) }
+    if w.several.is_empty() {
+        let l = Listing.new(w.folder)
+        let e = l.fill(w.folder, false, w.hidden, job)
+        if e < 0 { l.error = folio.words.said(if e == -13 || e == -1 { "You don't have permission to open this folder." } else { "This folder no longer exists." }) }
+        return l
+    }
+    let l = Listing.new("")
+    for folder in w.several { let _ = l.fill(folder, true, w.hidden, job) }
+    l
+}
+
+/// A plugin's things, in its own order.
+priv fn listed(w: Want) -> Listing {
+    let l = Listing.new(w.folder)
+    let q = std.text.lower(std.text.trim(w.query))
+    for i in w.items {
+        if !q.is_empty() && !std.text.lower(i.name).contains(q) { continue }
+        l.rows.push(Row { at: 0, len: 0, kind: ITEM, count: l.items.len().to_i32() })
+        l.items.push(i.clone())
+    }
+    l
+}
+
+priv const DIRECTORY: u8 = 4
+priv const LINK: u8 = 10
+
+/// Adds what lies in `folder`; `whole` keeps the way there with each name. Answers 0 or `-errno`.
+priv fn Listing.fill(mut l: Listing, folder: str, whole: bool, hidden: bool, job: folio.work.Job) -> i64 needs { folio.sys.Sys } {
+    let fd = folio.sys.open(folder, folio.sys.o_directory())
+    if fd < 0 { return fd.to_i64() }
+    let way = if whole { "$folder/" } else { "" }
+    let b: Vec<u8> = Vec.filled(32768, 0)
+    while !job.stopped() {
+        let n = folio.sys.entries(fd, mut b.view_of_mut())
+        if n <= 0 { break }
+        let at: u64 = 0
+        while at + 19 <= n.to_u64() {
+            let next = at + (b[at + 16].to_u64() | b[at + 17].to_u64() << 8)
+            let from = at + 19
+            let end = std.bytes.find_byte(b, from, next, 0)
+            at = next
+            if skipped(b[from..end], hidden) { continue }
+            l.add(fd, b[from..end + 1], way, .None)
+        }
+    }
+    let _ = folio.sys.Sys.close(fd)
+    0
+}
+
+/// "." and "..", hidden files unless they are wanted, and names that aren't text: what is shown for
+/// them could be another file's name.
+priv fn skipped(name: [u8], hidden: bool) -> bool {
+    if name.is_empty() { return true }
+    if name[0] == '.' && (!hidden || name.len() == 1 || name.len() == 2 && name[1] == '.') { return true }
+    if std.bytes.find_non_ascii(name, 0, name.len()) == name.len() { return false }
+    let _ = std.text.from_utf8_slice(name) catch { _ => return true }
+    false
+}
+
+/// Adds one file. `name` ends with a zero; `way` is put before it, and counts as shown if `from`
+/// says how much of it.
+priv fn Listing.add(mut l: Listing, dir: i32, name: [u8], way: str, shown: Option<u32>) needs { folio.sys.Sys } {
+    let mode: u32 = 0
+    let size: i64 = 0
+    let modified: i64 = 0
+    let device: u64 = 0
+    let kind = UNTOLD
+    let error = folio.sys.glance(dir, name, true, mut mode, mut size, mut modified, mut device)
+    if error < 0 {
+        // A link that leads nowhere, unless it went away meanwhile.
+        kind = match folio.mime.dead_link(error) { .Loop => LOOP, .Unreadable => UNREADABLE, _ => BROKEN }
+        if folio.sys.glance(dir, name, false, mut mode, mut size, mut modified, mut device) < 0 || mode & 0o170000 != 0o120000 { kind = UNTOLD; size = 0 }
+        else { size = -1 }
+    } else if mode & 0o170000 == 0o040000 { kind = FOLDER; size = 0 }
+    let at = l.names.len().to_u32()
+    l.names.push(way)
+    l.names.push_utf8(name[0..name.len() - 1]) catch { _ => {} }
+    l.rows.push(Row { at, len: l.names.len().to_u32() - at, skip: shown ?? way.len().to_u32(), kind, size, modified })
+}
+
+/// Gives every file its type, and drops those a file chooser doesn't ask for.
+pub fn Listing.tell(mut l: Listing, types: folio.mime.Types, filter: [str]) {
+    // Most files of a folder have few endings among them.
+    let known: Map<str, u16> = Map.new()
+    let keep: u64 = 0
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        if r.kind == UNTOLD {
+            let name = folio.text.name_of(l.name(r))
+            let mime = types.by_name(name)
+            let ending = folio.text.extension(name)
+            let key = if mime == folio.mime.UNKNOWN { ".$ending" } else { mime.clone() }
+            r.kind = match known.lookup(key) {
+                .Some(k) => k,
+                .None => {
+                    l.types.push(Type { mime: mime.clone(), kind: types.kind_of(mime, ending) })
+                    let k = (l.types.len() - 1).to_u16()
+                    known.insert(move key, k)
+                    k
+                },
+            }
+        }
+        if !filter.is_empty() && r.kind != FOLDER && !types.accepts(filter, folio.text.name_of(l.name(r)), l.mime(r)) { continue }
+        l.rows[keep] = r
+        keep += 1
+    }
+    l.rows.truncate(keep)
+}
+
+// ---- in order
+
+struct Place { first: u64, row: u32 }
+
+/// Puts the rows in the order they are shown in.
+pub fn Listing.sort(mut l: Listing, sort: Sort, folders_first: bool, order: folio.order.Order) {
+    let keys = std.bytes.Bytes.with_capacity(l.names.len() + l.rows.len() * 4)
+    let starts: Vec<u32> = []
+    let kinds: Vec<str> = []
+    if sort == .Kind { for t in l.types { kinds.push(t.kind.name()) } }
+    let places: Vec<Place> = []
+    for i in 0..l.rows.len() {
+        let r = l.rows[i]
+        let from = keys.len()
+        starts.push(from.to_u32())
+        // Files of a kind go by their endings, then by their names.
+        if sort == .Kind {
+            keys.push_str(kinds[r.kind.to_u64()])
+            keys.push_byte(0)
+            if r.kind != FOLDER { order.key(mut keys, l.extension(r)) }
+        }
+        order.key(mut keys, l.names[(r.at + r.skip).to_u64()..(r.at + r.len).to_u64()])
+        // The first bytes as a number decide nearly every comparison.
+        let first: u64 = 0
+        for k in 0..8 { first = first << 8 | (if from + k < keys.len() { keys.byte(from + k) } else { 0 }).to_u64() }
+        places.push(Place { first, row: i.to_u32() })
+    }
+    starts.push(keys.len().to_u32())
+    let d = keys.view_of()
+    std.slice.sort_by(mut places.view_of_mut(), { a, b =>
+        let x = l.rows[a.row.to_u64()]
+        let y = l.rows[b.row.to_u64()]
+        let known = ahead(x, y, sort, folders_first)
+        if known != .Equal { known }
+        else if a.first != b.first { if a.first < b.first { .Less } else { .Greater } }
+        else { std.bytes.cmp(d[starts[a.row.to_u64()].to_u64()..starts[a.row.to_u64() + 1].to_u64()], d[starts[b.row.to_u64()].to_u64()..starts[b.row.to_u64() + 1].to_u64()]) }
+    })
+    let rows: Vec<Row> = []
+    for p in places { rows.push(l.rows[p.row.to_u64()]) }
+    l.rows = move rows
+}
+
+/// What counts before names do.
+priv fn ahead(a: Row, b: Row, sort: Sort, folders_first: bool) -> Ordering {
+    let x = a.kind == FOLDER
+    let y = b.kind == FOLDER
+    if folders_first && x != y { return if x { .Less } else { .Greater } }
+    match sort {
+        .Newest => b.modified.cmp(a.modified),
+        .Oldest => a.modified.cmp(b.modified),
+        // Folders have no size of their own, so they come after the files.
+        .Size => if x != y { if x { .Greater } else { .Less } } else if x { .Equal } else { b.size.cmp(a.size) },
+        _ => .Equal,
+    }
+}
+
+/// Where in `l` a row of `other` belongs, of those in order at `shown`.
+pub fn Listing.before(l: Listing, a: Row, b: Row, sort: Sort, folders_first: bool, order: folio.order.Order) -> bool {
+    let known = ahead(a, b, sort, folders_first)
+    if known != .Equal { return known == .Less }
+    if sort == .Kind {
+        let by_kind = l.kind(a).name().cmp(l.kind(b).name())
+        if by_kind != .Equal { return by_kind == .Less }
+        if a.kind != FOLDER {
+            let by_ending = order.compare(l.extension(a), l.extension(b))
+            if by_ending != .Equal { return by_ending == .Less }
+        }
+    }
+    order.compare(l.name(a), l.name(b)) == .Less
+}
+
+/// Adds what another list of the same folder holds. Its rows come last.
+pub fn Listing.append(mut l: Listing, more: Listing) {
+    let by = l.names.len().to_u32()
+    let kinds: Vec<u16> = []
+    for t in more.types {
+        let k: u64 = 0
+        while k < l.types.len() && (l.types[k].mime != t.mime || l.types[k].kind != t.kind) { k += 1 }
+        if k == l.types.len() { l.types.push(Type { mime: t.mime.clone(), kind: t.kind }) }
+        kinds.push(k.to_u16())
+    }
+    l.names.push(more.names)
+    for r in more.rows { let r = r; r.at += by; if r.kind != UNTOLD { r.kind = kinds[r.kind.to_u64()] }; l.rows.push(r) }
+}
+
+// ---- searching
+
+/// What is asked for: a text in the name, and endings if "ext:jpg,png" names some.
+pub struct Query { text: str = "", endings: Vec<str> = [] }
+pub fn Query.of(typed: str) -> Query {
+    let q = Query {}
+    let words = ""
+    for word in std.text.split(std.text.trim(typed), " ") {
+        if std.text.ascii_lower_str(word.clone()).starts_with("ext:") {
+            for e in std.text.split(word[4..].clone(), ",") {
+                let e = std.text.lower(if e.starts_with(".") { e[1..].clone() } else { e.clone() })
+                if !e.is_empty() { q.endings.push(move e) }
+            }
+            continue
+        }
+        words.push(" ")
+        words.push(word)
+    }
+    q.text = std.text.lower(std.text.trim(words))
+    q
+}
+pub fn Query.fits(q: Query, name: [u8], folder: bool) -> bool {
+    if !q.endings.is_empty() {
+        if folder { return false }
+        let .Some(dot) = std.bytes.rfind_byte(name, '.') else { return false }
+        let ending = std.text.lower(std.text.from_utf8_lossy(name[dot + 1..name.len()]))
+        if !q.endings.contains(ending) { return false }
+    }
+    if q.text.is_empty() { return true }
+    if std.bytes.find_non_ascii(name, 0, name.len()) < name.len() { return std.text.lower(std.text.from_utf8_lossy(name)).contains(q.text) }
+    let want: [u8] = q.text
+    if want.len() > name.len() { return false }
+    for from in 0..name.len() - want.len() + 1 {
+        let k: u64 = 0
+        while k < want.len() && std.text.ascii_lower(name[from + k]) == want[k] { k += 1 }
+        if k == want.len() { return true }
+    }
+    false
+}
+
+/// Everything below `w.folder` whose name fits, near things first. It stays on one file system and
+/// doesn't follow links. `found` is told every tenth of a second; those lists have no order yet.
+pub fn search(w: Want, job: folio.work.Job, most: u64, found: |move Listing| -> ()) needs { folio.sys.Sys } {
+    let q = Query.of(w.query)
+    let .Some(top) = folio.sys.stat(w.folder) else { return }
+    let folders: Vec<str> = [""]
+    let l = Listing.new(w.folder)
+    let count: u64 = 0
+    let told = folio.sys.now_ms()
+    let next: u64 = 0
+    let b: Vec<u8> = Vec.filled(32768, 0)
+    while next < folders.len() && count < most && !job.stopped() {
+        // Folders already seen need no memory.
+        let way = std.mem.replace(mut folders[next], "")
+        next += 1
+        let fd = folio.sys.open(folio.text.join(w.folder, way), folio.sys.o_directory() | folio.sys.o_nofollow())
+        if fd < 0 { continue }
+        while count < most && !job.stopped() {
+            let n = folio.sys.entries(fd, mut b.view_of_mut())
+            if n <= 0 { break }
+            let at: u64 = 0
+            while at + 19 <= n.to_u64() && count < most {
+                let next = at + (b[at + 16].to_u64() | b[at + 17].to_u64() << 8)
+                let from = at + 19
+                let kind = b[at + 18]
+                let end = std.bytes.find_byte(b, from, next, 0)
+                at = next
+                if skipped(b[from..end], w.hidden) { continue }
+                let folder = kind == DIRECTORY
+                // Links and unknown entries have to be looked at to know whether they are folders.
+                if kind == 0 || kind == LINK && !q.endings.is_empty() {
+                    let mode: u32 = 0
+                    let size: i64 = 0
+                    let time: i64 = 0
+                    let device: u64 = 0
+                    let _ = folio.sys.glance(fd, b[from..end + 1], true, mut mode, mut size, mut time, mut device)
+                    folder = mode & 0o170000 == 0o040000
+                }
+                if q.fits(b[from..end], folder) {
+                    l.add(fd, b[from..end + 1], way, .Some(0))
+                    count += 1
+                }
+                if (kind == DIRECTORY || kind == 0) && same_drive(fd, b[from..end + 1], top.device) { folders.push("$way${std.text.from_utf8_lossy(b[from..end])}/") }
+            }
+            if !l.rows.is_empty() && folio.sys.now_ms() - told >= 100 {
+                found(std.mem.replace(mut l, Listing.new(w.folder)))
+                told = folio.sys.now_ms()
+            }
+        }
+        let _ = folio.sys.Sys.close(fd)
+    }
+    if !l.rows.is_empty() && !job.stopped() { found(move l) }
+}
+
+/// Whether an entry is a folder, not a link to one, on the drive the search began on.
+priv fn same_drive(dir: i32, name: [u8], device: u64) -> bool needs { folio.sys.Sys } {
+    let mode: u32 = 0
+    let size: i64 = 0
+    let time: i64 = 0
+    let on: u64 = 0
+    folio.sys.glance(dir, name, false, mut mode, mut size, mut time, mut on) == 0 && mode & 0o170000 == 0o040000 && on == device
+}
+
+// ---- counting
+
+/// How many things a folder holds: -1 when it can't be read or work is to stop, -2 with more than
+/// `most` entries, unless that is 0.
+pub fn count(folder: str, hidden: bool, most: u64, job: folio.work.Job) -> i32 needs { folio.sys.Sys } {
+    let fd = folio.sys.open(folder, folio.sys.o_directory())
+    if fd < 0 { return -1 }
+    let b: Vec<u8> = Vec.filled(16384, 0)
+    let count: i32 = 0
+    let seen: u64 = 0
+    let n: i64 = 0
+    while true {
+        n = folio.sys.entries(fd, mut b.view_of_mut())
+        if n <= 0 { break }
+        if job.stopped() { count = -1; break }
+        let at: u64 = 0
+        while at + 19 <= n.to_u64() {
+            let next = at + (b[at + 16].to_u64() | b[at + 17].to_u64() << 8)
+            if !skipped(b[at + 19..std.bytes.find_byte(b, at + 19, next, 0)], hidden) { count += 1; seen += 1 }
+            at = next
+        }
+        if most > 0 && seen > most { count = -2; break }
+    }
+    let _ = folio.sys.Sys.close(fd)
+    if n < 0 { -1 } else { count }
+}
+
+/// Counts what is in each folder and tells it a few at a time, by the folder's place in `folders`. A
+/// folder of many thousands comes last, so that the others don't wait for it.
+pub fn count_all(folders: [str], hidden: bool, job: folio.work.Job, tell: |move Vec<(u32, i32)>| -> ()) needs { folio.sys.Sys } {
+    let large: Vec<u32> = []
+    let some: Vec<(u32, i32)> = []
+    let since = folio.sys.now_ms()
+    for i in 0..folders.len() {
+        if job.stopped() { return }
+        let n = count(folders[i], hidden, 1024, job)
+        if n == -2 { large.push(i.to_u32()) } else if n >= 0 { some.push((i.to_u32(), n)) }
+        if some.len() >= 32 || !some.is_empty() && folio.sys.now_ms() - since >= 40 { tell(std.mem.replace(mut some, [])); since = folio.sys.now_ms() }
+    }
+    for i in large {
+        if job.stopped() { return }
+        let n = count(folders[i.to_u64()], hidden, 0, job)
+        if n >= 0 { some.push((i, n)) }
+        if !some.is_empty() { tell(std.mem.replace(mut some, [])) }
+    }
+    if !some.is_empty() { tell(move some) }
+}
+
+/// How many things a folder holds, and the first two pictures in it.
+pub fn peek(folder: str, hidden: bool, job: folio.work.Job) -> (i32, Vec<str>) needs { folio.sys.Sys } {
+    let l = Listing.new(folder)
+    let e = l.fill(folder, false, hidden, job)
+    if e < 0 { return (-1, []) }
+    let pictures: Vec<str> = []
+    for r in l.rows {
+        let name = l.name(r)
+        if !(folio.text.extension(name) is "jpg" | "jpeg" | "png" | "webp" | "gif" | "heic" | "avif" | "jxl") { continue }
+        pictures.push(move name)
+        pictures.sort()
+        pictures.truncate(2)
+    }
+    let out: Vec<str> = []
+    for p in pictures { out.push(folio.text.join(folder, p)) }
+    (l.rows.len().to_i32(), out)
+}
+
+// ---- tests
+
+priv fn shown(l: Listing) -> str {
+    let out = ""
+    for r in l.rows { if !out.is_empty() { out.push(" ") }; out.push(l.name(r)) }
+    out
+}
+priv fn made(at: str) needs { folio.sys.Sys } {
+    let _ = folio.sys.make_dirs("$at/b dir/deep/deeper")
+    let _ = folio.sys.replace_file("$at/a10.txt", "0123456789")
+    let _ = folio.sys.replace_file("$at/a9.JPG", "01234")
+    let _ = folio.sys.replace_file("$at/.hidden", "")
+    let _ = folio.sys.replace_file("$at/b dir/deep/beach.jpg", "x")
+    let _ = folio.sys.symlink("nowhere", "$at/gone")
+    let _ = folio.sys.symlink("b dir", "$at/way")
+    let _ = folio.sys.symlink("round", "$at/round")
+}
+priv fn removed(at: str) needs { folio.sys.Sys } {
+    for f in ["b dir/deep/beach.jpg", "a10.txt", "a9.JPG", ".hidden", "gone", "way", "round"] { let _ = folio.sys.unlink("$at/$f") }
+    for d in ["b dir/deep/deeper", "b dir/deep", "b dir", ""] { let _ = folio.sys.rmdir("$at/$d") }
+}
+
+test "a folder is read, told apart and sorted" {
+    provide { std.Unsafe, folio.sys.Sys, std.sys.SystemEnv } {
+        let at = "/tmp/folio-listing-${folio.sys.Sys.getpid()}"
+        made(at)
+        let job = folio.work.Job.new()
+        let types = folio.mime.Types.load(folio.mime.data_dirs())
+        let order = folio.order.Order.of("en")
+        let l = read(Want { folder: at.clone() }, job)
+        l.tell(types, [])
+        l.sort(.Name, false, order)
+        assert shown(l) == "a9.JPG a10.txt b dir gone round way" && l.error.is_empty()
+        assert l.path(l.rows[0]) == "$at/a9.JPG" && l.rows[0].size == 5 && l.extension(l.rows[0]) == "JPG" && l.rows[0].modified > 1_600_000_000_000
+        assert l.kind(l.rows[2]) == .Folder && l.kind(l.rows[3]) == .Broken && l.kind(l.rows[4]) == .Loop && l.kind(l.rows[5]) == .Folder
+        l.sort(.Name, true, order)
+        assert shown(l) == "b dir way a9.JPG a10.txt gone round"
+        l.sort(.Size, false, order)
+        assert shown(l) == "a10.txt a9.JPG gone round b dir way"
+        let all = read(Want { folder: at.clone(), hidden: true }, job)
+        assert all.rows.len() == 7 && count(at, false, 0, job) == 6 && count(at, true, 3, job) == -2
+        all.tell(types, ["*.txt"])
+        all.sort(.Name, false, order)
+        assert shown(all) == "a10.txt b dir way"
+        assert read(Want { folder: "$at/none" }, job).error.key == "This folder no longer exists."
+        let (n, pictures) = peek("$at/b dir/deep", false, job)
+        assert n == 2 && pictures == ["$at/b dir/deep/beach.jpg"]
+        removed(at)
+        job.release()
+    }
+}
+test "a search finds names in every folder below" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let at = "/tmp/folio-search-${folio.sys.Sys.getpid()}"
+        made(at)
+        let job = folio.work.Job.new()
+        let l = Listing.new(at)
+        search(Want { folder: at.clone(), query: "E ext:jpg,.png" }, job, MOST) { move more => l.append(more) }
+        assert shown(l) == "b dir/deep/beach.jpg" && l.path(l.rows[0]) == "$at/b dir/deep/beach.jpg"
+        let all = Listing.new(at)
+        search(Want { folder: at.clone(), query: "b" }, job, MOST) { move more => all.append(more) }
+        all.sort(.Name, false, folio.order.Order.of("en"))
+        assert shown(all) == "b dir b dir/deep/beach.jpg"
+        removed(at)
+        job.release()
+    }
+}
