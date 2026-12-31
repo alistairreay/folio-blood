@@ -16,6 +16,8 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `thumbs` | Thumbnails: the shared cache, reading pictures, thumbnailers, text on a page |
 | `preview` | The preview's state: which view, stepping, what Folio says, reading texts and archives |
 | `markdown` | Markdown as blocks and runs of styled text |
+| `cairo` | cairo and librsvg, opened when needed: pictures C libraries draw into |
+| `pdf` | PDFs through Poppler: pages as pictures, their text to select |
 | `bus` | D-Bus over its socket |
 | `scene` | A window as retained layers, and what changed in them |
 | `ink`, `raster`, `shaping`, `ligatures`, `pictures` | Text, icons and pictures, as masks and pixels all windows share |

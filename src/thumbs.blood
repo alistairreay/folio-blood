@@ -168,11 +168,15 @@ priv fn drawing(d: [u8]) -> Vec<u8> {
 
 /// A picture no larger than `size` on its longest side, or nothing when this can't be read.
 /// Drawings are drawn at that size when `grow` says so; a small picture of pixels never grows.
-priv fn picture(d: [u8], mime: str, size: u64, grow: bool) -> Option<Image> {
+priv fn picture(d: [u8], mime: str, size: u64, grow: bool) -> Option<Image> needs { folio.sys.Sys } {
     if is_drawing(mime) {
         let doc = drawing(d)
         let own = svg.probe_svg_viewport(doc, 0, 0) catch { _ => return .None }
         let (w, h) = if grow || std.num.max(own.width, own.height) > size { fitted(own.width, own.height, size) } else { (own.width, own.height) }
+        if folio.cairo.is_rich(doc) {
+            let pixels = folio.cairo.drawing(doc, w, h)
+            if !pixels.is_empty() { return .Some(Image { w: w.to_i32(), h: h.to_i32(), pixels: move pixels }) }
+        }
         let s = svg.render(doc, w, h) catch { _ => return .None }
         return .Some(Image { w: s.width.to_i32(), h: s.height.to_i32(), pixels: folio.pictures.from_rgba(s.pixels.view_of()) })
     }
@@ -616,6 +620,10 @@ test "thumbnails follow the shared cache" {
         assert load(mut t, "$d/small.png", "image/png", 256).w == 32
         let red = load(mut t, "$d/small.svg", "image/svg+xml", 256)
         assert red.w == 256 && red.h == 128 && red.pixels[2570] == 0xffff0000
+        // What only librsvg draws it draws, when it is there.
+        put("$d/rich.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 20 10\"><style>.a { fill: #00ff00 }</style><rect class=\"a\" width=\"10\" height=\"10\"/></svg>")
+        let rich = load(mut t, "$d/rich.svg", "image/svg+xml", 256)
+        assert rich.w == 256 && (!folio.cairo.has("librsvg-2.so.2") || rich.pixels[2570] == 0xff00ff00 && rich.pixels[2700] == 0)
         // The cache's own files have none.
         assert load(mut t, kept, "image/png", 128).is_empty()
     } }
