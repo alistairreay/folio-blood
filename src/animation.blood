@@ -1,0 +1,92 @@
+/// Pictures that move: GIFs, and WebPs through libwebp's own demuxer, opened when there is one to
+/// show. They come through a `folio.media.Player`, as films do.
+namespace folio.animation
+
+/// The most bytes of a file.
+priv const MOST: u64 = 134217728
+
+/// Plays a picture until `Player.stop`: for a thread that has nothing else to do. Leaves at once,
+/// answering false, when it can't be read; one that doesn't move is shown once.
+pub fn play(p: folio.media.Player, path: str) -> bool needs { folio.sys.Sys } {
+    let data = folio.sys.read_file(path, MOST)
+    let d = data.view_of()
+    if d.len() > 6 && d[..4] == b"GIF8" { gif(p, d) } else if d.len() > 12 && d[8..12] == b"WEBP" { webp(p, d) } else { false }
+}
+
+/// How long a frame stays, in milliseconds. Those that ask for no time to speak of are shown as
+/// browsers do.
+priv fn stay(ms: i64) -> i64 { if ms <= 10 { 100 } else { ms } }
+
+priv fn gif(p: folio.media.Player, d: [u8]) -> bool needs { folio.sys.Sys } {
+    let round: u32 = 0
+    while true {
+        let r = image.gif_open(d, image.Caps { max_pixels: 67108864 }) catch { _ => return round > 0 }
+        let frames: u64 = 0
+        while true {
+            let .Some(f) = image.gif_next(d, mut r) catch { _ => .None } else { break }
+            frames += 1
+            let i = r.frame()
+            let picture = folio.thumbs.Image { w: i.w.to_i32(), h: i.h.to_i32(), pixels: folio.pictures.from_rgba(i.pixels.view_of()) }
+            p.show(mut picture, picture.w, picture.h)
+            if !p.rest(stay(f.delay_ms.to_i64())) { return true }
+        }
+        if frames == 0 { return round > 0 }
+        round += 1
+        // 0 means for ever.
+        let rounds = r.loop_count() ?? 1
+        if frames == 1 || rounds > 0 && round >= rounds { break }
+    }
+    wait(p)
+    true
+}
+
+/// The last picture stays.
+priv fn wait(p: folio.media.Player) needs { folio.sys.Sys } { while p.rest(60000) {} }
+
+priv const LIB: str = "libwebpdemux.so.2"
+/// The interface the structures below belong to; the library refuses others.
+priv const VERSION: u64 = 0x107
+
+priv fn webp(p: folio.media.Player, d: [u8]) -> bool needs { folio.sys.Sys } {
+    if !folio.cairo.has(LIB) { return false }
+    // The file, then what is asked for and answered.
+    let room = folio.sys.pages(d.len() + 256)
+    if room == 0 { return false }
+    folio.sys.Sys.copy_to(room, d)
+    let at = room + (d.len() + 15) / 16 * 16
+    folio.sys.Sys.copy_to(at, folio.sys.native([room, d.len()]).view_of())
+    // Blue, green, red and alpha, multiplied by it; no threads.
+    folio.sys.Sys.copy_words(at + 64, [8, 0])
+    let reader = folio.cairo.ask(LIB, "WebPAnimDecoderNewInternal", at, at + 64, VERSION)
+    if reader != 0 {
+        let _ = folio.cairo.ask(LIB, "WebPAnimDecoderGetInfo", reader, at + 128)
+        frames(p, reader, at + 128)
+        let _ = folio.cairo.ask(LIB, "WebPAnimDecoderDelete", reader)
+    }
+    folio.sys.Sys.munmap(room, d.len() + 256)
+    reader != 0
+}
+/// `told` has the width, the height, how often it is shown, a colour, and how many frames there are.
+priv fn frames(p: folio.media.Player, reader: u64, told: u64) needs { folio.sys.Sys } {
+    let (w, h, rounds, count) = (folio.sys.int_at(told), folio.sys.int_at(told + 4), folio.sys.int_at(told + 8), folio.sys.int_at(told + 16))
+    let picture = folio.thumbs.Image {}
+    let round: i32 = 0
+    while w > 0 && h > 0 && count > 0 && (rounds == 0 || round < rounds) {
+        let last: i64 = 0
+        while folio.sys.low(folio.cairo.ask(LIB, "WebPAnimDecoderGetNext", reader, told + 64, told + 72)) != 0 {
+            let n = w.to_u64() * h.to_u64()
+            if picture.pixels.len() != n { picture = folio.thumbs.Image { w, h, pixels: Vec.filled(n, 0) } }
+            folio.sys.Sys.words_from(mut picture.pixels.view_of_mut(), folio.sys.pointer_at(told + 64))
+            p.show(mut picture, w, h)
+            // It tells when each frame ends.
+            let ends = folio.sys.int_at(told + 72).to_i64()
+            if !p.rest(stay(ends - last)) { return }
+            last = ends
+        }
+        let _ = folio.cairo.ask(LIB, "WebPAnimDecoderReset", reader)
+        round += 1
+        // One picture doesn't move, and none means that the file is broken.
+        if count == 1 || last == 0 { break }
+    }
+    wait(p)
+}
