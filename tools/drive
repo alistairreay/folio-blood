@@ -20,6 +20,9 @@ Commands, as many as you like in one call, or one or more on each line of stdin:
     shot FILE.png                 with grim
     tap X Y [MS]                  a finger on a touchscreen, for 50 ms; 800 is a long press
     swipe X1 Y1 X2 Y2 [MS] [REST] a finger that moves for 200 ms, after resting for REST ms
+    finger down|move X Y [MS]     a finger that stays: puts it there, or moves it there within MS
+    finger up                     and takes it away; `finger2` is another one
+    pinch X Y FROM TO [MS]        two fingers about a spot, from one distance to another within 300 ms
     size                          prints the output's logical size
     quit                          ends the helper
 
@@ -169,6 +172,7 @@ class Driver:
     def __init__(self, output=None):
         self.wire = Wire(display_path())
         self.found, self.held, self.extra, self.finger = {}, 0, [], None
+        self.resting = {}  # where fingers that stay are
         registry = self.wire.new(self.on_global)
         self.registry = registry
         self.wire.send(1, 1, registry)
@@ -522,16 +526,16 @@ class Touchable:
             self.serial, = struct.unpack_from("=I", body)
         return whole
 
-    def finger(self, what, x, y):
+    def finger(self, what, x, y, which):
         """Down, motion or up, for the newest window."""
         if not self.windows:
             return
         spot = fixed(x) + fixed(y)
         for glass in self.glasses:
             number, body = {
-                "down": (0, struct.pack("=IIIi", self.serial, now(), self.windows[-1], 0) + spot),
-                "up": (1, struct.pack("=IIi", self.serial, now(), 0)),
-                "move": (2, struct.pack("=Ii", now(), 0) + spot),
+                "down": (0, struct.pack("=IIIi", self.serial, now(), self.windows[-1], which) + spot),
+                "up": (1, struct.pack("=IIi", self.serial, now(), which)),
+                "move": (2, struct.pack("=Ii", now(), which) + spot),
             }[what]
             self.ways[1].put(struct.pack("=II", glass, len(body) + 8 << 16 | number) + body + struct.pack("=II", glass, 8 << 16 | 3))
 
@@ -547,9 +551,9 @@ def touchable(command):
         if not line:
             del relay.doors[guest]
             guest.close()
-        for what, x, y in (part.split() for part in line.decode().splitlines()):
+        for what, x, y, which in (part.split() for part in line.decode().splitlines()):
             for link in relay.links:
-                link.finger(what, float(x), float(y))
+                link.finger(what, float(x), float(y), int(which))
 
     relay.doors[hands] = lambda _: relay.doors.__setitem__(hands.accept()[0], hand)
     program = subprocess.Popen(command, env=os.environ | {"WAYLAND_DISPLAY": name})
@@ -570,12 +574,18 @@ class Glass:
     def __init__(self):
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
         self.socket.connect(display_path() + ".touch")
-        self.down = lambda x, y: self.put("down", x, y)
-        self.move = lambda x, y: self.put("move", x, y)
-        self.up = lambda: self.put("up", 0, 0)
 
-    def put(self, what, x, y):
-        self.socket.send(f"{what} {x} {y}\n".encode())
+    def down(self, x, y, which=0):
+        self.put("down", x, y, which)
+
+    def move(self, x, y, which=0):
+        self.put("move", x, y, which)
+
+    def up(self, which=0):
+        self.put("up", 0, 0, which)
+
+    def put(self, what, x, y, which):
+        self.socket.send(f"{what} {x} {y} {which}\n".encode())
 
 
 class Finger:
@@ -591,13 +601,13 @@ class Finger:
         set_event, set_key, set_axis, set_property = 0x40045564, 0x40045565, 0x40045567, 0x4004556E
         for call, value in ((set_event, 1), (set_event, 3), (set_key, 0x14A), (set_property, 1), *((set_axis, a) for a in (0, 1, 0x2F, 0x35, 0x36, 0x39))):
             fcntl.ioctl(self.fd, call, value)
-        for axis, high in ((0, most), (1, most), (0x2F, 0), (0x35, most), (0x36, most), (0x39, 65535)):
+        for axis, high in ((0, most), (1, most), (0x2F, 1), (0x35, most), (0x36, most), (0x39, 65535)):
             # struct uinput_abs_setup; the resolution keeps libinput from asking for the screen's size.
             fcntl.ioctl(self.fd, 0x401C5504, struct.pack("=Hxx6i", axis, 0, 0, high, 0, 0, 100))
         fcntl.ioctl(self.fd, 0x405C5503, struct.pack("=HHHH80sI", 3, 1, 1, 1, b"drive touchscreen", 0))
         fcntl.ioctl(self.fd, 0x5501)
         time.sleep(1)  # udev and the compositor have to find it.
-        self.count = 0
+        self.count, self.on = 0, set()
 
     def put(self, *events):
         for kind, code, value in (*events, (0, 0, 0)):
@@ -607,15 +617,17 @@ class Finger:
         x, y = (max(0, min(32767, round(v / size * 32767))) for v, size in zip((x, y), self.size))
         return (3, 0x35, x), (3, 0x36, y), (3, 0, x), (3, 1, y)
 
-    def down(self, x, y):
+    def down(self, x, y, which=0):
         self.count += 1
-        self.put((3, 0x2F, 0), (3, 0x39, self.count), *self.spots(x, y), (1, 0x14A, 1))
+        self.on.add(which)
+        self.put((3, 0x2F, which), (3, 0x39, self.count), *self.spots(x, y), (1, 0x14A, 1))
 
-    def move(self, x, y):
-        self.put((3, 0x2F, 0), *self.spots(x, y))
+    def move(self, x, y, which=0):
+        self.put((3, 0x2F, which), *self.spots(x, y))
 
-    def up(self):
-        self.put((3, 0x2F, 0), (3, 0x39, -1), (1, 0x14A, 0))
+    def up(self, which=0):
+        self.on.discard(which)
+        self.put((3, 0x2F, which), (3, 0x39, -1), *([] if self.on else [(1, 0x14A, 0)]))
 
 
 def is_number(s):
@@ -702,6 +714,35 @@ def play(driver, words, folder="."):
             driver.pause(rest)
             driver.glide(ms, lambda t: hand.move(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t))
             hand.up()
+        elif command in ("finger", "finger2"):
+            what, which, hand = word(), int(command == "finger2"), finger()
+            if what == "up":
+                hand.up(which)
+                driver.resting.pop(which, None)
+                continue
+            x, y, ms = fill(numbers(2, 3), 3, 0)
+            if what == "down":
+                hand.down(x, y, which)
+            elif what == "move" and which in driver.resting:
+                x1, y1 = driver.resting[which]
+                driver.glide(ms, lambda t: hand.move(x1 + (x - x1) * t, y1 + (y - y1) * t, which))
+            else:
+                raise Wrong(f"{command} {what}: there is no such finger")
+            driver.resting[which] = x, y
+        elif command == "pinch":
+            x, y, near, far, ms = fill(numbers(4, 5), 5, 300)
+            hand = finger()
+            hand.down(x - near / 2, y, 0)
+            hand.down(x + near / 2, y, 1)
+
+            def spread(t):
+                half = (near + (far - near) * t) / 2
+                hand.move(x - half, y, 0)
+                hand.move(x + half, y, 1)
+
+            driver.glide(ms, spread)
+            hand.up(1)
+            hand.up(0)
         elif command == "size":
             said.append(f"{driver.width} {driver.height}")
         else:
