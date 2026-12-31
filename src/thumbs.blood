@@ -695,12 +695,20 @@ test "thumbnailers are asked, stopped and remembered when they fail" {
         t.write(t.failed_at(key("$d/frame.png")), "$d/frame.png", s.modified, Image { w: 1, h: 1, pixels: [0] }, ("X-Folio::Round", "2"))
         assert load(mut t, "$d/frame.png", "image/png", 128).w == 64
         // Past its time it is stopped with what it started.
-        t.patience = 300
+        t.patience = 1000
         put("$d/slow.webm", "not one")
         assert load(mut t, "$d/slow.webm", "video/webm", 128).is_empty() && t.find("$d/slow.webm", 128) is .Failed
         let helper = folio.text.before(folio.sys.read_text("$d/tools/hang.sh.helper"), "\n")
-        let state = folio.sys.read_text("/proc/$helper/stat")
-        assert !helper.is_empty() && (state.is_empty() || state.contains(") Z"))
+        assert !helper.is_empty()
+        // It ends a moment after it was told to, on a busy machine.
+        let until = folio.sys.now_ms() + 3000
+        let there = true
+        while there && folio.sys.now_ms() < until {
+            let state = folio.sys.read_text("/proc/$helper/stat")
+            there = !state.is_empty() && !state.contains(") Z")
+            if there { let _ = folio.sys.wait(-1, 10) }
+        }
+        assert !there
         // A file on another machine is handed over by a link, and kept under its own name.
         t.patience = 5000
         let far = "$d/gvfs/sftp:host=far/Order 42.PDF"

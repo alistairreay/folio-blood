@@ -904,6 +904,9 @@ priv fn Window.drag_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sys
             w.call(w.ids.dragging, 1, [])
             w.ids.dragging = 0
             if w.ids.icon != 0 { w.call(w.ids.icon, 0, []); w.ids.icon = 0 }
+            // sway forgets to redraw where the picture was. Nothing is painted for this.
+            w.call(w.ids.surface, 2, [0, 0, 0x7fffffff, 0x7fffffff])
+            w.call(w.ids.surface, 6, [])
             w.carried = Parcel {}
         },
         _ => {},
