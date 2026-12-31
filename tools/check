@@ -7,7 +7,7 @@ Every scene plays in a headless sway, with a bus and a home of its own in a new 
 which goes when all is well. Some play at the same time. Needs sway, dbus-daemon and tools/drive; wl-clipboard if it is there.
 A step is over as soon as its outcome is there, so a run takes well under a minute."""
 
-import argparse, concurrent.futures, os, shutil, subprocess, sys, tempfile, time
+import argparse, concurrent.futures, json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -318,10 +318,100 @@ def shown_for_others(s):
     call(s, name, path, f"{name}.ShowFolders", f"['file://{work}/gone']", "").wait(5)
     s.until(lambda: s.windows() == 2, "one that is gone opens a window too")
     app, s.app = s.app, None
-    s.ask("swaymsg", '[app_id="folio"] kill')
+    s.ask("swaymsg", '[app_id="^folio$"] kill')
     app.wait(5)
     if app.returncode:
         raise Failed(f"the service ends well, not with {app.returncode}")
+
+
+def preview(s):
+    """The title of the preview's window, or None."""
+    def find(n):
+        if n.get("app_id") == "folio-preview":
+            return n["name"]
+        return next((t for c in n.get("nodes", []) + n.get("floating_nodes", []) if (t := find(c)) is not None), None)
+    return find(json.loads(s.ask("swaymsg", "-t", "get_tree").stdout))
+
+
+def programs(s, mime, *names):
+    """Makes these the only programs there are, for one type. Each copies its file to its name."""
+    share = s.top / "share"
+    (share / "applications").mkdir(parents=True)
+    (share / "mime").symlink_to("/usr/share/mime")
+    for name in names:
+        (share / "applications" / f"{name}.desktop").write_text(f"[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/cp %f {s.home}/{name}\nMimeType={mime};\n")
+    (share / "applications/mimeinfo.cache").write_text(f"[MIME Cache]\n{mime}={''.join(n + '.desktop;' for n in names)}\n")
+    s.env["XDG_DATA_DIRS"] = str(share)
+
+
+@scene
+def previews(s):
+    """Space shows a file large, both windows step together, and either closes it."""
+    work = s.fresh()
+    s.open(work)
+    s.do("key", "Home", "key", "space")
+    s.until(lambda: preview(s) == "a.txt", "Space opens the preview")
+    s.do("wait", 300, "key", "Down")
+    s.until(lambda: preview(s) == "b.txt", "arrows in the preview move the window's cursor")
+    s.do("wait", 200, "key", "space")
+    s.until(lambda: preview(s) is None, "Space closes it")
+    s.do("wait", 200, "key", "space")
+    s.until(lambda: preview(s) == "b.txt", "the window's cursor went along")
+    s.ask("swaymsg", '[app_id="^folio$"] focus')
+    s.do("wait", 200, "key", "Home")
+    s.until(lambda: preview(s) == "a.txt", "the preview follows the window")
+    s.do("wait", 200, "key", "space")
+    s.until(lambda: preview(s) is None, "Space in the window closes it too")
+    s.do("wait", 200, "key", "space")
+    s.until(lambda: preview(s) == "a.txt", "and opens it again")
+    app, s.app = s.app, None
+    s.ask("swaymsg", '[app_id="^folio$"] kill')
+    app.wait(5)
+    s.until(lambda: preview(s) is None, "it goes with the window")
+
+
+@scene
+def preview_alone(s):
+    """The preview as a program of its own: stepping, copying, opening, and what it makes of its options."""
+    work = s.fresh()
+    programs(s, "text/plain", "Mark")
+    for args, code, said in ((["--help"], 0, "usage: folio preview"), ([], 1, "usage: folio preview"), (["--sort", "luck", "a.txt"], 1, "folio: invalid sort mode: luck"),
+                             (["--sort"], 1, "folio: option requires an argument: --sort"), (["--loud"], 1, "folio: unknown option: --loud"), (["gone"], 1, "folio: no such file: gone")):
+        r = subprocess.run([s.program, "preview", *args], env=s.env, capture_output=True, text=True, timeout=10, cwd=work)
+        if r.returncode != code or said not in (r.stderr if code else r.stdout):
+            raise Failed(f"folio preview {' '.join(args)}: {r.returncode}, {r.stdout}{r.stderr}")
+    s.app = s.start([s.program, "preview", "--folders-first", "--", str(work / "a.txt")])
+    s.until(lambda: preview(s) == "a.txt", "it opens")
+    s.do("wait", 300, "key", "Left")
+    s.until(lambda: preview(s) == "sub", "the folder comes before")
+    s.do("key", "Right", "wait", 50, "key", "Right")
+    s.until(lambda: preview(s) == "b.txt", "and the other file after")
+    if shutil.which("wl-paste"):
+        # The text begins 48 pixels from the edge, below the bar.
+        s.do("wait", 300, "double", 60, 104, "key", "Ctrl+c", "wait", 150)
+        if s.ask("wl-paste", "-n").stdout != "two":
+            raise Failed("a word is selected and copied")
+    app, s.app = s.app, None
+    s.do("key", "Return")
+    s.until(lambda: (s.home / "Mark").exists(), "Return opens the file in its program")
+    app.wait(5)
+    if app.returncode or (s.home / "Mark").read_text() != "two\n":
+        raise Failed(f"then it closes, with {app.returncode}")
+
+
+@scene
+def details(s):
+    """The column beside the files, where the keyboard picks the program for a type."""
+    work = s.fresh()
+    programs(s, "text/plain", "One", "Two")
+    s.open(work)
+    chosen = s.home / ".config/mimeapps.list"
+    s.do("key", "Home", "wait", 300, "key", "Tab", "wait", 100, "key", "Return", "wait", 200, "key", "Down", "key", "Return")
+    s.until(lambda: chosen.exists() and "text/plain=" in chosen.read_text(), "a program is picked")
+    name = "Two" if "Two.desktop" in chosen.read_text() else "One"
+    s.do("wait", 200, "key", "Tab", "wait", 50, "key", "Return")
+    s.do("wait", 200, "key", "Home", "wait", 200, "key", "Return")
+    s.until(lambda: (s.home / name).exists(), "which opens the file from then on")
 
 
 def play(name, program, keep):
