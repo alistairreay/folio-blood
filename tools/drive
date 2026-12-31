@@ -18,7 +18,8 @@ Commands, as many as you like in one call, or one or more on each line of stdin:
     type TEXT                     any characters
     wait MS
     shot FILE.png                 with grim
-    tap X Y   swipe X1 Y1 X2 Y2 [MS]   a finger on a touchscreen, through /dev/uinput (see below)
+    tap X Y [MS]                  a finger on a touchscreen, for 50 ms; 800 is a long press
+    swipe X1 Y1 X2 Y2 [MS] [REST] a finger that moves for 200 ms, after resting for REST ms
     size                          prints the output's logical size
     quit                          ends the helper
 
@@ -27,12 +28,18 @@ ends or `quit`. It has to: a compositor without devices tells programs there is 
 program needs a moment to take one up when it appears. Keys sent before that are lost, which is why
 `wtype`, whose keyboard lives only while it types, reaches some programs and not others.
 
-Touch has no such protocol. `tap` and `swipe` make a touchscreen in the kernel, which needs write
-access to /dev/uinput and a compositor that reads real devices, not a headless one.
+Touch has no such protocol. There are two ways:
+
+    drive touchable COMMAND...    starts a program that believes there is a touchscreen
+
+stands between the program and the compositor and slips the finger's events in. That works everywhere,
+for the program's newest window, in its own coordinates; menus with a surface of their own are not reached.
+Without such a program running, `tap` and `swipe` make a touchscreen in the kernel. That is the real
+thing, and needs write access to /dev/uinput and a compositor that reads real devices, not a headless one.
 
 Only Python's standard library is used. --output NAME picks an output, else the first one is taken."""
 
-import array, fcntl, json, os, select, shlex, socket, struct, subprocess, sys, time, zlib
+import array, fcntl, json, os, select, shlex, signal, socket, struct, subprocess, sys, time, zlib
 
 BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112, "back": 0x113, "forward": 0x114}
 MODIFIERS = {"shift": (42, 1), "ctrl": (29, 4), "control": (29, 4), "alt": (56, 8), "super": (125, 64), "meta": (125, 64)}
@@ -74,6 +81,19 @@ def text(s):
 def read_text(b, at):
     n, = struct.unpack_from("=I", b, at)
     return b[at + 4 : at + 3 + n].decode(errors="replace"), at + 4 + (n + 3 & ~3)
+
+
+def messages(data):
+    """The whole messages in data: object, number, body, all of it. Then what is left over."""
+    found, at = [], 0
+    while len(data) - at >= 8:
+        thing, word = struct.unpack_from("=II", data, at)
+        end = at + (word >> 16)
+        if len(data) < end:
+            break
+        found.append((thing, word & 0xFFFF, data[at + 8 : end], data[at:end]))
+        at = end
+    return found, data[at:]
 
 
 def display_path():
@@ -127,14 +147,10 @@ class Wire:
                 return False
             if not data:
                 return False
-            self.rest += data
-            while len(self.rest) >= 8:
-                thing, word = struct.unpack_from("=II", self.rest)
-                if len(self.rest) < word >> 16:
-                    break
-                body, self.rest = self.rest[8 : word >> 16], self.rest[word >> 16 :]
+            found, self.rest = messages(self.rest + data)
+            for thing, number, body, _ in found:
                 if thing in self.heard:
-                    self.heard[thing](word & 0xFFFF, body)
+                    self.heard[thing](number, body)
         return True
 
     def sync(self):
@@ -152,7 +168,7 @@ class Driver:
 
     def __init__(self, output=None):
         self.wire = Wire(display_path())
-        self.found, self.outputs, self.held, self.extra = {}, {}, 0, []
+        self.found, self.held, self.extra, self.finger = {}, 0, [], None
         registry = self.wire.new(self.on_global)
         self.registry = registry
         self.wire.send(1, 1, registry)
@@ -357,6 +373,211 @@ class Driver:
                 return
 
 
+# Standing between a program and the compositor
+
+class Way:
+    """One direction of a connection, with the files that travel along. `before` may change what is
+    passed on, as long as it answers whole messages; `after` only sees it, and holds nothing up."""
+
+    def __init__(self, source, to, before=None, after=None):
+        source.setblocking(False)
+        self.source, self.to, self.before, self.after, self.data, self.fds = source, to, before, after, b"", []
+
+    def take(self):
+        """Passes on what there is. False when one side is gone."""
+        try:
+            data, fds, _, _ = socket.recv_fds(self.source, 65536, 253)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        if not data:
+            return False
+        at = time.monotonic()
+        self.fds += fds
+        going = self.put(self.before(data) if self.before else data)
+        if self.after:
+            self.after(at, data)
+        return going
+
+    def put(self, data):
+        self.data += data
+        return not self.data or self.give()
+
+    def give(self):
+        try:
+            sent = socket.send_fds(self.to, [self.data], self.fds) if self.fds else self.to.send(self.data)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+        self.data = self.data[sent:]
+        for fd in self.fds:
+            os.close(fd)
+        self.fds = []
+        return True
+
+
+class Relay:
+    """Lets programs in through a door of its own and connects them with the compositor. `link` makes the two ways of a connection."""
+
+    def __init__(self, door, link):
+        self.real, self.link, self.links = display_path(), link, []
+        self.doors = {door: self.let_in}
+
+    def let_in(self, door):
+        client, _ = door.accept()
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        server.connect(self.real)
+        self.links.append(self.link(client, server))
+
+    def run(self):
+        while True:
+            ways = [way for link in self.links for way in link.ways]
+            reads = [*self.doors, *(way.source for way in ways if not way.data)]
+            readable, writable, _ = select.select(reads, [way.to for way in ways if way.data], [])
+            for door in self.doors.keys() & set(readable):
+                self.doors[door](door)
+            for link in list(self.links):
+                if not all(way.give() if way.data and way.to in writable else way.take() if not way.data and way.source in readable else True for way in link.ways):
+                    self.links.remove(link)
+                    for way in link.ways:
+                        way.source.close()
+
+
+def open_door(path):
+    if os.path.exists(path):
+        os.unlink(path)
+    door = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    door.bind(path)
+    door.listen(8)
+    return door
+
+
+class Touchable:
+    """A program's connection to which a touchscreen was added."""
+
+    def __init__(self, client, server):
+        self.ways = Way(client, server, before=self.asked), Way(server, client, before=self.told)
+        # Objects by number. `glasses` are wl_touch objects, which only the program and we know of; for the
+        # compositor something else has their number, and `hidden` are those it has not forgotten yet.
+        self.things, self.roles, self.glasses, self.hidden = {1: "display"}, {}, [], set()
+        self.windows, self.serial, self.asking, self.telling = [], 0, b"", b""
+
+    def asked(self, data):
+        found, self.asking = messages(self.asking + data)
+        return b"".join(self.request(*message) for message in found)
+
+    def request(self, thing, number, body, whole):
+        kind = self.things.get(thing)
+        first = struct.unpack_from("=I", body)[0] if len(body) >= 4 else 0
+        if kind == "display" and number == 1:
+            self.things[first] = "registry"
+        elif kind == "registry" and number == 0:
+            name, end = read_text(body, 4)
+            if name in ("wl_seat", "xdg_wm_base"):
+                self.things[struct.unpack_from("=II", body, end)[1]] = name
+        elif kind == "wl_seat" and number in (0, 1):
+            self.things[first] = ("pointer", "keyboard")[number]
+        elif kind == "wl_seat" and number == 2:
+            self.things[first] = "touch"
+            self.glasses.append(first)
+            self.hidden.add(first)
+            # Numbers must not be left out, so the compositor gets something harmless with this one: a wl_display.sync.
+            return struct.pack("=III", 1, 12 << 16, first)
+        elif kind == "touch":
+            del self.things[thing]
+            self.glasses.remove(thing)
+            self.ways[1].put(struct.pack("=III", 1, 12 << 16 | 1, thing))
+            return b""
+        elif kind in ("pointer", "keyboard") and number == (1 if kind == "pointer" else 0):
+            del self.things[thing]
+        elif kind == "xdg_wm_base" and number == 2:
+            self.things[first] = "xdg_surface"
+            self.roles[first] = struct.unpack_from("=I", body, 4)[0]
+        elif kind == "xdg_surface" and number == 1:
+            self.things[first] = "window"
+            self.roles[first] = self.roles[thing]
+            self.windows.append(self.roles[thing])
+        elif kind in ("xdg_surface", "window") and number == 0:
+            del self.things[thing]
+            if kind == "window":
+                self.windows.remove(self.roles[thing])
+        return whole
+
+    def told(self, data):
+        found, self.telling = messages(self.telling + data)
+        return b"".join(self.event(*message) for message in found)
+
+    def event(self, thing, number, body, whole):
+        kind = self.things.get(thing)
+        if thing == 1 and number == 1 and struct.unpack("=I", body)[0] in self.hidden:
+            self.hidden.remove(struct.unpack("=I", body)[0])
+            return b""
+        if thing in self.hidden:
+            return b""
+        if kind == "wl_seat" and number == 0:
+            return whole[:8] + struct.pack("=I", struct.unpack("=I", body)[0] | 4)
+        if kind == "pointer" and number in (0, 1, 3) or kind == "keyboard" and number in (1, 2, 3, 4):
+            self.serial, = struct.unpack_from("=I", body)
+        return whole
+
+    def finger(self, what, x, y):
+        """Down, motion or up, for the newest window."""
+        if not self.windows:
+            return
+        spot = fixed(x) + fixed(y)
+        for glass in self.glasses:
+            number, body = {
+                "down": (0, struct.pack("=IIIi", self.serial, now(), self.windows[-1], 0) + spot),
+                "up": (1, struct.pack("=IIi", self.serial, now(), 0)),
+                "move": (2, struct.pack("=Ii", now(), 0) + spot),
+            }[what]
+            self.ways[1].put(struct.pack("=II", glass, len(body) + 8 << 16 | number) + body + struct.pack("=II", glass, 8 << 16 | 3))
+
+
+def touchable(command):
+    """Runs a program with a touchscreen of ours."""
+    path, name = display_path() + ".touch", f"{display_path()}.touchable-{os.getpid()}"
+    door, hands = open_door(name), open_door(path)
+    relay = Relay(door, Touchable)
+
+    def hand(guest):
+        line = guest.recv(4096)
+        if not line:
+            del relay.doors[guest]
+            guest.close()
+        for what, x, y in (part.split() for part in line.decode().splitlines()):
+            for link in relay.links:
+                link.finger(what, float(x), float(y))
+
+    relay.doors[hands] = lambda _: relay.doors.__setitem__(hands.accept()[0], hand)
+    program = subprocess.Popen(command, env=os.environ | {"WAYLAND_DISPLAY": name})
+    signal.signal(signal.SIGCHLD, lambda *_: sys.exit(program.wait()))
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        relay.run()
+    finally:
+        signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+        program.terminate()
+        os.unlink(name)
+        os.unlink(path)
+
+
+class Glass:
+    """The touchscreen of a program started with `drive touchable`."""
+
+    def __init__(self):
+        self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        self.socket.connect(display_path() + ".touch")
+        self.down = lambda x, y: self.put("down", x, y)
+        self.move = lambda x, y: self.put("move", x, y)
+        self.up = lambda: self.put("up", 0, 0)
+
+    def put(self, what, x, y):
+        self.socket.send(f"{what} {x} {y}\n".encode())
+
+
 class Finger:
     """A touchscreen of our own in the kernel, for compositors that read real devices."""
 
@@ -426,9 +647,11 @@ def play(driver, words, folder="."):
         return words.pop(0) if words and words[0] in BUTTONS else "left"
 
     def finger():
-        if not getattr(driver, "finger", None):
-            driver.finger = Finger(driver.width, driver.height)
-        return driver.finger
+        try:
+            return Glass()
+        except OSError:
+            driver.finger = driver.finger or Finger(driver.width, driver.height)
+            return driver.finger
 
     while words:
         command = words.pop(0)
@@ -467,15 +690,18 @@ def play(driver, words, folder="."):
             if done.returncode:
                 raise Wrong(f"grim: {done.stderr.strip()}")
         elif command == "tap":
-            x, y = numbers(2, 2)
-            finger().down(x, y)
-            driver.pause(50)
-            finger().up()
+            x, y, ms = fill(numbers(2, 3), 3, 50)
+            hand = finger()
+            hand.down(x, y)
+            driver.pause(ms)
+            hand.up()
         elif command == "swipe":
-            x1, y1, x2, y2, ms = fill(numbers(4, 5), 5, 200)
-            finger().down(x1, y1)
-            driver.glide(ms, lambda t: finger().move(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t))
-            finger().up()
+            x1, y1, x2, y2, ms, rest = fill(numbers(4, 6), 6, 200, 0)
+            hand = finger()
+            hand.down(x1, y1)
+            driver.pause(rest)
+            driver.glide(ms, lambda t: hand.move(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t))
+            hand.up()
         elif command == "size":
             said.append(f"{driver.width} {driver.height}")
         else:
@@ -541,6 +767,8 @@ def serve(output):
 def ask(words, output):
     """Hands the commands to the helper, and starts it first if there is none, or an older one."""
     path = helper_path(output)
+    if not os.path.exists(display_path()):
+        raise Wrong(f"no compositor at {display_path()}")
     with open(path + ".lock", "w") as lock:
         for _ in range(3):
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -582,6 +810,8 @@ def main():
         return
     if words == ["--serve"]:
         serve(output)
+    elif words[:1] == ["touchable"] and len(words) > 1:
+        touchable(words[1:])
     elif words and words != ["-"]:
         print(ask(words, output) or "", end="\n" if words[-1] == "size" else "")
     else:

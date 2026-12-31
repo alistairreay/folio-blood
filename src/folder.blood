@@ -599,9 +599,9 @@ pub fn Folder.go_to(mut f: Folder, to: i64) { f.cursor = to; f.select_only(to); 
 // ---- tests
 
 /// Does what a folder wants done, here and now.
-priv fn settle(mut f: Folder, now: i64, mut cache: Cache) needs { folio.sys.Sys } {
+pub fn settle(mut f: Folder, now: i64, mut cache: Cache, data: Vec<str> = []) needs { folio.sys.Sys } {
     let job = folio.work.Job.new()
-    let types = folio.mime.Types.load([])
+    let types = folio.mime.Types.load(data)
     while !f.wanted.is_empty() {
         for w in std.mem.replace(mut f.wanted, []) {
             let .Ask(tag, ask) = w else { continue }

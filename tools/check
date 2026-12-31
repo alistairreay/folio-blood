@@ -196,6 +196,33 @@ def clipboard(s):
 
 
 @scene
+def dragging(s):
+    """Files dragged onto a folder, into one that springs open, to another window, the trash and the pins."""
+    work = s.fresh()
+    s.open(work)
+    s.do("move", 300, 123, "down", "move", 300, 140, "move", 300, 155, "wait", 1300, "move", 600, 500, "wait", 100, "up")
+    s.until(lambda: "sub/b.txt" in names(work), "the folder opens under the file")
+    s.do("wait", 300, "drag", 600, 123, 300, 500)
+    s.until(lambda: names(work) == PLAIN, "the column before takes it back")
+    s.quit()
+    s.open(work)
+    s.do("key", "Ctrl+n")
+    s.until(lambda: s.windows() == 2, "a second window opens")
+    # Below the home folders there is room for a pin as soon as files are over the sidebar.
+    s.do("wait", 300, "move", 300, 123, "down", "move", 320, 130, "move", 700, 250, "wait", 100, "move", 700, 303, "wait", 100, "up")
+    s.until(lambda: "b.txt" not in names(work) and (s.home / ".local/share/Trash/files/b.txt").exists(), "the other window's trash takes one")
+    s.do("wait", 300, "move", 300, 123, "down", "move", 320, 130, "move", 700, 250, "wait", 100, "move", 700, 196, "wait", 100, "up")
+    s.until(lambda: f"{work}/sub" in (s.home / ".config/folio/bookmarks.json").read_text(), "a folder is pinned")
+    if names(work) != ["a.txt", "sub", "sub/a.txt"]:
+        raise Failed("a pinned folder stays where it is")
+    s.do("wait", 200, "drag", 300, 91, 300, 123, "wait", 300)
+    if names(work) != ["a.txt", "sub", "sub/a.txt"]:
+        raise Failed("a clash is asked about first")
+    s.do("key", "Return")
+    s.until(lambda: names(work) == ["sub", "sub/a (copy).txt", "sub/a.txt"], "both are kept")
+
+
+@scene
 def archives(s):
     """Packed from the menu, unpacked by opening."""
     if not shutil.which("bsdtar"):
@@ -226,6 +253,71 @@ def working_when_closed(s):
     app.wait(20)
     if (work / "big (copy).bin").stat().st_size != 400 << 20 or app.returncode:
         raise Failed("the copy is whole")
+
+
+def call(s, name, path, method, *args):
+    """Has gdbus call another program; what comes back is read from its output."""
+    return subprocess.Popen(["gdbus", "call", "--session", "--timeout", "20", "--dest", name, "--object-path", path, "--method", method, *args],
+                            env=s.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def serve(s, option, name):
+    s.app = s.start([s.program, option])
+    s.until(lambda: name in call(s, "org.freedesktop.DBus", "/", "org.freedesktop.DBus.ListNames").communicate()[0], "it is on the bus")
+
+
+@scene
+def dialogs(s):
+    """The file dialogs of other programs: what is opened and saved, and what is asked first."""
+    if not shutil.which("gdbus"):
+        return "gdbus isn't here"
+    work = s.fresh()
+    portal = "org.freedesktop.impl.portal.desktop.folio"
+    serve(s, "chooser", portal)
+
+    def answer(method, options, *steps):
+        asked = call(s, portal, "/org/freedesktop/portal/desktop", f"org.freedesktop.impl.portal.FileChooser.{method}",
+                     "objectpath '/org/freedesktop/portal/desktop/request/1_1/t'", "org.example.App", "''", "''", f"{{'current_folder': <b'{work}'>, {options}}}")
+        s.until(lambda: '"folio-chooser"' in s.ask("swaymsg", "-t", "get_tree").stdout, "the dialog opens")
+        s.do("wait", 250, *steps)
+        said = asked.communicate(timeout=10)[0]
+        s.until(lambda: '"folio-chooser"' not in s.ask("swaymsg", "-t", "get_tree").stdout, "the dialog closes")
+        return said.replace(f"file://{work}/", "")
+
+    for what, wanted, told in (
+        ("a file is opened", "(uint32 0, {'uris': <['a.txt']>})", answer("OpenFile", "'directory': <false>", "key", "Home", "key", "Return")),
+        ("a filter leaves out the rest", "'uris': <['b.txt']>", answer("OpenFile", "'filters': <[('B', [(uint32 0, 'B*')])]>", "key", "Home", "key", "Ctrl+Return")),
+        ("a folder is chosen", "(uint32 0, {'uris': <['sub']>})", answer("OpenFile", "'directory': <true>", "key", "Down", "key", "Ctrl+Return")),
+        ("Escape cancels", "(uint32 1, ", answer("OpenFile", "'directory': <false>", "key", "Escape")),
+        ("a new name keeps its ending", "(uint32 0, {'uris': <['new.txt']>})", answer("SaveFile", "'current_name': <'a.txt'>", "type", "new", "key", "Return")),
+        ("a file is replaced once that is confirmed", "(uint32 0, {'uris': <['a.txt']>})",
+         answer("SaveFile", "'current_name': <'a.txt'>", "key", "Return", "wait", 150, "key", "Escape", "wait", 150, "key", "Ctrl+Return", "wait", 150, "key", "Return")),
+    ):
+        if wanted not in told:
+            raise Failed(f"{what}: {told.strip()}")
+    if names(work) != PLAIN:
+        raise Failed("a dialog leaves the files alone")
+
+
+@scene
+def shown_for_others(s):
+    """Files that other programs want shown, by the service the bus starts."""
+    if not shutil.which("gdbus"):
+        return "gdbus isn't here"
+    work = s.fresh()
+    name, path = "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1"
+    serve(s, "--file-manager-service", name)
+    call(s, name, path, f"{name}.ShowItems", f"['file://{work}/b.txt']", "").wait(5)
+    s.until(lambda: s.windows() == 1, "a window opens")
+    s.do("wait", 250, "key", "Delete")
+    s.until(lambda: names(work) == ["a.txt", "sub", "sub/a.txt"], "the file is selected in it")
+    call(s, name, path, f"{name}.ShowFolders", f"['file://{work}/gone']", "").wait(5)
+    s.until(lambda: s.windows() == 2, "one that is gone opens a window too")
+    app, s.app = s.app, None
+    s.ask("swaymsg", '[app_id="folio"] kill')
+    app.wait(5)
+    if app.returncode:
+        raise Failed(f"the service ends well, not with {app.returncode}")
 
 
 def main():

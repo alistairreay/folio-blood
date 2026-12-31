@@ -195,18 +195,19 @@ priv fn size_of(mut k: folio.kit.Kit, entries: [Entry]) -> (f64, f64) needs { fo
     }
     (wide, tall)
 }
+/// How high a menu with these entries is.
+pub fn tall(mut k: folio.kit.Kit, entries: [Entry]) -> f64 needs { folio.sys.Sys } { size_of(mut k, entries).1 }
 priv fn place(x: f64, y: f64, w: f64, h: f64, whole: folio.scene.Box) -> folio.scene.Box {
     let h = std.num.min(h, whole.h)
     folio.scene.box(std.num.clamp(x, 0.0, std.num.max(whole.w - w, 0.0)).floor(), std.num.clamp(y, 0.0, std.num.max(whole.h - h, 0.0)).floor(), w, h)
 }
 
-/// Opens a menu at a place, or `over` a button that begins there. `first` highlights its first entry
-/// at once.
-pub fn Popup.open(mut p: Popup, mut k: folio.kit.Kit, move entries: Vec<Entry>, x: f64, y: f64, whole: folio.scene.Box, first: bool, shift: bool, over: bool = false) needs { folio.sys.Sys } {
+/// Opens a menu at a place. From the keyboard its first entry is highlighted at once.
+pub fn Popup.open(mut p: Popup, mut k: folio.kit.Kit, move entries: Vec<Entry>, x: f64, y: f64, whole: folio.scene.Box, first: bool, shift: bool) needs { folio.sys.Sys } {
     let own = tidy(move entries)
     if own.is_empty() { return }
     let (w, h) = size_of(mut k, own)
-    let l = Level { entries: own, box: place(if k.words.mirrored { x - w } else { x }, if over { y - h - 4.0 } else { y }, w, h, whole), tall: h }
+    let l = Level { entries: own, box: place(if k.words.mirrored { x - w } else { x }, y, w, h, whole), tall: h }
     if first { l.step(1) }
     p.menu = .Some(Menu { levels: [l], waiting: shift })
     p.version += 1
@@ -594,6 +595,14 @@ pub fn Popup.wheel(mut p: Popup, y: f64, clicks: i32, at: u32, seen: f64) {
     p.dialog = .Some(d)
 }
 priv fn turn(mut s: folio.scroll.Scroll, y: f64, clicks: i32, at: u32, seen: f64) { if clicks != 0 { let _ = s.wheel(clicks, seen) } else { s.drag(y, at) } }
+/// Fingers let go: what they scrolled goes on.
+pub fn Popup.let_go(mut p: Popup, at: u32, seen: f64) {
+    if p.help { p.help_scroll.let_go(at, seen); return }
+    let .Some(found) = p.take() else { return }
+    let d = found
+    d.scroll.let_go(at, seen)
+    p.dialog = .Some(d)
+}
 /// Moves what glides. Answers whether something still does.
 pub fn Popup.tick(mut p: Popup, seen: f64) -> bool {
     let more = false
