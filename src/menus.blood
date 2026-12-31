@@ -71,7 +71,7 @@ fn App.file_menu(mut a: App, i: u64, h: u64, path: str, folder: str) -> Vec<foli
             let runs = folio.ops.is_executable(paths)
             out.push(item(a.kit.tr(if runs { "Make Not Executable" } else { "Make Executable" }), .Do(.Executable(paths.clone(), !runs))))
         }
-        if !several && !is_folder && !dead && folio.drives.is_image(a.kinds(path, false)) {
+        if !several && !is_folder && !dead && folio.drives.is_image(a.types, mime) {
             let burn = item(a.kit.tr("Burn"), .Nothing)
             for t in a.drives.targets(path, a.kit.words) {
                 let e = item(t.text, .Burn { path: path.clone(), identity: t.identity.clone(), name: t.text.clone() })
