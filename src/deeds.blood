@@ -182,6 +182,7 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
         .Executable(paths, on) => a.works[w].ops.set_executable(a.history, paths, on),
         .Terminal(folder) => { let why = folio.apps.open_terminal(folder); if !why.is_empty() { a.say(pane, why) } },
         .Preview(_) => a.previews.toggle(a.wins[i].front.halves[h].pane),
+        .Details => folio.sheet.show(mut a.wins[i].front),
         .ProgramsMenu => { let b = a.wins[i].front.programs_spot(); let all = a.programs_menu(i, h); a.show_menu(i, pane, move all, if a.kit.words.mirrored { b.x + b.w } else { b.x }, b.y + b.h + 4.0, false, false); a.wins[i].front.pop.from = b },
         .Mount(url) => a.connect(pane, url, folio.mounter.host(url), false),
         .Go(path) => a.go(pane, path, true),
@@ -353,6 +354,8 @@ fn App.show_menu(mut a: App, i: u64, pane: u64, move all: Vec<folio.popup.Entry>
         a.wins[i].front.pop.beside(item, whole, a.kit.words.mirrored)
         return
     }
+    // Where a finger was, nothing is pointed at.
+    if a.kit.touch && (a.wins[i].hand.finger >= 0 || a.wins[i].front.over == .Nothing) { return }
     if !first && !a.wins[i].front.keyboard { a.wins[i].front.pop.begin(mut a.kit, a.wins[i].hand.x, a.wins[i].hand.y, a.desk.now) }
 }
 /// The menu of a button under the sidebar opens above that, with nothing marked yet.

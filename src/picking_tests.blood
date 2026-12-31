@@ -177,9 +177,10 @@ test "in select mode taps and clicks add files, and nothing else does" {
     provide { std.Unsafe, folio.sys.Sys } {
         let w = tablet(made(["a", "b", "c", "d", "sub/x"]), .List, 768.0, 1024.0)
         w.tap(w.at_row(.Here, 0))
+        assert w.front.sheet.open
         folio.picking.pick(mut w.front, 0, true)
         w.settle()
-        assert w.seen() == "a b c d sub" && w.bar_high() == 64.0
+        assert !w.front.sheet.open && w.seen() == "a b c d sub" && w.bar_high() == 64.0
         for n in [0u64, 2, 4] { w.tap(w.at_row(.Here, n)) }
         assert w.seen() == "a* b c* d |sub*" && w.here() == "~"
         w.tap(w.at_row(.Here, 0))

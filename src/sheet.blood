@@ -1,14 +1,49 @@
-/// Touch mode: the details of a file where there is no room for them beside the files. They come
-/// over those, from the side or, on a phone, from below.
+/// Touch mode: the details where there is no room for them beside the files. They come over those,
+/// which are dimmed meanwhile: from the side on a tablet held upright, from below on a phone.
+///
+/// The sheet is drawn when what it says changes. As it slides, only its layer moves.
 namespace folio.sheet
 
-/// Shows the details of the selected file, wherever they go.
-pub fn show(mut f: folio.front.Front) { f.touch() }
-/// Whether a finger from there pulls the sheet away once it went that far, and where it has it.
-pub fn pulls(f: folio.front.Front, x: f64, y: f64, dx: f64, dy: f64) -> bool { let _ = (f.active, x, y, dx, dy); false }
-pub fn pull(mut f: folio.front.Front, x0: f64, y0: f64, x: f64, y: f64) { let _ = (x0, y0, x, y); f.touch() }
-pub fn let_go(mut f: folio.front.Front) { f.touch() }
+/// How much of it has to show when a finger lets go of it for it to come back.
+priv const STAYS: f64 = 0.8
+
+/// Shows the details of the file with the cursor: beside the files where they can be, else over them.
+pub fn show(mut f: folio.front.Front) {
+    if f.form == .Wide && f.halves.len() == 1 && f.halves[0].pane.mode != .Columns { if !f.detailed { f.detailed = true; f.touch() }; return }
+    f.sheet.go(true)
+}
+/// Whether it lies over that half.
+pub fn covers(f: folio.front.Front, i: u64) -> bool { f.active == i && f.sheet.shows() }
+
+/// How wide and high it is.
+priv fn size(f: folio.front.Front) -> (f64, f64) {
+    if f.form == .Narrow { (f.wide, std.num.min(std.num.max(f.high - 60.0, 0.0), f.grown(560.0))) }
+    else { (std.num.min(f.grown(320.0), f.wide), std.num.max(f.high - f.bar_height(), 0.0)) }
+}
+/// Where it is, as far as it is in.
+pub fn place(f: folio.front.Front) -> folio.scene.Box {
+    let (w, h) = size(f)
+    if f.form == .Narrow { return folio.scene.box(0.0, f.high - h * f.sheet.at, w, h) }
+    folio.scene.box(if f.is_mirrored() { w * (f.sheet.at - 1.0) } else { f.wide - w * f.sheet.at }, f.high - h, w, h)
+}
+
+/// Whether a finger that went that way from there pulls it.
+pub fn pulls(f: folio.front.Front, x: f64, y: f64, dx: f64, dy: f64) -> bool {
+    f.sheet.open && f.under(x, y) is .Sheet(_, _) && (if f.form == .Narrow { dy.abs() > dx.abs() } else { dx.abs() > dy.abs() })
+}
+pub fn pull(mut f: folio.front.Front, x0: f64, y0: f64, x: f64, y: f64) {
+    let (w, h) = size(f)
+    let away = if f.form == .Narrow { (y - y0) / h } else { (if f.is_mirrored() { x0 - x } else { x - x0 }) / w }
+    f.sheet.pull(1.0 - away)
+}
+pub fn let_go(mut f: folio.front.Front) { f.sheet.go(f.sheet.at >= STAYS) }
+
 pub fn draw(mut f: folio.front.Front, mut k: folio.kit.Kit, scale: f64) needs { folio.sys.Sys } {
-    let _ = (scale, k.touch)
-    f.scene.layers[folio.front.SHEET].shown = false
+    let i = f.active
+    // There is room beside the files after all.
+    if f.sheet.shows() && f.halves[i].pane.details.w > 0.0 { f.sheet.away() }
+    if !f.sheet.shows() { f.scene.layers[folio.front.SHEET].empty(); return }
+    let over: u32 = match f.over { .Sheet(what, _) if !f.keyboard => what, _ => 0 }
+    let look = folio.details.Look { place: if f.form == .Narrow { .Below } else { .Side }, epoch: f.epoch, over, free: f.halves[i].free, chooser: f.chooser }
+    f.halves[i].details.draw(mut f.scene.layers[folio.front.SHEET], mut k, place(f), folio.scene.box(0.0, 0.0, f.wide, f.high), look, scale)
 }

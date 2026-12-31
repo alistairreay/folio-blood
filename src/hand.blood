@@ -26,6 +26,8 @@ enum Doing {
     Lifting,
     Drawer,
     Sheet,
+    /// It holds a button, which says what it is for and does nothing after that.
+    Telling,
     Sweeping,
 }
 
@@ -40,8 +42,10 @@ pub struct Hand {
     y0: f64 = 0.0,
     x: f64 = 0.0,
     y: f64 = 0.0,
-    /// The finger that is on the screen, or -1 for the mouse.
+    /// The finger that is on the screen, or -1 for the mouse; and whether it has rested on something
+    /// that means nothing.
     finger: i32 = -1,
+    rested: bool = false,
     since: i64 = 0,
     rolls: Rolls = .Nothing,
     /// Where a slider was taken hold of.
@@ -239,6 +243,7 @@ pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
     h.x0 = x
     h.y0 = y
     h.finger = finger
+    h.rested = false
     h.since = d.now
     h.over = f.under(x, y)
     points(mut f, mut h)
@@ -369,6 +374,7 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
             .Bar(i, what, _) if what == folio.bar.PATH || what == folio.bar.SEARCH => { field_press(mut f, mut h, mut k, i, what, d.now); return },
             .File(i, w, row, false) => { activate(mut f, i); to_files(mut f, mut d); folio.picking.tap(mut f, mut d, i, w, row); return },
             .Empty(i, w) => { activate(mut f, i); to_files(mut f, mut d); folio.picking.tap_beside(mut f, mut d, i, w); return },
+            .Ask(folio.foot.NAME) => { foot_press(mut f, mut h, mut k, d.now); h.doing = .Nothing; return },
             _ => {},
         }
     }
@@ -422,9 +428,10 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
         },
         .Details(i, what, _) if now == h.over => {
             activate(mut f, i)
-            if what == folio.details.OPENS { f.focus = .Details; f.touch(); d.wants.push(.Do(f.halves[i].pane.id, .ProgramsMenu)) }
-            else { to_files(mut f, mut d); if what == folio.details.MAIN { if f.halves[i].details.press(f.halves[i].pane.id) is .Some(w) { d.wants.push(w) } } }
+            if what == folio.details.OPENS { f.focus = .Details }
+            details_click(mut f, mut d, what)
         },
+        .Sheet(what, _) if now == h.over => details_click(mut f, mut d, what),
         .Foot(what) if now == h.over => foot(mut f, mut d, what),
         .Complete(n) if now == h.over => { let i = f.active; if n.to_u64() < f.halves[i].bar.fits.len() { let path = f.halves[i].bar.fits[n.to_u64()].clone(); f.halves[i].bar.path.put(path); f.touch() } },
         .Shade if now == h.over => { folio.drawer.show(mut f, false); if f.sheet.open { f.sheet.go(false) }; f.touch() },
@@ -433,6 +440,19 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
         .Side(what, n) if now == h.over || what == folio.side.ROW && row_under(now) == n.to_i64() => side_click(mut f, mut d, what, n.to_u64()),
         .Blank(i) => if twice && !h.path.is_empty() { let path = std.mem.replace(mut h.path, ""); to_files(mut f, mut d); f.halves[i].pane.open(mut d, path) },
         _ => {},
+    }
+}
+
+/// A button of the details, beside the files or over them.
+priv fn details_click(mut f: folio.front.Front, mut d: folio.desk.Desk, what: u32) {
+    let i = f.active
+    if what == folio.details.OPENS { f.touch(); d.wants.push(.Do(number(f), .ProgramsMenu)); return }
+    to_files(mut f, mut d)
+    if what == folio.details.SHOWS { d.wants.push(.Do(number(f), .Preview(f.halves[i].pane.here.folder.current()))) }
+    if what == folio.details.MAIN {
+        if f.halves[i].details.press(number(f)) is .Some(w) { d.wants.push(w) }
+        // The folder that opens is what is looked at next.
+        if f.sheet.open && f.halves[i].details.item is .Some(item) && item.kind == .Folder { f.sheet.go(false) }
     }
 }
 
@@ -723,6 +743,10 @@ pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: foli
         on = f.halves[i].pane.inside.scroll.tick(seen) || on
         for t in 0..f.halves[i].pane.trail.len() { on = f.halves[i].pane.trail[t].scroll.tick(seen) || on }
     }
+    if k.touch && h.finger >= 0 && is_button(h.over) && rests(h) && d.now - h.since >= REST {
+        // One without a glyph says what it is for all the time, and can still be let go of.
+        if folio.tips.tell(mut f, k.words, d.now) { h.doing = .Telling } else { h.rested = true }
+    }
     if h.finger >= 0 && rests(h) && d.now - h.since >= REST {
         // In touch mode a file is lifted, and has its menu beside it.
         if k.touch && h.over is .File(i, w, row, _) { h.doing = .Lifting; activate(mut f, i); to_files(mut f, mut d); folio.lifted.lift(mut f, k, mut d, i, w, row, h.x, h.y) }
@@ -731,7 +755,17 @@ pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: foli
     on
 }
 /// Whether nothing was done yet but to press. In a field that is so until text is being selected.
-priv fn rests(h: Hand) -> bool { h.doing == .Waiting || h.doing == .Marking && (h.x - h.x0).abs() + (h.y - h.y0).abs() < 8.0 }
+priv fn rests(h: Hand) -> bool { h.doing == .Waiting && !h.rested || h.doing == .Marking && (h.x - h.x0).abs() + (h.y - h.y0).abs() < 8.0 }
+/// Whether that is a button, and not a place with a menu.
+priv fn is_button(o: folio.front.Over) -> bool {
+    match o {
+        .File(_, _, _, _) | .Empty(_, _) | .Blank(_) | .Slider(_, _) | .Below(_) | .Nothing => false,
+        .Side(what, _) => what != 0 && what != folio.side.ROW,
+        .Bar(_, what, _) => what != folio.bar.PATH && what != folio.bar.SEARCH,
+        .Ask(what) => what != folio.foot.NAME,
+        _ => true,
+    }
+}
 /// When `tick` is due though nothing moves, or 0.
 pub fn due(h: Hand) -> i64 { if h.finger >= 0 && rests(h) { h.since + REST } else { 0 } }
 
@@ -988,6 +1022,7 @@ pub fn key(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, s: fol
             _ => {},
         }
     }
+    if f.sheet.open && !f.halves[i].picking && sym == folio.keys.ESCAPE { f.sheet.go(false); return }
     if bare && s.text == '/' && f.halves[i].pane.path() != folio.folder.RECENT { f.focus = .Files; search(mut f, mut d); return }
     match f.focus {
         .Side => side_key(mut f, mut d, s, sym),

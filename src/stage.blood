@@ -64,7 +64,7 @@ fn View.summary(v: View, w: folio.words.Words) -> str {
 }
 
 priv fn View.draw_head(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
-    let hover = if v.over <= CLOSE && v.hand.finger < 0 { v.over } else { 0 }
+    let hover = if v.over <= CLOSE && (v.hand.finger < 0 || k.touch) { v.over } else { 0 }
     let state = mixed([v.epoch, v.version, v.item.index.to_u32(), v.item.count().to_u32(), v.titles.len().to_u32(), hover])
     if state == v.drawn.head { return }
     v.drawn.head = state
@@ -77,7 +77,7 @@ priv fn View.draw_head(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys 
     l.box = l.area(folio.scene.box(0.0, 0.0, v.wide, high))
     l.fill(l.area(folio.scene.box(0.0, high - 1.0, v.wide, 1.0)), folio.theme.over(t.ground, t.ink, 0.12))
 
-    let size = k.at(36.0)
+    let size = k.tall(36.0)
     let y = ((high - size) / 2.0).floor()
     let x = v.wide - 12.0 - 4.0 * size - 36.0
     let end = x - 12.0
@@ -126,7 +126,7 @@ priv fn View.draw_plays(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys
     let now = v.playing.clone()
     let small = k.style(12.0, t.ink)
     let (gone, all) = (clock(k.words, now.position), clock(k.words, now.duration))
-    let size = k.at(36.0)
+    let size = k.tall(36.0)
     let left = 16.0 + size + 12.0
     let from = left + k.ink.width(gone, small).ceil() + 12.0
     let to = v.wide - 24.0 - k.ink.width(all, small).ceil() - 12.0
@@ -136,7 +136,7 @@ priv fn View.draw_plays(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys
     let track = folio.scene.box(from + 13.0, top, std.num.max(to - from - 26.0, 1.0), high)
     v.drawn.track = track
     let part = if now.duration > 0 { std.num.clamp(now.position.to_f64() / now.duration.to_f64(), 0.0, 1.0) } else { 0.0 }
-    let hover = v.over == PLAY && v.hand.finger < 0
+    let hover = v.over == PLAY && (v.hand.finger < 0 || k.touch)
     let held = v.hand.doing == .Sliding
     let state = mixed([v.epoch, (track.w * part * v.scale).to_u32(), (now.position / 1000).to_u32(), (now.duration / 1000).to_u32(), if now.playing { 1 } else { 0 }, if hover { 1 } else { 0 }, if held { 1 } else { 0 }])
     if state == v.drawn.plays { return }
@@ -273,16 +273,19 @@ priv fn View.draw_folder(mut v: View, mut l: folio.scene.Layer, mut k: folio.kit
     let size: f64 = if n > 0 { 165.0 } else { 120.0 }
     let y = ((b.h - size - 18.0 - line) / 2.0).floor()
     if v.item.seen.count >= 0 && n == 0 { k.icon(mut l, .Folder, folio.scene.box(0.0, y, b.w, size), size, t.accent, 1.1) }
-    let whole = n.to_f64() * 236.0 - 16.0
+    // Both fit beside one another on a phone too.
+    let wide = std.num.min(220.0, (b.w - 40.0) / 2.0)
+    let tall = wide * 0.75
+    let whole = n.to_f64() * (wide + 16.0) - 16.0
     let x = ((b.w - whole) / 2.0).floor()
     for i in 0..v.small.len() {
         let s = v.small[i]
-        let own = k.side(folio.scene.box(x + i.to_f64() * 236.0, y, 220.0, 165.0), b)
+        let own = k.side(folio.scene.box(x + i.to_f64() * (wide + 16.0), y + ((size - tall) / 2.0).floor(), wide, tall), b)
         if s.picture == 0 { continue }
         // Cut to the shape all of them have.
         let (w, h) = (s.w.to_f64(), s.h.to_f64())
-        let by = std.num.max(220.0 / w, 165.0 / h)
-        let (cw, ch) = (std.num.min((220.0 / by + 0.5).to_i32(), s.w), std.num.min((165.0 / by + 0.5).to_i32(), s.h))
+        let by = std.num.max(wide / w, tall / h)
+        let (cw, ch) = (std.num.min((wide / by + 0.5).to_i32(), s.w), std.num.min((tall / by + 0.5).to_i32(), s.h))
         let (cx, cy) = ((s.w - cw) / 2, (s.h - ch) / 2)
         l.show(s.picture - 1, l.area(own), folio.scene.Area { x0: cx, y0: cy, x1: cx + cw, y1: cy + ch })
     }

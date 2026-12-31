@@ -36,6 +36,8 @@ pub fn tap_beside(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, w: f
 /// Select mode begins or ends. Either way with nothing selected.
 pub fn pick(mut f: folio.front.Front, i: u64, on: bool) {
     if f.halves[i].picking == on { return }
+    // The files are to be seen, not what one of them is.
+    if on && f.sheet.open { f.sheet.go(false) }
     leave(mut f, i)
     f.halves[i].picking = on
     f.halves[i].pane.picks = on

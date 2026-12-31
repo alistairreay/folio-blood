@@ -44,7 +44,8 @@ priv fn App.look_beside(mut a: App, i: u64, h: u64) {
     // While another folder is on its way, the cursor is on no file yet.
     if !p.is_settled() || p.here.folder.loading && p.here.folder.count() == 0 { return }
     let f = p.here.folder
-    let some = p.details.w > 0.0 && f.cursor >= 0 && f.cursor.to_u64() < f.count() && !f.is_dir(f.cursor.to_u64())
+    // Beside a folder in the columns is what is in it.
+    let some = f.cursor >= 0 && f.cursor.to_u64() < f.count() && (folio.sheet.covers(a.wins[i].front, h) || p.details.w > 0.0 && (p.mode != .Columns || !f.is_dir(f.cursor.to_u64())))
     let path = p.path()
     let state = folio.front.Stand { version: f.version, column: p.here.number, row: if some { f.cursor } else { -1 }, }
     let trash = path == f.trash || folio.text.inside(path, f.trash)

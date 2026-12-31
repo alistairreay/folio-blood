@@ -61,7 +61,11 @@ pub enum Wish {
 struct Shown { picture: u32 = 0, w: i32 = 0, h: i32 = 0, waits: bool = false }
 
 @derive(Copy, Eq)
-enum Doing { Nothing, Pressed, Panning, Marking, Sliding, Bar, Rolling, Pinching }
+enum Doing {
+    Nothing, Pressed, Panning, Marking, Sliding, Bar, Rolling, Pinching,
+    /// Touch mode: a finger goes to a side, for the file beside this one, or down, to close the window.
+    Sideways, Down,
+}
 
 /// What the pointer or a finger does.
 struct Hand {
@@ -348,9 +352,9 @@ pub fn View.say(mut v: View, text: str) { v.note = text.clone(); v.note_until = 
 // ---- where things are
 
 fn View.head_high(k: folio.kit.Kit) -> f64 {
-    std.num.max(k.at(60.0), std.num.max(k.ink.line_height(k.style(15.0, 0).size) + 2.0 + k.ink.line_height(k.style(12.0, 0).size), k.at(36.0)).ceil() + 12.0)
+    std.num.max(k.at(60.0), std.num.max(k.ink.line_height(k.style(15.0, 0).size) + 2.0 + k.ink.line_height(k.style(12.0, 0).size), k.tall(36.0)).ceil() + 12.0)
 }
-priv fn plays_high(k: folio.kit.Kit) -> f64 { std.num.max(k.at(52.0), std.num.max(k.at(36.0), 48.0) + 8.0) }
+priv fn plays_high(k: folio.kit.Kit) -> f64 { std.num.max(k.at(52.0), std.num.max(k.tall(36.0), 48.0) + 8.0) }
 
 /// The room for the contents. Before the first frame it is that of the window that is about to open.
 fn View.space(v: View) -> folio.scene.Box { if v.room.w > 0.0 { v.room } else { folio.scene.box(0.0, 60.0, v.wide, v.high - 60.0) } }
@@ -673,7 +677,8 @@ pub fn View.press(mut v: View, mut k: folio.kit.Kit, x: f64, y: f64, finger: i32
     v.hand.what = what
     v.hand.doing = .Pressed
     v.point_at(what)
-    v.rests = 0
+    // Held by a finger, a button says what it is for.
+    v.rests = if k.touch && finger >= 0 { v.now } else { 0 }
     match what {
         SLIDER => { v.hand.doing = .Sliding; v.slide() },
         BAR_DOWN | BAR_ACROSS => {
@@ -700,6 +705,7 @@ pub fn View.release(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
     v.dirty = true
     if v.pop.help { v.pop.release(v.scene, TOP, v.hand.x, v.hand.y); return }
     let was = v.hand.doing
+    let told = k.touch && v.hand.finger >= 0 && !v.pop.tip.is_empty()
     v.hand.doing = .Nothing
     v.hand.finger = -1
     let there = v.under(v.hand.x, v.hand.y)
@@ -709,7 +715,7 @@ pub fn View.release(mut v: View, mut k: folio.kit.Kit) needs { folio.sys.Sys } {
         let (a, b) = v.paper.selected()
         if v.is_media() && was == .Pressed { v.wanted.push(.Toggle) }
         else if v.is_text() && a == b { let to = v.paper.link(mut k, x, y); if !to.is_empty() { v.wanted.push(.Link(to)) } }
-    } else if was == .Pressed && there == what && !v.is_off(what) { v.act(what) }
+    } else if was == .Pressed && there == what && !v.is_off(what) && !told { v.act(what) }
     v.point_at(there)
 }
 
@@ -785,12 +791,27 @@ pub fn View.touch_move(mut v: View, mut k: folio.kit.Kit, id: i32, x: f64, y: f6
     }
     if id != h.finger { return }
     if v.pop.help { v.pop.wheel(h.y - y, 0, at, 0.0); v.hand.x = x; v.hand.y = y; return }
-    if h.doing == .Pressed && h.what == BODY && (x - h.x0).abs() + (y - h.y0).abs() >= 8.0 { v.hand.doing = .Rolling; v.hand.x = x; v.hand.y = y; return }
+    if h.doing == .Pressed && h.what == BODY && (x - h.x0).abs() + (y - h.y0).abs() >= 8.0 { v.hand.doing = v.sets_out(k, x - h.x0, y - h.y0); v.hand.x = x; v.hand.y = y; return }
     if h.doing != .Rolling { v.motion(mut k, x, y); return }
     v.down.drag(h.y - y, at)
     v.across.drag(h.x - x, at)
     v.hand.x = x
     v.hand.y = y
+}
+/// What a finger does that sets out that way over the contents: it scrolls them, but in touch mode only
+/// where they go on that way.
+priv fn View.sets_out(mut v: View, k: folio.kit.Kit, dx: f64, dy: f64) -> Doing {
+    if !k.touch { return .Rolling }
+    // The next one may follow at once, and isn't a second click.
+    v.hand.clicks = 0
+    if v.zoomed || v.pages is .Some(p) && p.zoomed { .Rolling } else if dx.abs() > dy.abs() { .Sideways } else if dy > 0.0 && !v.is_text() && !v.is_pdf() { .Down } else { .Rolling }
+}
+/// Such a finger has left.
+priv fn View.swept(mut v: View) needs { folio.sys.Sys } {
+    let h = v.hand.clone()
+    if h.doing == .Down { if h.y - h.y0 > 100.0 { v.wanted.push(.Close) } }
+    else if (h.x - h.x0).abs() >= 80.0 { v.go(if (h.x < h.x0) != v.mirrored { 1 } else { -1 }) }
+    v.hand.doing = .Nothing
 }
 priv fn apart(h: Hand) -> f64 { let (dx, dy) = (h.x - h.sx, h.y - h.sy); (dx * dx + dy * dy).sqrt() }
 pub fn View.touch_up(mut v: View, mut k: folio.kit.Kit, id: i32, at: u32, seen: f64) needs { folio.sys.Sys } {
@@ -804,7 +825,9 @@ pub fn View.touch_up(mut v: View, mut k: folio.kit.Kit, id: i32, at: u32, seen: 
     }
     if id != v.hand.finger { return }
     if v.pop.help { v.pop.let_go(at, seen) }
-    if v.hand.doing == .Rolling { v.down.let_go(at, seen); v.across.let_go(at, seen); v.hand.doing = .Nothing } else { v.down.stop(); v.across.stop(); v.release(mut k) }
+    if v.hand.doing == .Sideways || v.hand.doing == .Down { v.swept() }
+    else if v.hand.doing == .Rolling { v.down.let_go(at, seen); v.across.let_go(at, seen); v.hand.doing = .Nothing }
+    else { v.down.stop(); v.across.stop(); v.release(mut k) }
     v.hand.finger = -1
     v.point_at(0)
 }

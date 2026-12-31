@@ -52,6 +52,8 @@ pub fn tend(mut f: folio.front.Front, w: folio.words.Words, now: i64) -> (i64, b
     f.pop.touch()
     (due, true)
 }
+/// A finger holds the button: its words are due at once. Answers whether it has any.
+pub fn tell(mut f: folio.front.Front, w: folio.words.Words, now: i64) -> bool { f.rest = Rest { over: f.over, since: now - RESTS }; !words(f, w, f.over).is_empty() }
 
 test "a button says what it is for after a moment" {
     let desk = folio.desk.Desk.new("/home/me")

@@ -267,6 +267,104 @@ test "two fingers zoom, and one scrolls" {
     } }
 }
 
+/// A finger goes from one place to another, in steps, and leaves.
+priv fn Rig.swipe(mut r: Rig, x: f64, y: f64, dx: f64, dy: f64) needs { folio.sys.Sys } {
+    r.view.now += 100
+    r.view.touch_down(mut r.kit, 7, x, y, 0)
+    for n in 1..11 { r.view.touch_move(mut r.kit, 7, x + dx * n.to_f64() / 10.0, y + dy * n.to_f64() / 10.0, n.to_u32() * 10) }
+    r.view.touch_up(mut r.kit, 7, 110, 0.0)
+    r.settle()
+}
+test "in touch mode a finger sweeps through the files, and closes what doesn't scroll" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        for n in ["a.png", "b.png", "c.pdf"] { put("$d/$n", "x") }
+        put("$d/d.txt", std.text.repeat("delta\n", 200))
+        let r = shows(d, "a.png")
+        r.picture(1000, 600)
+        let _ = r.done()
+        // Without touch mode a finger only scrolls.
+        r.swipe(600.0, 400.0, -200.0, 0.0)
+        r.swipe(600.0, 200.0, 0.0, 200.0)
+        assert r.name() == "a.png" && r.done() == ""
+        r.kit.touch = true
+        r.view.renew()
+        r.settle()
+        r.swipe(600.0, 400.0, -79.0, 0.0)
+        r.swipe(600.0, 200.0, 0.0, 100.0)
+        r.swipe(600.0, 400.0, 0.0, -300.0)
+        assert r.name() == "a.png" && r.done() == ""
+        // Two in a row from the same place are no double click.
+        r.swipe(600.0, 400.0, -80.0, 20.0)
+        assert r.name() == "b.png"
+        r.swipe(600.0, 400.0, 200.0, 0.0)
+        assert r.name() == "a.png" && !r.view.zoomed
+        r.kit.words.mirrored = true
+        r.settle()
+        r.view.draw(mut r.kit)
+        r.swipe(600.0, 400.0, 80.0, 0.0)
+        assert r.name() == "b.png"
+        r.kit.words.mirrored = false
+        r.view.draw(mut r.kit)
+        let _ = r.done()
+        r.swipe(600.0, 200.0, 10.0, 101.0)
+        assert r.done() == "close"
+        // What is zoomed is moved about.
+        r.picture(1000, 600)
+        r.key('=', false, true)
+        r.key('=', false, true)
+        r.key('=', false, true)
+        let _ = r.done()
+        let at = r.view.across.at
+        r.swipe(600.0, 400.0, -200.0, 0.0)
+        r.swipe(600.0, 200.0, 0.0, 200.0)
+        assert r.name() == "b.png" && r.view.across.at > at && !r.done().contains("close")
+        r.key('0', false, true)
+        r.swipe(600.0, 400.0, -200.0, 0.0)
+        assert r.name() == "c.pdf"
+        r.swipe(600.0, 200.0, 0.0, 300.0)
+        assert !r.done().contains("close")
+        r.swipe(600.0, 400.0, -200.0, 0.0)
+        assert r.name() == "d.txt"
+        r.swipe(600.0, 600.0, 10.0, -300.0)
+        r.swipe(600.0, 200.0, 0.0, 200.0)
+        assert r.name() == "d.txt" && r.view.down.at > 50.0 && !r.done().contains("close")
+    } }
+}
+test "in touch mode the buttons are larger, and one that is held says what it is for" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        for n in ["a.txt", "b.txt"] { put("$d/$n", "x") }
+        let r = shows(d, "a.txt")
+        r.kit.touch = true
+        r.view.resize(320.0, 320.0)
+        r.settle()
+        let l = r.view.scene.layers[HEAD]
+        assert l.hits.len() == 4
+        for h in l.hits { assert h.area.wide() == 44 && h.area.high() == 44 && h.area.x0 >= 0 && h.area.x1 <= 320 }
+        let h = l.hits[1].area
+        let (x, y) = ((h.x0 + 22).to_f64(), (h.y0 + 22).to_f64())
+        let plain = l.version
+        r.view.touch_down(mut r.kit, 1, x, y, 0)
+        r.settle()
+        assert r.view.scene.layers[HEAD].version != plain && r.view.pop.tip == ""
+        r.view.now += RESTS
+        r.settle()
+        assert r.view.pop.tip == "Next (→)"
+        r.view.touch_up(mut r.kit, 1, 700, 0.0)
+        r.settle()
+        assert r.name() == "a.txt" && r.view.pop.tip == ""
+        r.view.touch_down(mut r.kit, 1, x, y, 800)
+        r.view.touch_up(mut r.kit, 1, 850, 0.0)
+        r.settle()
+        assert r.name() == "b.txt"
+    } }
+}
+
 test "films and sound are played by keys and the pointer" {
     provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
         let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?

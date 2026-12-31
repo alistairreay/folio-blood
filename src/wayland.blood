@@ -492,7 +492,7 @@ pub fn Window.screen(mut w: Window) -> (i32, i32) needs { folio.sys.Sys } {
 pub fn Window.title(mut w: Window, text: str) { w.say(w.ids.toplevel, 2, text) }
 
 /// Waits until the compositor has answered everything so far.
-priv fn Window.settle(mut w: Window) needs { folio.sys.Sys } {
+fn Window.settle(mut w: Window) needs { folio.sys.Sys } {
     w.synced = false
     w.ids.sync = w.make(1, 0, [])
     w.flush()
@@ -688,6 +688,9 @@ priv fn Window.capabilities(mut w: Window, caps: u32) {
         w.tell(.Fingers { on: false })
     }
 }
+
+/// Whether there is a touchscreen, as far as the compositor has said yet.
+pub fn Window.has_fingers(w: Window) -> bool { w.ids.touch != 0 }
 
 /// The least size the window can have.
 pub fn Window.least(mut w: Window, size: (i32, i32)) { w.call(w.ids.toplevel, 8, [size.0.to_u32(), size.1.to_u32()]) }
