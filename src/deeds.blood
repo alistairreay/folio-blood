@@ -196,6 +196,8 @@ pub fn App.act(mut a: App, pane: u64, move deed: folio.desk.Deed) needs { folio.
             a.drives.mount(folio.drives.Drive { volume, identity, key })
         },
         .Release { path, identity } => a.drives.eject(path, identity),
+        .Drop { files, folder } => { let _ = a.works[w].ops.drop(mut a.history, files, folder, .Drop) },
+        .PinAll(paths) => { for p in paths { a.places.pin(p) }; a.complain(pane) },
         .Forget { plugin, id } => if std.mem.take(mut a.plugins) is .Some(p) { let p = p; p.forget("plugin:$plugin/$id"); a.plugins = .Some(p) },
         .ClearRecents => { a.clearing = pane; a.asks.push(.ForgetUsed(a.desk.data.clone())) },
         .Refresh => {
@@ -312,7 +314,14 @@ fn App.whole(a: App, i: u64) -> folio.scene.Box { folio.scene.box(0.0, 0.0, a.wi
 fn App.show_menu(mut a: App, i: u64, pane: u64, move all: Vec<folio.popup.Entry>, x: f64, y: f64, first: bool, shift: bool) needs { folio.sys.Sys } {
     a.wins[i].front.about = pane
     a.wins[i].front.opened = 0
+    // The finger has moved on with the file its menu was to be about.
+    if a.wins[i].front.lift.phase == .Dragged { return }
     a.wins[i].front.pop.open(mut a.kit, move all, x, y, a.whole(i), first, shift)
+    if a.wins[i].front.lift.phase == .Lifted {
+        let (item, whole) = (a.wins[i].front.lift.frame, a.whole(i))
+        a.wins[i].front.pop.beside(item, whole, a.kit.words.mirrored)
+        return
+    }
     if !first && !a.wins[i].front.keyboard { a.wins[i].front.pop.begin(mut a.kit, a.wins[i].hand.x, a.wins[i].hand.y, a.desk.now) }
 }
 /// The menu of a button under the sidebar opens above that, with nothing marked yet.

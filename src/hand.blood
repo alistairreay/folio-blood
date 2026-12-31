@@ -623,7 +623,7 @@ pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, m
     let (dx, dy) = (x - h.x, y - h.y)
     if h.doing == .Rolling { h.x = x; h.y = y; roll(mut f, h.rolls, if h.rolls is .Across(_) { if f.is_mirrored() { dx } else { 0.0 - dx } } else { 0.0 - dy }, at); return }
     match h.doing {
-        .Lifting => { h.x = x; h.y = y; folio.lifted.follow(mut f, mut d, x, y); return },
+        .Lifting => { h.x = x; h.y = y; folio.lifted.follow(mut f, d, k.words, x, y); return },
         .Drawer => { h.x = x; folio.drawer.pull(mut f, h.x0, x); return },
         .Sheet => { folio.sheet.pull(mut f, h.x0, h.y0, x, y); return },
         .Sweeping => { folio.picking.sweep(mut f, x, y); return },
@@ -677,7 +677,7 @@ pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: foli
     }
     if h.finger >= 0 && rests(h) && d.now - h.since >= REST {
         // In touch mode a file is lifted, and has its menu beside it.
-        if k.touch && h.over is .File(i, w, row, _) { h.doing = .Lifting; activate(mut f, i); to_files(mut f, mut d); folio.lifted.lift(mut f, mut d, i, w, row, h.x, h.y) }
+        if k.touch && h.over is .File(i, w, row, _) { h.doing = .Lifting; activate(mut f, i); to_files(mut f, mut d); folio.lifted.lift(mut f, k, mut d, i, w, row, h.x, h.y) }
         else { h.doing = .Resting; menu(mut f, mut h, mut d, h.x, h.y) }
     }
     on

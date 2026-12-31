@@ -31,6 +31,8 @@ pub enum Deed {
     /// The drive in a row of the sidebar: mount it and go there, or let go of it.
     MountDrive { volume: str, identity: str, key: str }, Release { path: str, identity: str },
     Forget { plugin: str, id: str },
+    /// Files that a finger let go of over a folder, or over the box that pins them.
+    Drop { files: Vec<str>, folder: str }, PinAll(Vec<str>),
     ClearRecents, Refresh,
     // What asks first.
     AskRename(str), AskFolder(str), AskDelete(Vec<str>), AskEmpty,

@@ -5,21 +5,304 @@ namespace folio.lifted
 @derive(Copy, Eq)
 pub enum Phase { Nothing, Lifted, Dragged }
 
-pub struct Lift { pub phase: Phase = .Nothing }
+pub struct Lift {
+    pub phase: Phase = .Nothing,
+    /// The file as it looked, alone in a list: its folder may not be shown any more when it has to be
+    /// drawn again. A tile brings the grid it was in.
+    file: folio.folder.Folder = folio.folder.Folder.new(),
+    look: folio.rows.Look = folio.rows.Look {},
+    grid: Option<folio.pane.Grid> = .None,
+    /// Where it lay in the window, and the finger on it.
+    pub frame: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+    x0: f64 = 0.0,
+    y0: f64 = 0.0,
+    /// Whether the finger is still there, and whether the menu was. Without both, nothing is lifted.
+    held: bool = false,
+    asked: bool = false,
+    /// What comes along, where the finger has it, and what letting go there would do.
+    drag: folio.drag.Drag = folio.drag.Drag.new(),
+    says: str = "",
+    /// When a list scrolled last under the finger, or 0.
+    rolled: f64 = 0.0,
+    // What was drawn, and which part of it shows: the file, how many there are, and the label.
+    drawn: Phase = .Nothing,
+    epoch: u64 = 0,
+    shows: folio.scene.Area = folio.scene.NOWHERE,
+    counts: folio.scene.Area = folio.scene.NOWHERE,
+    said: str = "",
+    tells: folio.scene.Area = folio.scene.NOWHERE,
+    ring: folio.scene.Box = folio.scene.box(0.0, 0.0, 0.0, 0.0),
+    part: i64 = -1,
+}
 pub fn Lift.new() -> Lift { Lift {} }
 
+/// What is wider than this is taken for a row: it has its menu under it, and only its beginning is dragged.
+pub const ROW: f64 = 320.0
+/// How far the finger goes until it drags.
+priv const FAR: f64 = 16.0
+
 /// A finger has rested on a file.
-pub fn lift(mut f: folio.front.Front, mut d: folio.desk.Desk, i: u64, w: folio.front.Which, row: i64, x: f64, y: f64) needs { folio.sys.Sys } { let _ = (f.active, d.now, i, w, row, x, y) }
-/// It moves on.
-pub fn follow(mut f: folio.front.Front, mut d: folio.desk.Desk, x: f64, y: f64) needs { folio.sys.Sys } { let _ = (f.active, d.now, x, y) }
-/// It left the screen.
-pub fn let_go(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } { let _ = (f.active, d.now) }
+pub fn lift(mut f: folio.front.Front, k: folio.kit.Kit, mut d: folio.desk.Desk, i: u64, w: folio.front.Which, row: i64, x: f64, y: f64) needs { folio.sys.Sys } {
+    if row.to_u64() >= f.column(i, w).folder.count() { return }
+    // In select mode it joins what is selected, else it is all that is.
+    if w == .Here && !f.halves[i].pane.here.folder.is_selected(row) { let adds = f.halves[i].picking; f.halves[i].pane.click(row, false, adds) }
+    let look = f.look_of(k, d, i, w, row)
+    look.hover = 0
+    let g = f.halves[i].pane.grid
+    let grid: Option<folio.pane.Grid> = if f.halves[i].pane.mode == .Grid { .Some(folio.pane.Grid { columns: 1, wide: g.wide, high: g.high, zoom: g.zoom }) } else { .None }
+    let c = f.column(i, w)
+    let folder = c.folder.path.clone()
+    let path = c.folder.path_of(row.to_u64())
+    let drag = folio.drag.Drag { finger: true, files: folio.hand.carried(f, i, w, row) }
+    f.lift = Lift { phase: .Lifted, file: c.folder.alone(row.to_u64()), look, grid, frame: place(f, i, w, row), x0: x, y0: y, held: true, drag }
+    f.touch()
+    d.wants.push(.Do(folio.hand.number(f), .Menu { path, folder, x, y, shift: false }))
+}
+/// Where a row or a tile's cell is in the window.
+priv fn place(f: folio.front.Front, i: u64, w: folio.front.Which, row: i64) -> folio.scene.Box {
+    let c = f.column(i, w)
+    let g = f.halves[i].pane.grid
+    let y = c.box.y + (row / g.columns).to_f64() * g.high - c.scroll.at
+    if f.halves[i].pane.mode != .Grid { return folio.scene.box(c.box.x, y, c.box.w, g.high) }
+    let x = (row % g.columns).to_f64() * g.wide
+    folio.scene.box(c.box.x + (if f.is_mirrored() { c.box.w - x - g.wide } else { x }), y, g.wide, g.high)
+}
+
+/// The finger moves on.
+pub fn follow(mut f: folio.front.Front, d: folio.desk.Desk, words: folio.words.Words, x: f64, y: f64) needs { folio.sys.Sys } {
+    if f.lift.phase == .Lifted && !f.lift.drag.files.is_empty() && (x - f.lift.x0).abs() + (y - f.lift.y0).abs() > FAR {
+        f.pop.close()
+        f.lift.phase = .Dragged
+        // Nothing is pressed any more.
+        f.over = .Nothing
+        f.touch()
+    }
+    f.lift.drag.x = x
+    f.lift.drag.y = y
+    let _ = aim(mut f, d, words)
+}
+/// Looks what is under the finger, which may have moved, or what was drawn there. Answers whether it
+/// is something else than before.
+pub fn aim(mut f: folio.front.Front, d: folio.desk.Desk, words: folio.words.Words) -> bool needs { folio.sys.Sys } {
+    if f.lift.phase != .Dragged { return false }
+    let .Some(home) = d.trashes else { return false }
+    let l = std.mem.replace(mut f.lift, Lift.new())
+    let other = l.drag.look(f, d, words, home)
+    if other { l.says = words.say(says(f, d, words, l.drag)); l.drag.show(mut f) }
+    f.lift = l
+    other
+}
+/// What letting go would do.
+priv fn says(f: folio.front.Front, d: folio.desk.Desk, words: folio.words.Words, g: folio.drag.Drag) -> folio.words.Said {
+    if !g.takes { return folio.words.nothing() }
+    if g.place == .Pin { return folio.words.said("Pin") }
+    if folio.drag.is_trash(f, g.place) { return folio.words.said("Move to Trash") }
+    let name = match g.place {
+        .Side(n) => f.side.rows[n].name.clone(),
+        .Crumb(i, n) => d.crumbs(words, f.halves[i].pane.path())[n.to_u64()].name.clone(),
+        .List(i, .Here) => { let all = d.crumbs(words, f.halves[i].pane.path()); all[all.len() - 1].name.clone() },
+        _ => "",
+    }
+    folio.ops.drop_hint(g.action(), g.folder, name)
+}
+
+/// The finger left the screen. What is only lifted stays so while its menu shows.
+pub fn let_go(mut f: folio.front.Front, mut d: folio.desk.Desk) needs { folio.sys.Sys } {
+    f.lift.held = false
+    if f.lift.phase != .Dragged { return }
+    let g = f.lift.drag
+    if g.takes {
+        let files = g.files.clone()
+        let deed: folio.desk.Deed = if g.place == .Pin { .PinAll(files) } else if folio.drag.is_trash(f, g.place) { .Trash(files) } else { .Drop { files, folder: g.folder.clone() } }
+        d.wants.push(.Do(f.halves[folio.drag.half_at(f, g.place)].pane.id, deed))
+    }
+    put_back(mut f)
+}
 /// The gesture was taken over, or the menu closed.
-pub fn put_back(mut f: folio.front.Front) { if f.lift.phase != .Nothing { f.lift = Lift.new(); f.touch() } }
+pub fn put_back(mut f: folio.front.Front) {
+    if f.lift.phase == .Nothing { return }
+    f.lift = Lift.new()
+    folio.drag.Drag.new().show(mut f)
+    f.touch()
+}
+
 /// What goes on while the finger is still: lists scroll at their edges, folders spring open. Answers
 /// whether something moves.
-pub fn tick(mut f: folio.front.Front, mut d: folio.desk.Desk, seen: f64) -> bool needs { folio.sys.Sys } { let _ = (f.active, d.now, seen); false }
+pub fn tick(mut f: folio.front.Front, mut d: folio.desk.Desk, seen: f64) -> bool needs { folio.sys.Sys } {
+    if f.lift.phase == .Lifted { if f.pop.menu.is_some() { f.lift.asked = true } else if f.lift.asked || !f.lift.held { put_back(mut f) } }
+    if f.lift.phase != .Dragged { return false }
+    if f.lift.drag.tick(d.now) == .Opens {
+        let (at, folder) = (f.lift.drag.place, f.lift.drag.folder.clone())
+        folio.drag.spring(mut f, mut d, at, folder)
+        f.touch()
+    }
+    roll(mut f, seen)
+}
+
+/// How near the edge of a list it scrolls.
+priv const EDGE: f64 = 48.0
+/// Scrolls what is under the finger near its upper and lower edge, the faster the nearer. Answers
+/// whether it moved.
+priv fn roll(mut f: folio.front.Front, seen: f64) -> bool {
+    let (x, y, at) = (f.lift.drag.x, f.lift.drag.y, f.lift.drag.place)
+    let b = match at { .Item(i, w, _) | .List(i, w) => f.column(i, w).box, _ => sidebar(f) }
+    let deep = if !b.has(x, y) { 0.0 } else if y < b.y + EDGE { y - b.y - EDGE } else { std.num.max(y - b.bottom() + EDGE, 0.0) }
+    if deep == 0.0 { f.lift.rolled = 0.0; return false }
+    // So much in each frame of a screen that shows sixty in a second.
+    let past = if f.lift.rolled == 0.0 { 16.0 } else { std.num.clamp(seen - f.lift.rolled, 0.0, 100.0) }
+    f.lift.rolled = seen
+    let by = (if deep < 0.0 { 0.0 - 4.0 } else { 4.0 } + deep / 2.0) * past / 16.0
+    match at {
+        .Item(i, .Here, _) | .List(i, .Here) => shift(mut f.halves[i].pane.here.scroll, by),
+        .Item(i, .Inside, _) | .List(i, .Inside) => shift(mut f.halves[i].pane.inside.scroll, by),
+        .Item(i, .Trail(t), _) | .List(i, .Trail(t)) => shift(mut f.halves[i].pane.trail[t].scroll, by),
+        _ => shift(mut f.side.scroll, by),
+    }
+}
+/// The part of the sidebar that scrolls.
+priv fn sidebar(f: folio.front.Front) -> folio.scene.Box {
+    let a = f.scene.layers[folio.front.SIDE].box
+    let s = f.scene.scale
+    folio.scene.box(a.x0.to_f64() / s, a.y0.to_f64() / s, a.wide().to_f64() / s, a.high().to_f64() / s)
+}
+priv fn shift(mut s: folio.scroll.Scroll, by: f64) -> bool { let was = s.at; s.jump(was + by); s.at != was }
+
+// ---- how it looks
+
+/// The ring fills in so many steps.
+priv const STEPS: i64 = 40
+priv fn step(g: folio.drag.Drag, now: i64) -> i64 { if g.since == 0 { -1 } else { std.num.clamp((now - g.since) * STEPS / folio.drag.OPENS, 0, STEPS - 1) } }
+/// When the ring looks different next, or 0.
+pub fn due(l: Lift, now: i64) -> i64 {
+    if l.phase != .Dragged || l.drag.since == 0 { return 0 }
+    l.drag.since + (step(l.drag, now) + 1) * folio.drag.OPENS / STEPS
+}
+
+/// Draws what changed. While the finger moves, that is only where things are.
 pub fn draw(mut f: folio.front.Front, mut k: folio.kit.Kit, d: folio.desk.Desk, scale: f64) needs { folio.sys.Sys } {
-    let _ = (d.now, scale, k.touch)
-    for n in [folio.front.DIM, folio.front.HELD, folio.front.SAYS] { f.scene.layers[n].shown = false }
+    if f.lift.phase == .Nothing { for n in folio.front.DIM..=folio.front.RING { f.scene.layers[n].empty() }; return }
+    let l = std.mem.replace(mut f.lift, Lift.new())
+    let again = l.drawn != l.phase || l.epoch != f.epoch
+    l.drawn = l.phase
+    l.epoch = f.epoch
+    if again { l.shows = l.paint(mut f.scene.layers[folio.front.HELD], mut k, scale) }
+    if l.phase == .Lifted {
+        if again { dim(mut f.scene, folio.front.DIM) }
+        put(mut f.scene, folio.front.HELD, l.shows, l.frame.x, l.frame.y)
+    } else {
+        if again {
+            f.scene.layers[folio.front.DIM].empty()
+            let n = l.drag.files.len()
+            if n > 1 { l.counts = plate(mut f.scene.layers[folio.front.COUNT], mut k, k.words.integer(n.to_i64()), k.bold(12.0, k.theme.accent_ink), k.theme.accent, k.at(22.0), 10.0, f.wide) }
+        }
+        l.carry(mut f, mut k, again)
+        l.fill(mut f, mut k, d.now, again)
+    }
+    f.lift = l
+}
+priv fn dim(mut s: folio.scene.Scene, n: u64) {
+    s.layers[n].begin(s.scale)
+    s.layers[n].box = s.whole()
+    s.layers[n].fill(s.whole(), folio.theme.fade(0, 0.45))
+    s.layers[n].end()
+}
+/// Puts what a layer shows to a place in the window.
+priv fn put(mut s: folio.scene.Scene, n: u64, own: folio.scene.Area, x: f64, y: f64) {
+    let at = folio.scene.Spot { x: (x * s.scale + 0.5).floor().to_i32() - own.x0, y: (y * s.scale + 0.5).floor().to_i32() - own.y0 }
+    s.layers[n].at = at
+    s.layers[n].box = own.moved(at).and(s.whole())
+}
+
+/// Draws the file as it lay there, or once it is dragged, small enough to see where it goes: a tile as
+/// a whole, of a row its beginning. Answers what is to be seen of that.
+priv fn Lift.paint(l: Lift, mut to: folio.scene.Layer, mut k: folio.kit.Kit, scale: f64) -> folio.scene.Area needs { folio.sys.Sys } {
+    let b = l.frame
+    let row = b.w > ROW
+    let small: f64 = if l.phase == .Lifted || row { 1.0 } else { std.num.min(1.0, std.num.min(200.0 / b.w, 120.0 / b.h)) }
+    let wide = if l.phase == .Dragged && row { 240.0 } else { b.w }
+    let t = k.theme.clone()
+    to.begin(scale)
+    let line = 2 * to.hair()
+    to.scale = scale * small
+    let own = to.area(folio.scene.box(if k.words.mirrored { b.w - wide } else { 0.0 }, 0.0, wide, b.h))
+    to.round(mut k.ink.masks, own, k.corner(6.0) * scale, t.ground)
+    to.lift()
+    k.ink.scale = to.scale
+    k.loose = true
+    if l.grid is .Some(g) { folio.tiles.draw(mut to, mut k, l.file, l.look, g, b.w, 0, 1) } else { folio.rows.draw(mut to, mut k, l.file, l.look, b.w, 0, 1) }
+    k.loose = false
+    k.ink.scale = scale
+    to.round(mut k.ink.masks, own, k.corner(6.0) * scale, 0, line, t.accent)
+    to.end()
+    if l.phase == .Dragged { to.fade = 235 }
+    own
+}
+/// A few words on a ground of their own, framed with the accent.
+priv fn plate(mut to: folio.scene.Layer, mut k: folio.kit.Kit, text: str, st: folio.ink.Style, ground: u32, high: f64, room: f64, most: f64) -> folio.scene.Area needs { folio.sys.Sys } {
+    let b = folio.scene.box(0.0, 0.0, std.num.min(std.num.max(k.ink.width(text, st).ceil() + room, high), most), high)
+    to.begin(k.ink.scale)
+    let own = to.area(b)
+    to.round(mut k.ink.masks, own, k.corner(4.0) * to.scale, ground, to.hair(), k.theme.accent)
+    to.lift()
+    let _ = k.ink.label(mut to, b, text, st, .Center, true)
+    to.end()
+    own
+}
+
+/// Has the file by the finger, with how many come along and what letting go would do.
+priv fn Lift.carry(mut l: Lift, mut f: folio.front.Front, mut k: folio.kit.Kit, again: bool) needs { folio.sys.Sys } {
+    let s = f.scene.scale
+    let (w, h) = (l.shows.wide().to_f64() / s, l.shows.high().to_f64() / s)
+    let x = beside(l.drag.x, w, f.wide)
+    let y = std.num.max(l.drag.y - h - 28.0, 4.0)
+    put(mut f.scene, folio.front.HELD, l.shows, x, y)
+    if !l.counts.empty() {
+        f.scene.layers[folio.front.COUNT].fade = f.scene.layers[folio.front.HELD].fade
+        put(mut f.scene, folio.front.COUNT, l.counts, if k.words.mirrored { x - 8.0 } else { x + w + 8.0 - l.counts.wide().to_f64() / s }, y - 8.0)
+    }
+    if again || l.says != l.said {
+        l.said = l.says.clone()
+        if l.says.is_empty() { f.scene.layers[folio.front.SAYS].shown = false }
+        else { l.tells = plate(mut f.scene.layers[folio.front.SAYS], mut k, l.says, k.style(13.0, k.theme.bright), k.theme.ground, k.at(30.0), 24.0, f.wide - 8.0) }
+    }
+    if !l.says.is_empty() { put(mut f.scene, folio.front.SAYS, l.tells, beside(l.drag.x, l.tells.wide().to_f64() / s, f.wide), std.num.max(y - k.at(30.0) - 6.0, 4.0)) }
+}
+/// Where something this wide begins with its middle at the finger, but within the window.
+priv fn beside(x: f64, w: f64, wide: f64) -> f64 { std.num.max(std.num.min(x - w / 2.0, wide - w - 4.0), 4.0) }
+
+/// The place that would spring open.
+priv fn opening(f: folio.front.Front, p: folio.drag.Place) -> folio.scene.Box {
+    match p {
+        .Item(i, w, row) => place(f, i, w, row),
+        .Side(n) => f.box_of(.Side(folio.side.ROW, n.to_u32())),
+        .Crumb(i, n) => f.box_of(.Bar(i, folio.bar.CRUMB, n)),
+        .Up(i) => f.box_of(.Bar(i, folio.bar.UP, 0)),
+        .Back(i) => f.box_of(.Bar(i, folio.bar.BACK, 0)),
+        _ => f.box_of(.Bar(0, folio.bar.SIDEBAR, 0)),
+    }
+}
+/// A ring at the end of that place fills until it opens.
+priv fn Lift.fill(mut l: Lift, mut f: folio.front.Front, mut k: folio.kit.Kit, now: i64, again: bool) {
+    let part = step(l.drag, now)
+    if part < 0 { f.scene.layers[folio.front.RING].shown = false; l.part = part; return }
+    let b = opening(f, l.drag.place)
+    let own = folio.scene.box(std.num.max(std.num.min(b.right() - 34.0, f.wide - 30.0), 4.0), b.y + (b.h - 26.0) / 2.0, 26.0, 26.0)
+    if !again && l.part == part && l.ring == own { return }
+    l.part = part
+    l.ring = own
+    let t = k.theme.clone()
+    let to = std.mem.replace(mut f.scene.layers[folio.front.RING], folio.scene.Layer {})
+    to.begin(f.scene.scale)
+    let area = to.area(own)
+    to.box = area.and(f.scene.whole())
+    to.round(mut k.ink.masks, to.area(own.inset(3.0, 3.0)), 10.0 * to.scale, folio.theme.fade(t.ground, 0.85))
+    to.lift()
+    // From the top clockwise. A whole turn would end where it begins, and be nothing.
+    let turn = std.num.min((part + 1).to_f64() / STEPS.to_f64(), 0.999)
+    let a = turn * 6.283185307179586
+    let path = "M13 3A10 10 0 ${if turn > 0.5 { "1" } else { "0" }} 1 ${13.0 + a.sin() * 10.0} ${13.0 - a.cos() * 10.0}"
+    let n = k.ink.masks.shape(300 + part.to_u32(), path, 26.0, area.wide(), 3.0 * to.scale)
+    to.stamp(k.ink.masks.list[n.to_u64()], n, area.x0, area.y0, t.accent)
+    to.end()
+    f.scene.layers[folio.front.RING] = to
 }

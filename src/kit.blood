@@ -17,6 +17,9 @@ pub struct Kit {
     pub thumbs: Map<str, Thumb> = Map.new(),
     pub missing: Vec<Missing> = [],
     pub fresh: u64 = 0,
+    /// Any picture there is of a file will do, whatever its size, and none is asked for: for what is
+    /// drawn smaller for a moment.
+    pub loose: bool = false,
     /// Goes up whenever something is drawn without a picture that is to come.
     pub awaited: u64 = 0,
     priv turn: u64 = 0,
@@ -71,6 +74,7 @@ pub fn Kit.when(mut k: Kit, at: i64, now: i64) -> str needs { folio.sys.Sys } {
 /// The picture of a file, if there is one. If it was never asked for, it is now. `size` is that of
 /// the thumbnail everyone shares, `most` how many pixels of it are to be seen.
 pub fn Kit.thumb(mut k: Kit, path: str, mime: str, modified: i64, size: i32, most: i32, page: bool = false) -> Option<Thumb> {
+    if k.loose { return k.small(path, modified) }
     let key = "$most $modified $path"
     k.turn += 1
     if k.thumbs.lookup(key) is .Some(t) {

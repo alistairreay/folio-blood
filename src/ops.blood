@@ -649,8 +649,9 @@ pub fn drop_action(paths: Vec<str>, folder: str, mode: Mode) -> DropAction needs
     for p in paths { if drive.has(p) { moves = true } else { copies = true } }
     if moves && copies { .Both } else if moves { .Moves } else { .Copies }
 }
-pub fn drop_hint(action: DropAction, folder: str) -> folio.words.Said {
-    folio.words.said(match action { .Moves => "Move to %1", .Copies => "Copy to %1", .Both => "Move some and copy others to %1" }, [title(folio.text.clean(folder))])
+/// What is said about that, with the folder's own name or the one its place has.
+pub fn drop_hint(action: DropAction, folder: str, name: str = "") -> folio.words.Said {
+    folio.words.said(match action { .Moves => "Move to %1", .Copies => "Copy to %1", .Both => "Move some and copy others to %1" }, [if name.is_empty() { title(folio.text.clean(folder)) } else { name.clone() }])
 }
 
 // ---- the clipboard

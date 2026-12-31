@@ -5,7 +5,11 @@ namespace folio.drag
 /// What takes files: a folder in a list, the folder a list shows, one on the way to it, a row of the
 /// sidebar, and the box there that pins them.
 @derive(Copy, Eq)
-pub enum Place { Nowhere, Item(u64, folio.front.Which, i64), List(u64, folio.front.Which), Crumb(u64, u32), Side(u64), Pin }
+pub enum Place {
+    Nowhere, Item(u64, folio.front.Which, i64), List(u64, folio.front.Which), Crumb(u64, u32), Side(u64), Pin,
+    /// Only for a finger: the button that leads up, and the two that take nothing but open something.
+    Up(u64), Back(u64), Sidebar,
+}
 
 /// There is one pointer, so there is one of these for all windows.
 pub struct Drag {
@@ -31,6 +35,9 @@ pub struct Drag {
     // The keys that choose what a drop does, whichever window was told last.
     pub ctrl: bool = false,
     pub shift: bool = false,
+    /// A finger has them, in touch mode. It has no keys, nor another hand that opens things: more
+    /// places spring open, and `folio.lifted` says by the finger what the others show elsewhere.
+    pub finger: bool = false,
 }
 pub fn Drag.new() -> Drag { Drag {} }
 
@@ -43,16 +50,21 @@ pub fn Drag.action(d: Drag) -> folio.ops.DropAction { match d.mode() { .Copy => 
 // ---- where
 
 /// What takes files where a window has `over`.
-priv fn find(f: folio.front.Front, over: folio.front.Over, x: f64, y: f64) -> Place {
+priv fn find(f: folio.front.Front, over: folio.front.Over, x: f64, y: f64, finger: bool) -> Place {
     match over {
         // Nothing is chosen there while the pane has a question.
         .Side(_, _) if f.pop.is_open() => .Nowhere,
         .Side(folio.side.PIN_HERE, _) => .Pin,
         .Side(what, n) if what != 0 && what != folio.side.HOME => .Side(n.to_u64()),
+        .Bar(i, folio.bar.CRUMB, n) if finger => .Crumb(i, n),
+        .Bar(i, folio.bar.UP, _) if finger => .Up(i),
+        // It leads to a phone's places, which are in sight anywhere else.
+        .Bar(i, folio.bar.BACK, _) if finger && f.form == .Narrow => .Back(i),
+        .Bar(_, folio.bar.SIDEBAR, _) if finger => .Sidebar,
         // The last one is the folder that is shown.
         .Bar(i, folio.bar.CRUMB, n) if n + 1 < f.halves[i].bar.crumbs => .Crumb(i, n),
         .File(i, w, _, _) | .Empty(i, w) | .Slider(i, w) => in_list(f, i, w, x, y),
-        .Below(i) => find(f, f.beneath(i, x, y), x, y),
+        .Below(i) => find(f, f.beneath(i, x, y), x, y, finger),
         _ => .Nowhere,
     }
 }
@@ -70,35 +82,39 @@ pub fn folder_at(f: folio.front.Front, d: folio.desk.Desk, w: folio.words.Words,
         .List(i, w) => f.column(i, w).folder.path.clone(),
         .Crumb(i, n) => { let all = d.crumbs(w, f.halves[i].pane.path()); if n.to_u64() < all.len() { all[n.to_u64()].path.clone() } else { "" } },
         .Side(n) => f.side.rows[n].takes.clone(),
+        .Up(i) => folio.text.parent_of(f.halves[i].pane.path()),
         _ => "",
     }
 }
 /// The half whose pane does the work, and says what it would be.
-pub fn half_at(f: folio.front.Front, p: Place) -> u64 { match p { .Item(i, _, _) => i, .List(i, _) => i, .Crumb(i, _) => i, _ => f.active } }
+pub fn half_at(f: folio.front.Front, p: Place) -> u64 { match p { .Item(i, _, _) => i, .List(i, _) => i, .Crumb(i, _) => i, .Up(i) => i, _ => f.active } }
 pub fn is_trash(f: folio.front.Front, p: Place) -> bool { if p is .Side(n) { f.side.rows[n].trash } else { false } }
 
 /// Looks what the files are over now, at the place that was heard last: a list may have moved, or be
 /// another one. Answers whether that is something else than before.
 pub fn Drag.look(mut d: Drag, f: folio.front.Front, desk: folio.desk.Desk, w: folio.words.Words, home: folio.ops.Home) -> bool needs { folio.sys.Sys } {
     let over = f.under(d.x, d.y)
-    let place = find(f, over, d.x, d.y)
+    let place = find(f, over, d.x, d.y, d.finger)
     let folder = folder_at(f, desk, w, place)
     let aside = match over { .Side(_, _) => true, .Foot(_) => true, _ => false }
     if place == d.place && folder == d.folder && aside == d.aside { return false }
     // A folder that only moved goes on with what it had begun, and isn't opened again.
-    let same = d.takes && folder == d.folder && springs(place) && springs(d.place)
+    let same = d.takes && folder == d.folder && d.springs(place) && d.springs(d.place)
     if folder != d.folder || place == .Nowhere || d.place == .Nowhere || folder.is_empty() {
         d.takes = !d.files.is_empty() && (if folder.is_empty() { place == .Pin || is_trash(f, place) } else { folio.ops.can_drop(home, d.files, folder) })
         if d.takes && !folder.is_empty() { d.unkeyed = folio.ops.drop_action(d.files, folder, .Drop) }
     }
-    if !same { d.since = if d.takes && !folder.is_empty() && springs(place) { desk.now } else { 0 }; d.lit = true }
+    if !same { d.since = if d.takes && !folder.is_empty() && d.springs(place) || leads(place) { desk.now } else { 0 }; d.lit = true }
     d.place = place
     d.folder = folder
     d.aside = aside
     true
 }
-/// A folder on the way to the one shown is a place to drop something, not one to look into.
-priv fn springs(p: Place) -> bool { match p { .Item(_, _, _) => true, .Side(_) => true, _ => false } }
+/// A folder on the way to the one shown is a place to drop something, not one to look into: but for a
+/// finger, which has no other way there.
+priv fn Drag.springs(d: Drag, p: Place) -> bool { match p { .Item(_, _, _) | .Side(_) => true, .Crumb(_, _) | .Up(_) => d.finger, _ => false } }
+/// What opens something but takes no files.
+priv fn leads(p: Place) -> bool { match p { .Back(_) | .Sidebar => true, _ => false } }
 
 /// What the files' program is told would be done with them. One that lets them only be moved hears
 /// of that; when they are dropped and weren't moved, it hears that nothing was done.
@@ -110,7 +126,7 @@ pub fn told(moves: bool, allowed: u32) -> u32 {
 /// window it clears all that.
 pub fn Drag.show(d: Drag, mut f: folio.front.Front) {
     let at: Place = if d.takes && d.lit { d.place } else { .Nowhere }
-    let hint = if d.takes && !d.folder.is_empty() { folio.ops.drop_hint(d.action(), d.folder) } else { folio.words.nothing() }
+    let hint = if d.takes && !d.folder.is_empty() && !d.finger { folio.ops.drop_hint(d.action(), d.folder) } else { folio.words.nothing() }
     let half = half_at(f, d.place)
     for i in 0..f.halves.len() {
         f.halves[i].pane.here.drop = -1
@@ -142,7 +158,7 @@ pub fn Drag.show(d: Drag, mut f: folio.front.Front) {
 /// A folder's light goes out twice before it opens, to say that it is about to.
 priv const RESTS: i64 = 700
 priv const BLINK: i64 = 75
-priv const OPENS: i64 = RESTS + 4 * BLINK
+pub const OPENS: i64 = RESTS + 4 * BLINK
 priv fn is_lit(age: i64) -> bool { age < RESTS || age >= OPENS || (age - RESTS) / BLINK % 2 == 1 }
 
 @derive(Copy, Eq)
@@ -152,9 +168,20 @@ pub fn Drag.tick(mut d: Drag, now: i64) -> News {
     if d.since == 0 { return .Nothing }
     let age = now - d.since
     if age >= OPENS { d.since = 0; d.lit = true; return .Opens }
-    if is_lit(age) == d.lit { return .Nothing }
+    if d.finger || is_lit(age) == d.lit { return .Nothing }
     d.lit = !d.lit
     .Blinks
+}
+/// Opens what files were held over for long enough.
+pub fn spring(mut f: folio.front.Front, mut d: folio.desk.Desk, p: Place, folder: str) needs { folio.sys.Sys } {
+    match p {
+        .Item(i, _, _) => f.halves[i].pane.open(mut d, folder),
+        .Side(n) => { folio.hand.side_open(mut f, mut d, n); folio.drawer.chosen(mut f) },
+        .Crumb(i, _) => f.halves[i].pane.navigate(mut d, folder),
+        .Up(i) => f.halves[i].pane.up(mut d),
+        .Back(i) => folio.drawer.back(mut f, mut d, i),
+        _ => {},
+    }
 }
 /// When `tick` is due, or 0.
 pub fn Drag.due(d: Drag, now: i64) -> i64 {
