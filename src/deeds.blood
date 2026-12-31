@@ -580,7 +580,12 @@ fn App.written(mut a: App, ticket: u64) {
 fn App.landed(mut a: App, pane: u64, to: folio.mounter.Landing) needs { folio.sys.Sys } {
     let .Some((i, h)) = a.half_of(pane) else { return }
     a.wins[i].dirty = true
-    if to.select.is_empty() { a.go(pane, to.folder); return }
+    if to.select.is_empty() {
+        // Shown already, from before the connection broke perhaps: then it has to be read again.
+        if a.wins[i].front.halves[h].pane.path() == to.folder { a.wins[i].front.halves[h].pane.here.folder.reload(a.desk.now) }
+        a.go(pane, to.folder)
+        return
+    }
     a.wins[i].front.halves[h].pane.begin_at(to.folder)
     a.wins[i].front.halves[h].pane.show(mut a.desk, folio.text.join(to.folder, to.select))
 }

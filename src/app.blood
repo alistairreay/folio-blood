@@ -498,13 +498,27 @@ priv fn tend_column(mut c: folio.pane.Column, now: i64) -> i64 { c.folder.tick(n
 
 // Made, deleted, moved here or away, written and closed, attributes changed; itself gone.
 priv const CHANGES: u32 = 0xfcc
+/// Adds what a folder needs watched. One on another machine only begins once it was read: asked
+/// for a watch, a machine that stopped answering would hold up the window. And one that broke off
+/// is watched anew when it is back.
+priv fn App.heed(a: App, f: folio.folder.Folder, mut want: Vec<str>) {
+    for p in f.watched() {
+        if want.contains(p) { continue }
+        if a.desk.is_far(p) {
+            let known = false
+            for (_, q) in a.seen { if q == p { known = true; break } }
+            if f.loading && !known || !f.error.is_empty() { continue }
+        }
+        want.push(p.clone())
+    }
+}
 /// Watches the folders that are shown, and no others.
 pub fn App.watch(mut a: App) needs { folio.sys.Sys } {
     let want: Vec<str> = []
     for w in a.wins { for h in w.front.halves {
-        for p in h.pane.here.folder.watched() { if !want.contains(p) { want.push(p.clone()) } }
-        for p in h.pane.inside.folder.watched() { if !want.contains(p) { want.push(p.clone()) } }
-        for t in h.pane.trail { if t.box.w > 0.0 { for p in t.folder.watched() { if !want.contains(p) { want.push(p.clone()) } } } }
+        a.heed(h.pane.here.folder, mut want)
+        a.heed(h.pane.inside.folder, mut want)
+        for t in h.pane.trail { if t.box.w > 0.0 { a.heed(t.folder, mut want) } }
     } }
     if want.len() == a.seen.len() {
         let same = true

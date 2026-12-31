@@ -73,11 +73,15 @@ pub fn Desk.number(mut d: Desk) -> u64 { d.next += 1; d.next }
 /// The drive or machine whose files `path` belongs to, and its name.
 pub fn Desk.mount(d: Desk, path: str) -> Option<(str, str)> {
     for (root, name) in d.mounts { if path == root || path.starts_with("$root/") { return .Some((root.clone(), name.clone())) } }
-    if d.machines.is_empty() || !path.starts_with("${d.machines}/") { return .None }
+    if !d.is_far(path) { return .None }
     let folder = path[d.machines.len() + 1..].clone()
     folder = folio.text.before(folder, "/")
     .Some(("${d.machines}/$folder", folio.mounter.label(folder)))
 }
+
+/// Whether a path is on another machine. When that one stops answering, whoever looks there waits
+/// for minutes, so the thread that draws leaves it to others where it can.
+pub fn Desk.is_far(d: Desk, path: str) -> bool { !d.machines.is_empty() && path.starts_with("${d.machines}/") }
 
 pub struct Crumb { pub name: str, pub path: str }
 
@@ -149,6 +153,7 @@ test "a path begins at the place people know" {
     // A machine goes by what a plugin calls it, or else by its own name.
     d.machines = "/run/user/1000/gvfs"
     d.mounts.push(("/run/user/1000/gvfs/sftp:host=studio", "Studio"))
+    assert d.is_far("/run/user/1000/gvfs/sftp:host=nas") && !d.is_far("/run/user/1000/gvfs") && !d.is_far("/run/user/1000/gvfs2/x")
     let c = d.crumbs(w, "/run/user/1000/gvfs/sftp:host=nas,user=me/srv")
     assert c.len() == 2 && c[0].name == "nas" && c[0].path == "/run/user/1000/gvfs/sftp:host=nas,user=me" && c[1].name == "srv"
     assert d.title(w, "/run/user/1000/gvfs/sftp:host=studio") == "Studio" && d.title(w, "/run/user/1000/gvfs/sftp:host=nas") == "nas" && d.mount("/run/user/1000/gvfs").is_none()
