@@ -325,7 +325,7 @@ fn App.choose(mut a: App, i: u64, pane: u64, move c: folio.popup.Choice) needs {
         .FoldersFirst => {
             let on = !a.desk.settings.folders_first()
             a.desk.settings.set("General", "foldersFirst", if on { "true" } else { "false" })
-            for w in 0..a.wins.len() { for n in 0..a.wins[w].front.halves.len() { a.wins[w].front.halves[n].pane.resort(mut a.desk) }; a.wins[w].dirty = true }
+            a.same_order()
         },
         .Filter(n) => a.wins[i].front.filter = n,
         .System(n) => if n < a.drives.kinds.len() { let most = a.drives.kinds[n].most; a.wins[i].front.pop.set_system(n, most) },
