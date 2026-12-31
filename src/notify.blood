@@ -1,0 +1,159 @@
+/// What Folio says on the desktop, and what other programs ask it to show. Both over the session's
+/// bus, which the main loop has.
+namespace folio.notify
+
+pub struct Note { pub summary: folio.words.Said, pub body: folio.words.Said, pub urgent: bool = false }
+
+priv const DESKTOP: str = "org.freedesktop.Notifications"
+priv const AT: str = "/org/freedesktop/Notifications"
+
+/// One that is ready to be sent; `owner` is whoever hears of a click on it.
+struct Ready { name: str, summary: str, body: str, show: str, urgent: bool, owner: u64 }
+
+/// The notifications of this program.
+pub struct Desktop {
+    /// The call that asks what the desktop can show; 0 before that.
+    priv asked: u32 = 0,
+    /// Whether it takes a body for HTML, once it said so.
+    priv markup: Option<bool> = .None,
+    /// Those that wait for that answer.
+    priv ready: Vec<Ready> = [],
+    /// Those that were sent: by the number of the call, then by the number the desktop gave them.
+    priv sent: Vec<(u32, u64)> = [],
+    priv shown: Vec<(u32, u64)> = [],
+}
+
+/// Shows a notification. Not to be called while a window of ours has the focus: that says it already.
+pub fn Desktop.send(mut s: Desktop, mut bus: folio.bus.Bus, note: Note, owner: u64, w: folio.words.Words) {
+    s.ready.push(Ready { name: w.tr("Files"), summary: w.say(note.summary), body: w.say(note.body), show: w.tr("Show"), urgent: note.urgent, owner })
+    // Asked when the first one is sent, minutes into a burn rather than at the start.
+    if s.asked == 0 {
+        bus.listen("path='$AT',interface='$DESKTOP'")
+        s.asked = bus.call(DESKTOP, AT, DESKTOP, "GetCapabilities", "", folio.bus.Body.new())
+    }
+    s.go(mut bus)
+}
+
+priv fn Desktop.go(mut s: Desktop, mut bus: folio.bus.Bus) {
+    let .Some(markup) = s.markup else { return }
+    for r in std.mem.replace(mut s.ready, []) {
+        let o = folio.bus.Body.new()
+        o.text(r.name)
+        o.number(0)
+        o.text("folio")
+        o.text(r.summary)
+        o.text(if markup { html(r.body) } else { r.body.clone() })
+        // "default" is a click on the notification itself.
+        o.texts(["default", r.show.clone()])
+        let hints = o.open(8)
+        o.align(8); o.text("desktop-entry"); o.variant("s"); o.text("folio")
+        o.align(8); o.text("urgency"); o.variant("y"); o.byte(if r.urgent { 2 } else { 1 })
+        o.close(hints)
+        o.int(if r.urgent { 0 } else { -1 })
+        s.sent.push((bus.call(DESKTOP, AT, DESKTOP, "Notify", "susssasa{sv}i", o), r.owner))
+    }
+}
+
+/// So that a name such as "Tom & Jerry <USB>" is shown as it is.
+priv fn html(s: str) -> str {
+    let out = s.clone()
+    for (c, name) in [("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("\"", "&quot;")] { out = std.text.replace(out, c, name) }
+    out
+}
+
+/// Takes a message from the bus; answers who sent the notification that was just clicked.
+pub fn Desktop.receive(mut s: Desktop, mut bus: folio.bus.Bus, m: folio.bus.Message) -> Option<u64> {
+    let at: u64 = 0
+    let d = m.body.view_of()
+    if m.reply_to != 0 && m.reply_to == s.asked {
+        let markup = false
+        if m.signature == "as" { let end = folio.bus.items(d, mut at, 4); while at < end { if folio.bus.text(d, mut at) == "body-markup" { markup = true } } }
+        s.markup = .Some(markup)
+        s.go(mut bus)
+        return .None
+    }
+    if m.reply_to != 0 {
+        let .Some(owner) = take(mut s.sent, m.reply_to) else { return .None }
+        if m.signature == "u" { s.shown.push((folio.bus.number(d, mut at), owner)) }
+        return .None
+    }
+    if m.kind != folio.bus.SIGNAL || m.interface != DESKTOP || !m.signature.starts_with("u") { return .None }
+    let owner = take(mut s.shown, folio.bus.number(d, mut at))
+    if m.member == "ActionInvoked" && m.signature == "us" && folio.bus.text(d, mut at) == "default" { owner } else { .None }
+}
+
+priv fn take(mut list: Vec<(u32, u64)>, id: u32) -> Option<u64> {
+    for i in 0..list.len() { if list[i].0 == id { return .Some((list.try_remove(i) ?? (0, 0)).1) } }
+    .None
+}
+
+// ---- what others ask for
+
+/// The name to own on the bus to be the desktop's file manager, and where it is reached.
+pub const MANAGER: str = "org.freedesktop.FileManager1"
+pub const MANAGER_AT: str = "/org/freedesktop/FileManager1"
+
+/// A folder to open in a new window, and what to select in it. When it can't be opened, that window
+/// shows home and says why.
+@derive(Eq)
+pub struct Show { pub folder: str, pub select: str = "" }
+
+/// Answers a call to the file manager. Folio shows one place at a time: the first that is on this
+/// machine. There is no window for properties; the preview shows the same.
+pub fn serve(mut bus: folio.bus.Bus, m: folio.bus.Message) -> Option<Show> {
+    let items = m.member == "ShowItems" || m.member == "ShowItemProperties"
+    if m.interface != MANAGER && !m.interface.is_empty() || !items && m.member != "ShowFolders" { bus.refuse(m); return .None }
+    if m.signature != "ass" { bus.fail(m, "org.freedesktop.DBus.Error.InvalidArgs", "Expected addresses and a startup id"); return .None }
+    bus.answer(m, "", folio.bus.Body.new())
+    let at: u64 = 0
+    let end = folio.bus.items(m.body.view_of(), mut at, 4)
+    while at < end {
+        let path = folio.text.path_of(folio.bus.text(m.body.view_of(), mut at))
+        if path.is_empty() { continue }
+        let path = folio.text.clean(path)
+        return .Some(if items && path != "/" { Show { folder: folio.text.parent_of(path), select: folio.text.name_of(path) } } else { Show { folder: path } })
+    }
+    .None
+}
+
+test "a click reaches who sent the notification, once" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let bus = folio.bus.Bus.none()
+        let s = Desktop {}
+        let w = folio.words.Words.english()
+        for owner in 1u64..4u64 { s.send(mut bus, Note { summary: folio.words.said("Burned %1", ["a"]), body: folio.words.verbatim("Tom & Jerry <USB> &amp;") }, owner, w) }
+        assert s.ready.len() == 3 && s.sent.is_empty()
+        let can = folio.bus.Body.new()
+        can.texts(["actions", "body-markup"])
+        assert s.receive(mut bus, answer(s.asked, "as", can)).is_none() && s.markup == .Some(true) && s.sent.len() == 3
+        for i in 0u32..3u32 { let id = folio.bus.Body.new(); id.number(i + 11); assert s.receive(mut bus, answer(s.sent[0].0, "u", id)).is_none() }
+        assert s.sent.is_empty() && s.shown == [(11, 1), (12, 2), (13, 3)]
+        assert s.receive(mut bus, signal("NotificationClosed", 13, .None)).is_none()
+        assert s.receive(mut bus, signal("ActionInvoked", 13, .Some("default"))).is_none()
+        assert s.receive(mut bus, signal("ActionInvoked", 12, .Some("other"))).is_none()
+        assert s.receive(mut bus, signal("ActionInvoked", 11, .Some("default"))) == .Some(1)
+        assert s.receive(mut bus, signal("ActionInvoked", 11, .Some("default"))).is_none() && s.shown.is_empty()
+        assert html("Tom & Jerry <USB> &amp;") == "Tom &amp; Jerry &lt;USB&gt; &amp;amp;"
+    }
+}
+priv fn answer(to: u32, signature: str, o: folio.bus.Body) -> folio.bus.Message { folio.bus.Message { kind: folio.bus.ANSWER, flags: 0, serial: 1, reply_to: to, signature: signature.clone(), body: o.bytes() } }
+priv fn signal(member: str, id: u32, action: Option<str>) -> folio.bus.Message {
+    let o = folio.bus.Body.new()
+    o.number(id)
+    if action is .Some(a) { o.text(a) } else { o.number(2) }
+    folio.bus.Message { kind: folio.bus.SIGNAL, flags: 0, serial: 1, interface: DESKTOP, member: member.clone(), signature: if action.is_some() { "us" } else { "uu" }, body: o.bytes() }
+}
+
+test "others have folders and files shown" {
+    let bus = folio.bus.Bus.none()
+    for (member, list, folder, select) in [
+        ("ShowItems", ["https://example.com/file.txt", ""], "", ""), ("ShowItems", ["", "file:///tmp/a%20b/"], "/tmp", "a b"), ("ShowItemProperties", ["file:///tmp/x///", "file:///y"], "/tmp", "x"),
+        ("ShowItems", ["file:///", ""], "/", ""), ("ShowFolders", ["file:///tmp/x/", ""], "/tmp/x", ""), ("ShowNothing", ["file:///tmp/x/", ""], "", ""),
+    ] {
+        let o = folio.bus.Body.new()
+        o.texts(list)
+        o.text("")
+        let m = folio.bus.Message { kind: folio.bus.CALL, flags: 0, serial: 1, interface: MANAGER, member: member.clone(), signature: "ass", body: o.bytes() }
+        assert (serve(mut bus, m) ?? Show { folder: "" }) == Show { folder: folder.clone(), select: select.clone() }
+    }
+}

@@ -160,6 +160,11 @@ pub shareable extern service Sys {
     @indirect priv fn new_library_c(fp: u64, @ptr mut out: [u64]) -> i32
     @indirect priv fn new_face_c(fp: u64, lib: std.ffi.CSize, @ptr path: [u8], index: std.ffi.CLong, @ptr mut out: [u64]) -> i32
     @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize, f: std.ffi.CSize, g: std.ffi.CSize) -> std.ffi.CSize
+    priv fn read_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "read"
+    priv fn write_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "write"
+    priv fn fadvise_c(fd: i32, from: i64, n: i64, advice: i32) -> i32 = "posix_fadvise64"
+    priv fn chdir_c(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
+    priv fn strerror_c(code: i32) -> std.ffi.CSize = "strerror"
 }
 
 /// C's `size_t`, and any pointer.
@@ -509,6 +514,25 @@ pub fn attribute(path: str, name: str) -> Option<std.bytes.Bytes> needs { Sys } 
     .Some(b)
 }
 pub fn set_attribute(path: str, name: str, v: [u8]) -> i64 needs { Sys } { Sys.setxattr_c("$path\0", "$name\0", v, size(v.len()), 0).to_i64() catch { std.os.Errno { code } => bad(code) } }
+
+/// Reads into pages, and writes from them: past the system's own copy, memory has to be aligned.
+pub fn Sys.read_page(fd: i32, at: u64, n: u64) -> i64 needs { Sys } { Sys.read_page_c(fd, size(at), size(n)).to_i64() catch { std.os.Errno { code } => bad(code) } }
+pub fn Sys.write_page(fd: i32, at: u64, n: u64) -> i64 needs { Sys } { Sys.write_page_c(fd, size(at), size(n)).to_i64() catch { std.os.Errno { code } => bad(code) } }
+/// Writes go to the device itself, not to the system's memory first. False when it can't.
+pub fn set_direct(fd: i32, on: bool) -> bool needs { Sys } {
+    // Where O_DIRECTORY has this bit, O_DIRECT has the other.
+    let bit: i32 = if o_directory() == 0o200000 { 0o40000 } else { 0o200000 }
+    let flags = Sys.fcntl_c(fd, 3, 0) catch { std.os.Errno { .. } => return false }
+    (Sys.fcntl_c(fd, 4, if on { flags | bit } else { flags & ~bit }) catch { std.os.Errno { .. } => -1i32 }) == 0
+}
+/// How a file is going to be read: 2 is from front to back, 4 lets go of what was read.
+pub fn advise(fd: i32, from: i64, n: i64, advice: i32) needs { Sys } { let _ = Sys.fadvise_c(fd, from, n, advice) }
+/// The directory this program is in, which keeps its drive busy.
+pub fn here() -> str needs { Sys } { read_link("/proc/self/cwd") }
+pub fn go(path: str) needs { Sys } { let _ = Sys.chdir_c("$path\0") catch { std.os.Errno { .. } => 0i32 } }
+
+/// What the C library calls an errno, which may be negative.
+pub fn reason(code: i64) -> str needs { Sys } { text_at(Sys.strerror_c((if code < 0 { 0 - code } else { code }).to_i32()).to_u64()) }
 
 // ---- memory
 

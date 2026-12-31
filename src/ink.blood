@@ -684,6 +684,23 @@ pub fn Ink.text(mut c: Ink, mut l: folio.scene.Layer, x: f64, y: f64, s: str, st
     pen / c.scale
 }
 
+/// A line that begins at `x`, of which only the characters show that fit into a box.
+pub fn Ink.clipped(mut c: Ink, mut l: folio.scene.Layer, b: folio.scene.Box, x: f64, y: f64, s: str, st: Style) -> f64 needs { folio.sys.Sys } {
+    let from = l.stamps.len()
+    let end = c.text(mut l, x, y, s, st, c.way(s, st.bold))
+    let a = l.area(b)
+    let keep = from
+    for i in from..l.stamps.len() {
+        let g = l.stamps[i]
+        if g.x < a.x0 - 1 || g.x + c.masks.list[g.mask.to_u64()].w > a.x1 + 1 { continue }
+        l.stamps[keep] = g
+        keep += 1
+    }
+    l.stamps.truncate(keep)
+    l.settle()
+    end
+}
+
 /// A text cut to a width, with an ellipsis at the end or in the middle.
 pub fn Ink.fit(mut c: Ink, s: str, st: Style, w: f64, middle: bool = false) -> str needs { folio.sys.Sys } {
     if c.width(s, st) <= w + 0.01 { return s.clone() }

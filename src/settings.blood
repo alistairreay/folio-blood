@@ -9,6 +9,7 @@ pub struct Settings {
 }
 fn zero() -> (i64, u64) { (-1, 0) }
 
+pub fn none() -> Settings { Settings {} }
 pub fn Settings.new(home: str) -> Settings needs { std.sys.Env } {
     let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
     Settings { path: "$config/folio/folio.conf" }

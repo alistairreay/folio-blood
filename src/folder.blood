@@ -20,6 +20,8 @@ pub enum News {
 
 pub struct Folder {
     pub path: str = "",
+    /// Which path is the home trash. It shows every drive's.
+    pub trash: str = "",
     pub hidden: bool = false,
     pub sort: folio.listing.Sort = .Name,
     pub folders_first: bool = false,
@@ -65,6 +67,7 @@ priv const KEPT: u64 = 64
 /// In bytes of names. A few enormous folders don't push the memory up for good.
 priv const KEPT_BYTES: u64 = 2097152
 
+pub fn empty_cache() -> Cache { Cache {} }
 pub fn Cache.get(c: Cache, key: str) -> Option<folio.listing.Listing> {
     for (k, l) in c.kept { if k == key { return .Some(l.clone()) } }
     .None
@@ -79,7 +82,6 @@ pub fn Cache.put(mut c: Cache, key: str, l: folio.listing.Listing) {
 }
 pub fn Cache.drop(mut c: Cache, key: str) { c.kept.retain({ k => k.0 != key }) }
 
-pub const TRASH: str = "trash:"
 pub const RECENT: str = "recent:"
 pub fn is_plugin_view(path: str) -> bool { path.starts_with("plugin:") && !path.contains("/") }
 /// Recents and plugins' views: lists of their own, not folders.
@@ -147,6 +149,14 @@ priv fn Folder.want(f: Folder, folder: str) -> folio.listing.Want {
     folio.listing.Want { folder: folder.clone(), hidden: f.hidden, sort: f.sort, folders_first: f.folders_first, language: f.language.clone(), filter: f.filter.clone() }
 }
 priv fn Folder.ask(mut f: Folder, move ask: folio.jobs.Ask) -> u64 { f.tag += 1; f.wanted.push(.Ask(f.tag, ask)); f.tag }
+/// The jobs a folder still waits for.
+pub fn Folder.waiting(f: Folder) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in f.parts { if p.tag != 0 { out.push(p.tag) } }
+    if f.reading != 0 && !out.contains(f.reading) { out.push(f.reading) }
+    if f.counting != 0 { out.push(f.counting) }
+    out
+}
 priv fn Folder.stop(mut f: Folder, tag: u64) { if tag != 0 { f.wanted.push(.Stop(tag)) } }
 
 /// Goes to a folder, already in its order. An empty path is a column with nothing to show yet.
@@ -209,7 +219,7 @@ pub fn Folder.reload(mut f: Folder, now: i64) {
     f.loading = true
     f.version += 1
     let want = f.want(f.path)
-    if !f.query.is_empty() && !is_view(f.path) && f.path != TRASH {
+    if !f.query.is_empty() && !is_view(f.path) && f.path != f.trash {
         want.query = f.query.clone()
         // A new search fills in as it finds things. The same one again, because the folder changed,
         // leaves up what it had.
@@ -234,7 +244,7 @@ pub fn Folder.reload(mut f: Folder, now: i64) {
 pub fn Folder.changed(mut f: Folder, now: i64) { if f.due == 0 { f.due = now + 250 } }
 /// What to watch: the folder and those opened in place.
 pub fn Folder.watched(f: Folder) -> Vec<str> {
-    if f.path.is_empty() || is_view(f.path) || f.path == TRASH { return [] }
+    if f.path.is_empty() || is_view(f.path) || f.path == f.trash { return [] }
     let out: Vec<str> = [f.path.clone()]
     for i in 1..f.parts.len() { out.push(f.parts[i].path.clone()) }
     out
@@ -426,7 +436,7 @@ pub fn Folder.count_folders(mut f: Folder, all: bool) {
 
 // ---- folders opened in place
 
-pub fn Folder.expandable(f: Folder) -> bool { !f.path.is_empty() && !is_view(f.path) && f.path != TRASH && f.query.is_empty() && f.narrow.is_empty() }
+pub fn Folder.expandable(f: Folder) -> bool { !f.path.is_empty() && !is_view(f.path) && f.path != f.trash && f.query.is_empty() && f.narrow.is_empty() }
 pub fn Folder.is_open(f: Folder, i: u64) -> bool {
     if f.parts.len() == 1 || !f.is_dir(i) { return false }
     let path = f.path_of(i)
@@ -472,7 +482,7 @@ priv fn Folder.opened(mut f: Folder, tag: u64, move l: folio.listing.Listing) {
     f.parts[k].tag = 0
     if !l.error.is_empty() {
         let path = f.parts[k].path.clone()
-        f.news.push(.Closed(folio.words.Said { key: "%1: %2", args: [folio.text.name_of(path)], inner: l.error.key.clone() }))
+        f.news.push(.Closed(folio.words.Said { key: "%1: %2", args: [folio.text.name_of(path)], parts: [l.error.clone()] }))
         f.shut(path)
         return
     }

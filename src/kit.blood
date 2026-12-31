@@ -7,7 +7,15 @@ pub struct Kit {
     pub words: folio.words.Words = folio.words.Words.english(),
     /// The home directory, which paths are shortened by.
     pub home: str = "/",
+    /// Pictures of files that are there or on their way, and those to be made.
+    pub thumbs: Map<str, Thumb> = Map.new(),
+    pub missing: Vec<Missing> = [],
+    priv hours: Map<i64, folio.sys.Tm> = Map.new(),
 }
+/// `picture` is its number and one more, or 0 when there is none to be had, or not yet.
+@derive(Copy)
+pub struct Thumb { pub picture: u32 = 0, pub w: i32 = 0, pub h: i32 = 0 }
+pub struct Missing { pub key: str, pub path: str, pub mime: str, pub modified: i64, pub size: i32, pub page: bool }
 pub fn Kit.new() -> Kit { Kit {} }
 
 /// A length that goes with the size of text.
@@ -21,6 +29,53 @@ pub fn Kit.bold(k: Kit, size: f64, color: u32) -> folio.ink.Style { folio.ink.St
 @inline
 pub fn Kit.corner(k: Kit, most: f64) -> f64 { std.num.min(most, k.theme.radius) }
 pub fn Kit.tr(k: Kit, key: str) -> str { k.words.tr(key) }
+/// The time of day at `at` seconds. Asking the C library for each of a thousand files would show.
+pub fn Kit.time(mut k: Kit, at: i64) -> folio.sys.Tm needs { folio.sys.Sys } {
+    let quarter = at.div_floor(900)
+    let known = k.hours.lookup(quarter)
+    let t = match known {
+        .Some(t) => t,
+        .None => {
+            if k.hours.len() > 2000 { k.hours = Map.new() }
+            let t = folio.sys.local_time(quarter * 900)
+            let _ = k.hours.insert(quarter, t)
+            t
+        },
+    }
+    let left = (at - quarter * 900).to_i32()
+    t.min += left / 60
+    t.sec = left % 60
+    t
+}
+/// When a file changed, as short as it can be said. `at` and `now` are in milliseconds.
+pub fn Kit.when(mut k: Kit, at: i64, now: i64) -> str needs { folio.sys.Sys } {
+    if at == 0 { return "" }
+    let t = k.time(at.div_floor(1000))
+    let today = k.time(now.div_floor(1000))
+    k.words.when(t, today)
+}
+
+/// The picture of a file, if there is one. If it was never asked for, it is now.
+pub fn Kit.thumb(mut k: Kit, path: str, mime: str, modified: i64, size: i32, page: bool = false) -> Option<Thumb> {
+    let key = "$size $modified $path"
+    if k.thumbs.lookup(key) is .Some(t) { return if t.picture != 0 { .Some(t) } else { .None } }
+    k.missing.push(Missing { key: key.clone(), path: path.clone(), mime: mime.clone(), modified, size, page })
+    let _ = k.thumbs.insert(key, Thumb {})
+    .None
+}
+
+/// Where something goes in a window that is read from the right.
+@inline
+pub fn Kit.side(k: Kit, b: folio.scene.Box, within: folio.scene.Box) -> folio.scene.Box {
+    if k.words.mirrored { folio.scene.box(within.x + within.w - (b.x - within.x) - b.w, b.y, b.w, b.h) } else { b }
+}
+@inline
+pub fn Kit.near(k: Kit) -> folio.ink.Align { if k.words.mirrored { .Right } else { .Left } }
+@inline
+pub fn Kit.far(k: Kit) -> folio.ink.Align { if k.words.mirrored { .Left } else { .Right } }
+/// The arrow that points on, and the one that points back.
+pub fn Kit.onward(k: Kit) -> folio.icon.Icon { if k.words.mirrored { .Back } else { .Forward } }
+pub fn Kit.backward(k: Kit) -> folio.icon.Icon { if k.words.mirrored { .Forward } else { .Back } }
 
 /// An icon in the middle of a box, `size` interface pixels large.
 pub fn Kit.icon(mut k: Kit, mut l: folio.scene.Layer, icon: folio.icon.Icon, b: folio.scene.Box, size: f64, color: u32, line: f64 = 1.6, quarters: i32 = 0) {

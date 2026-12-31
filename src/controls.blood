@@ -1,0 +1,53 @@
+/// Buttons, fields and the like, as they look everywhere in Folio.
+namespace folio.controls
+
+/// How a control stands: under the pointer, on, or not to be used.
+@derive(Copy)
+pub struct State { pub hover: bool = false, pub on: bool = false, pub off: bool = false, pub quiet: bool = false, pub keyed: bool = false }
+
+pub fn icon_button(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, icon: folio.icon.Icon, size: f64, s: State) {
+    let t = k.theme.clone()
+    let ground = if s.on { folio.theme.over(t.ground, t.accent, 0.16) } else if s.hover && !s.off { folio.theme.over(t.ground, t.ink, 0.08) } else { 0 }
+    if ground != 0 { l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * l.scale, ground) }
+    let color = if s.off { folio.theme.over(t.ground, t.ink, 0.35) } else if s.on { t.bright } else if s.quiet && !s.hover { folio.theme.over(t.ground, t.second, 0.6) } else { t.ink }
+    k.icon(mut l, icon, b, k.at(size), color)
+}
+
+@derive(Copy, Eq)
+pub enum Tone { Plain, Primary, Erases }
+pub fn button_width(mut k: folio.kit.Kit, text: str, tone: Tone) -> f64 needs { folio.sys.Sys } {
+    let st = if tone == .Plain { k.style(13.0, 0) } else { k.bold(13.0, 0) }
+    std.num.max(88.0, k.ink.width(text, st).ceil() + 32.0)
+}
+pub fn button(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, text: str, tone: Tone, s: State) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let fill = if tone == .Erases { t.red } else { t.accent }
+    let r = k.corner(4.0)
+    if s.keyed { l.round(mut k.ink.masks, l.area(b.inset(-3.0, -3.0)), (if r > 0.0 { r + 3.0 } else { 0.0 }) * l.scale, t.ground, 2 * l.hair(), fill); l.lift() }
+    let ground = if tone != .Plain { if s.hover { folio.theme.mix(fill, 0xffffffff, 0.08) } else { fill } } else { folio.theme.over(t.ground, t.ink, if s.hover { 0.10 } else { 0.05 }) }
+    l.round(mut k.ink.masks, l.area(b), r * l.scale, ground)
+    let st = if tone == .Erases { k.bold(13.0, t.ground) } else if tone == .Primary { k.bold(13.0, t.accent_ink) } else { k.style(13.0, t.ink) }
+    let _ = k.ink.label(mut l, b.inset(8.0, 0.0), text, st, .Center)
+}
+
+/// The box of a text field. What is in it is drawn with `folio.field`.
+pub fn field_box(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, on: bool) {
+    let t = k.theme.clone()
+    l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * l.scale, t.dark, l.hair(), if on { t.accent } else { folio.theme.over(t.ground, t.ink, 0.18) })
+    l.lift()
+}
+
+/// A ring with a gap that turns once in 900 ms, in 24 steps, so that there are few masks to keep.
+pub fn spinner(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, color: u32, now: i64) {
+    let size = std.num.max(l.px(k.at(14.0)), 1)
+    let step = (now.rem_floor(900) * 24 / 900).to_u32()
+    let a = step.to_f64() * 6.283185307179586 / 24.0
+    // From the angle clockwise for three quarters, on a grid of 24.
+    let (x, y) = (a.cos() * 10.3, a.sin() * 10.3)
+    let path = "M${12.0 + x} ${12.0 + y}A10.3 10.3 0 1 1 ${12.0 + y} ${12.0 - x}"
+    let n = k.ink.masks.icon(1000 + step, path, size, 1.6 * size.to_f64() / 14.0, true, 0)
+    let m = k.ink.masks.list[n.to_u64()]
+    l.stamp(m, n, l.px(b.x + b.w / 2.0) - size / 2, l.px(b.y + b.h / 2.0) - size / 2, color)
+}
+/// How long until it looks different.
+pub fn spinner_step(now: i64) -> i64 { 38 - now.rem_floor(900) % 38 }

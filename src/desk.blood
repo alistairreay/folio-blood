@@ -1,0 +1,140 @@
+/// What all windows share besides what they draw with.
+namespace folio.desk
+
+/// What a pane or a dialog can't do by itself. The main loop does it. The numbers are those of the
+/// pane that asked, or for folders the column's.
+pub enum Want {
+    /// Something for a folder's worker.
+    Work(u64, folio.folder.Wish),
+    /// A file in the program for its type.
+    Open(u64, str),
+    /// Another window that shows a folder.
+    Window(str),
+    /// What is said about files, or done with them.
+    Do(u64, Deed),
+    /// A text field's part of the clipboard.
+    CopyText(str),
+    PasteText,
+}
+pub enum Deed {
+    Copy(Vec<str>), Cut(Vec<str>), Paste(str), CopyPaths(Vec<str>),
+    Trash(Vec<str>), Delete(Vec<str>), Restore(Vec<str>), EmptyTrash,
+    Undo, Redo, Cancel, ClearQueue, Dequeue(u64), Duplicate(str),
+    Compress(Vec<str>), Extract(Vec<str>), Executable(Vec<str>, bool), Terminal(str),
+    /// Shows a file large, or stops that; and shows the one the cursor is on now.
+    Preview(str), Follow(str),
+    /// Connects to another machine.
+    Mount(str, str),
+    Pin(str), Unpin(str), Hide(str), ShowInHome(str), MovePin(str, str),
+    /// The drive in a row of the sidebar: mount it and go there, or let go of it.
+    MountDrive { volume: str, identity: str, key: str }, Release { path: str, identity: str },
+    Forget { plugin: str, id: str },
+    ClearRecents, Refresh,
+    // What asks first.
+    AskRename(str), AskFolder(str), AskDelete(Vec<str>), AskEmpty,
+    /// The menu for a file, or without one for the folder; and where it opens.
+    Menu { path: str, folder: str, x: f64, y: f64, shift: bool },
+    /// The menu for a row of the sidebar, by its number.
+    SideMenu { row: u64, x: f64, y: f64, shift: bool },
+    SortMenu { x: f64, y: f64 }, FilterMenu { x: f64, y: f64 },
+    Help, Split, Unsplit,
+}
+
+pub struct Desk {
+    pub home: str = "/",
+    /// Where the home trash keeps its files. A folder like any other, but shown as "Trash".
+    pub trash: str = "",
+    pub settings: folio.settings.Settings = folio.settings.none(),
+    pub cache: folio.folder.Cache = folio.folder.empty_cache(),
+    pub language: str = "en",
+    /// On the clock that only moves forward, and since 1970, in milliseconds.
+    pub now: i64 = 0,
+    pub today: i64 = 0,
+    pub wants: Vec<Want> = [],
+    /// Drives and other machines by where they are mounted, and what they are called.
+    pub mounts: Vec<(str, str)> = [],
+    /// Plugins' views: their paths, titles, and what is said when they are empty.
+    pub views: Vec<View> = [],
+    priv next: u64 = 0,
+}
+pub struct View { pub path: str, pub title: str, pub empty: str, pub items: Vec<folio.listing.Item> }
+
+pub fn Desk.new(home: str) -> Desk { Desk { home: home.clone(), trash: "$home/.local/share/Trash/files" } }
+/// A number that tells one column from all others.
+pub fn Desk.number(mut d: Desk) -> u64 { d.next += 1; d.next }
+
+/// The drive or machine whose files `path` belongs to, and its name.
+pub fn Desk.mount(d: Desk, path: str) -> Option<(str, str)> {
+    for (root, name) in d.mounts { if path == root || path.starts_with("$root/") { return .Some((root.clone(), name.clone())) } }
+    .None
+}
+
+pub struct Crumb { pub name: str, pub path: str }
+
+/// The way to a folder, from the nearest place that means something to people.
+pub fn Desk.crumbs(d: Desk, w: folio.words.Words, path: str) -> Vec<Crumb> {
+    if folio.folder.is_view(path) || path == d.trash { return [Crumb { name: d.title(w, path), path: path.clone() }] }
+    let base = "/"
+    let label = "/"
+    if path == d.home || path.starts_with("${d.home}/") { base = d.home.clone(); label = "~" }
+    else if d.mount(path) is .Some((root, name)) { base = root; label = name }
+    let walk = base.clone()
+    let out: Vec<Crumb> = [Crumb { name: label, path: base.clone() }]
+    for part in std.text.split(path[base.len()..].clone(), "/") {
+        if part.is_empty() { continue }
+        walk = folio.text.join(walk, part)
+        out.push(Crumb { name: part.clone(), path: walk.clone() })
+    }
+    out
+}
+pub fn Desk.title(d: Desk, w: folio.words.Words, path: str) -> str {
+    if path == folio.folder.RECENT { return w.tr("Recents") }
+    if folio.folder.is_plugin_view(path) { for v in d.views { if v.path == path { return v.title.clone() } }; return path.clone() }
+    if path == d.trash { return w.tr("Trash") }
+    if path == d.home { return w.tr("Home") }
+    if path == "/" { return w.tr("Computer") }
+    if d.mount(path) is .Some((root, name)) { if root == path { return name } }
+    folio.text.name_of(path)
+}
+
+/// A folder as it is written to be edited: with ~ for home, and ready for more.
+pub fn Desk.typed(d: Desk, path: str) -> str {
+    if folio.folder.is_view(path) || path == "/" { return path.clone() }
+    let short = folio.text.shorten(path, d.home)
+    "$short/"
+}
+/// What someone typed as a path. One that doesn't begin at the root begins at the folder shown.
+pub fn Desk.expand(d: Desk, text: str, here: str) -> str needs { folio.sys.Sys } {
+    let t = std.text.trim(text).clone()
+    if t.starts_with("file://") { t = folio.text.path_of(t) }
+    if t == "~" || t.starts_with("~/") { return folio.text.expand(t, d.home) }
+    if !t.starts_with("/") { return folio.text.join(if here.starts_with("/") && folio.sys.is_dir(here) { here } else { d.home }, t) }
+    t
+}
+/// Completes the last part to the folders it begins, as far as they agree.
+pub fn Desk.complete(d: Desk, text: str, here: str) -> str needs { folio.sys.Sys } {
+    let at = match folio.text.last(text, "/") { .Some(n) => n + 1, .None => 0 }
+    let head = text[0..at].clone()
+    let part = text[at..].clone()
+    let folder = d.expand(if head.is_empty() { "." } else { head }, here)
+    let fits: Vec<str> = []
+    for name in folio.sys.names(folder) {
+        if name.starts_with(part) && (part.starts_with(".") || !name.starts_with(".")) && folio.sys.is_dir(folio.text.join(folder, name)) { fits.push(name.clone()) }
+    }
+    if fits.is_empty() { return text.clone() }
+    if fits.len() == 1 { return "$head${fits[0]}/" }
+    let common = fits[0].len()
+    for name in fits { let n: u64 = 0; while n < common && n < name.len() && name.byte(n) == fits[0].byte(n) { n += 1 }; common = n }
+    while common > 0 && common < fits[0].len() && fits[0].byte(common) & 0xc0 == 0x80 { common -= 1 }
+    "$head${fits[0][0..common]}"
+}
+
+test "a path begins at the place people know" {
+    let d = Desk.new("/home/me")
+    let w = folio.words.Words.english()
+    d.mounts.push(("/run/media/me/STICK", "Stick"))
+    let c = d.crumbs(w, "/home/me/a/b")
+    assert c.len() == 3 && c[0].name == "~" && c[2].path == "/home/me/a/b"
+    assert d.crumbs(w, "/run/media/me/STICK/x")[0].name == "Stick" && d.crumbs(w, "/")[0].path == "/" && d.crumbs(w, "/").len() == 1
+    assert d.crumbs(w, d.trash).len() == 1 && d.title(w, "/home/me") == "Home"
+}

@@ -1,0 +1,685 @@
+/// The drives in the sidebar: what is plugged in, mounted or not, and what is done to it.
+namespace folio.drives
+
+/// A mounted file system.
+@derive(Eq)
+pub struct Mount {
+    pub root: str,
+    pub device: str,
+    pub kind: str = "",
+    pub label: str = "",
+    /// What the user can still put on it; -1 when that isn't known or nothing can be.
+    pub free: i64 = -1,
+}
+
+/// How a drive is let go of: a whole drive is switched off or ejected, others only unmounted.
+@derive(Copy, Eq)
+pub enum Release { No, Unmount, Eject }
+
+/// A row. One that isn't mounted has no `path`, and is mounted when it is opened.
+@derive(Eq)
+pub struct Drive {
+    pub name: str = "",
+    pub path: str = "",
+    pub release: Release = .No,
+    pub free: i64 = -1,
+    /// The disk it is on, as `folio.disks` knows it, and that disk's own object.
+    pub identity: str = "",
+    pub disk: str = "",
+    /// The file system: UDisks' object, and what tells it from another one in the same place.
+    pub volume: str = "",
+    pub key: str = "",
+    /// Everything that is left behind when it goes.
+    pub mounts: Vec<str> = [],
+}
+
+// ---- the table of mounts
+
+priv fn plain(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '\\' && i + 3 < s.len() {
+            out.push_byte(((s.byte(i + 1).to_u32() & 3) * 64 + (s.byte(i + 2).to_u32() & 7) * 8 + (s.byte(i + 3).to_u32() & 7)).to_u8())
+            i += 4
+        } else { out.push_byte(s.byte(i)); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// What is mounted, going by /proc/self/mountinfo. Of two things in the same place, only the one on top.
+pub fn table(text: str) -> Vec<Mount> {
+    let all: Vec<Mount> = []
+    for line in text.split("\n") {
+        let head = folio.text.before(line, " - ").split(" ")
+        let tail = folio.text.after(line, " - ").split(" ")
+        if head.len() < 5 || tail.len() < 2 { continue }
+        let root = plain(head[4])
+        all.retain({ m => m.root != root })
+        all.push(Mount { root, device: plain(tail[1]), kind: tail[0].clone() })
+    }
+    all
+}
+
+/// Whether it is a real block device: not a file, compressed memory or a USB node.
+priv fn is_block(device: str) -> bool { device.starts_with("/dev/") && !device.starts_with("/dev/loop") && !device.starts_with("/dev/zram") && !device.starts_with("/dev/bus/") }
+priv fn is_physical(m: Mount) -> bool {
+    let made_up = match m.kind { "tmpfs" | "devtmpfs" | "squashfs" | "overlay" | "ramfs" | "fuse.portal" | "fuse.gvfsd-fuse" | "efivarfs" | "autofs" => true, _ => false }
+    is_block(m.device) && !made_up && !folio.disks.is_system(m.root)
+}
+
+/// The physical file systems among them, with their names and free space. Others aren't even asked: a
+/// server that went away could take minutes to answer.
+priv fn look(all: [Mount]) -> Vec<Mount> needs { folio.sys.Sys } {
+    let labels: Vec<(str, str)> = []
+    let out: Vec<Mount> = []
+    for m in all {
+        if !is_physical(m) { continue }
+        let .Some((_, free, read_only)) = folio.sys.space(m.root) else { continue }
+        if labels.is_empty() { for n in folio.sys.names("/dev/disk/by-label") { labels.push((node("/dev/disk/by-label/$n"), n.clone())) } }
+        let at = node(m.device)
+        let one = m.clone()
+        for (device, label) in labels { if device == at { one.label = hex(label) } }
+        if !read_only { one.free = free.to_i64() }
+        out.push(move one)
+    }
+    out
+}
+/// A name as the device manager writes it: `\x20` for a space.
+priv fn hex(s: str) -> str { folio.text.decode(std.text.replace(std.text.replace(s, "%", "%25"), "\\x", "%")) }
+
+/// The device behind links such as /dev/mapper/luks-….
+priv fn node(device: str) -> str needs { folio.sys.Sys } { let real = folio.sys.real_path(device); if real.is_empty() { device.clone() } else { real } }
+
+/// The sidebar's rows, from the disks and what is mounted: one for each partition, first those that
+/// are mounted, and never the system's own. `system` is the device the system runs from.
+pub fn rows(disks: [folio.disks.Disk], mounted: [Mount], system: str) -> Vec<Drive> needs { folio.sys.Sys } {
+    let nodes: Vec<str> = []
+    for m in mounted { nodes.push(node(m.device)) }
+    let system = node(system)
+    let out: Vec<Drive> = []
+    let later: Vec<Drive> = []
+    // The devices that have a row, or are left out on purpose; and the places those are mounted at.
+    let seen: Vec<str> = []
+    let hidden: Vec<(str, str)> = []
+    for d in disks {
+        // A disk with the system on it can still have other partitions, but is never ejected.
+        let whole = !d.holds_system() && (d.powers_off || d.ejectable)
+        let nameless: u64 = 0
+        for v in d.volumes { if v.label.is_empty() && !v.ignored && !v.holds_system() && node(v.device) != system { nameless += 1 } }
+        for v in d.volumes {
+            let at = node(v.device)
+            for m in v.mounts { hidden.push((folio.text.clean(m), at.clone())) }
+            if d.ignored || d.device.is_empty() || v.ignored || v.holds_system() || at == system || seen.contains(at) { continue }
+            let row = Drive { name: v.label.clone(), identity: d.identity.clone(), disk: d.block.clone(), volume: v.block.clone(), key: v.key() }
+            if v.mounts.is_empty() {
+                if !is_block(v.device) || nodes.contains(at) { continue }
+                // The only one without a name goes by the drive's, if that says anything.
+                if row.name.is_empty() && nameless == 1 && (!d.model.is_empty() || !d.vendor.is_empty() && d.name() != d.label && d.name() != folio.text.name_of(d.device)) { row.name = d.name() }
+                if row.name.is_empty() { row.name = folio.text.name_of(v.device) }
+                seen.push(at)
+                later.push(move row)
+                continue
+            }
+            // At its top, when it is mounted twice.
+            let best: Option<u64> = .None
+            for i in 0..mounted.len() {
+                let here = false
+                for m in v.mounts { if folio.text.clean(m) == mounted[i].root { here = true } }
+                // Something else may be mounted over it.
+                if here && nodes[i] == at && is_physical(mounted[i]) && (if best is .Some(b) { mounted[i].root.len() < mounted[b].root.len() } else { true }) { best = .Some(i) }
+            }
+            let .Some(i) = best else { continue }
+            let m = mounted[i]
+            row.path = m.root.clone()
+            row.free = m.free
+            row.release = if whole { .Eject } else { .Unmount }
+            row.mounts = if whole { d.mounts.clone() } else { v.mounts.clone() }
+            if row.name.is_empty() { row.name = m.label.clone() }
+            // UDisks names the folder after the UUID when there is no label; the drive's name says more.
+            let folder = folio.text.name_of(m.root)
+            if row.name.is_empty() { row.name = if !v.uuid.is_empty() && std.text.eq_ignore_ascii_case(folder, v.uuid) { d.name() } else { folder } }
+            seen.push(at)
+            out.push(move row)
+        }
+    }
+    // What UDisks ties to no drive, such as volume groups and arrays, can at least be opened.
+    let rest: Vec<(u64, u64)> = []
+    for i in 0..mounted.len() { rest.push((mounted[i].root.len(), i)) }
+    rest.sort_by_key { r => r }
+    for (_, i) in rest {
+        let m = mounted[i]
+        if !is_physical(m) || nodes[i] == system || seen.contains(nodes[i]) || hidden.contains((m.root.clone(), nodes[i].clone())) { continue }
+        seen.push(nodes[i].clone())
+        let folder = folio.text.name_of(m.root)
+        out.push(Drive { name: if m.label.is_empty() { folder } else { m.label.clone() }, path: m.root.clone(), free: m.free })
+    }
+    for d in move later { out.push(move d) }
+    out
+}
+
+// ---- what is done to them
+
+/// What a thread at work is asked for.
+pub enum Ask {
+    /// Everything that is plugged in.
+    Look,
+    /// What this computer can format a drive as.
+    Kinds,
+    Mount(Drive),
+    LetGo(Drive),
+    Format { identity: str, kind: str, label: str },
+    Burn { identity: str, image: str },
+}
+
+/// What the main loop has to do about it.
+pub enum Told {
+    /// The rows are others now, or say something else.
+    Changed,
+    /// Whatever shows a folder here or below has to leave it, or it would keep the drive busy.
+    Leave(str),
+    Failed(folio.words.Said),
+    /// What is said in passing.
+    Notice(folio.words.Said),
+    /// Said on the desktop, in case Folio isn't looked at.
+    Note(folio.notify.Note),
+    /// What was asked to be mounted is at `root` now, or isn't anywhere when that is empty.
+    Landed { volume: str, identity: str, key: str, root: str },
+}
+
+pub struct Answer {
+    ask: Ask,
+    rows: Vec<Drive> = [],
+    disks: Vec<folio.disks.Disk> = [],
+    kinds: Vec<folio.disks.Kind> = [],
+    told: Vec<Told> = [],
+}
+
+/// Does what was asked, however long that takes. `address` is that of the system's bus.
+pub fn perform(move ask: Ask, address: str, job: folio.work.Job) -> Answer needs { folio.sys.Sys } {
+    let b = folio.bus.Bus.connect(address, true)
+    let a = work({ c => folio.disks.call(mut b, c) }, move ask, job)
+    b.close()
+    a
+}
+
+priv fn work(udisks: (folio.disks.Call) -> folio.bus.Message, move ask: Ask, job: folio.work.Job) -> Answer needs { folio.sys.Sys } {
+    let a = Answer { ask }
+    match a.ask {
+        .Look => {
+            let all = table(folio.sys.read_text("/proc/self/mountinfo"))
+            let system = ""
+            for m in all { if m.root == "/" { system = m.device.clone() } }
+            a.disks = folio.disks.list(udisks)
+            a.rows = rows(a.disks, look(all), system)
+        },
+        .Kinds => { for k in folio.disks.kinds() { if folio.disks.can_make(udisks, k.id) { a.kinds.push(k.clone()) } } },
+        .Mount(d) => {
+            let (root, error) = folio.disks.mount(udisks, d.volume, d.identity, d.key)
+            if !error.is_empty() { a.told.push(.Failed(folio.words.said("Couldn't mount %1: %2", [d.name.clone()]).because(move error))) }
+            a.told.push(landed(d, root))
+        },
+        .LetGo(d) => {
+            let eject = d.release == .Eject
+            let error = if eject { folio.disks.release(udisks, d.identity) } else { folio.disks.let_go(udisks, d.identity, d.volume, d.path) }
+            if !error.is_empty() { a.told.push(.Failed(folio.words.said(if eject { "Couldn't eject %1: %2" } else { "Couldn't unmount %1: %2" }, [d.name.clone()]).because(move error))) }
+        },
+        .Format { identity, kind, label } => a.told.push(format(udisks, identity, kind, label, job)),
+        .Burn { identity, image } => burn(udisks, identity, image, job, mut a.told),
+    }
+    a
+}
+
+priv fn landed(d: Drive, root: str) -> Told { .Landed { volume: d.volume.clone(), identity: d.identity.clone(), key: d.key.clone(), root: root.clone() } }
+
+priv fn format(udisks: (folio.disks.Call) -> folio.bus.Message, identity: str, kind: str, label: str, job: folio.work.Job) -> Told needs { folio.sys.Sys } {
+    let .Some(k) = folio.disks.kind(kind) else { return .Failed(folio.words.said("Folio can't make that kind of drive.")) }
+    // Asked before anything is erased, or the drive would be left with no partition at all.
+    if !folio.disks.can_make(udisks, kind) { return .Failed(folio.words.said("This computer can't make %1 drives.", [k.name.clone()])) }
+    let .Some(d) = folio.disks.find(udisks, identity) else { return .Failed(folio.words.said("That drive is gone.")) }
+    let name = d.name()
+    let w = folio.disks.format(udisks, identity, k, label, job)
+    if !w.error.is_empty() { .Failed(folio.words.said("Couldn't format %1. %2", [name]).because(w.error.clone())) }
+    else if !w.completed { .Notice(folio.words.said("Stopped before formatting %1. Nothing on it was erased.", [name])) }
+    else if !w.after.is_empty() { .Failed(folio.words.said("Formatted %1, but couldn't mount it. %2", [name]).because(w.after.clone())) }
+    else { .Notice(folio.words.said("Formatted %1.", [name])) }
+}
+
+priv fn size(path: str) -> i64 needs { folio.sys.Sys } { if folio.sys.stat(path) is .Some(s) { s.size.to_i64() } else { 0 } }
+
+priv fn burn(udisks: (folio.disks.Call) -> folio.bus.Message, identity: str, image: str, job: folio.work.Job, mut told: Vec<Told>) needs { folio.sys.Sys } {
+    let file = folio.text.name_of(image)
+    let bytes = size(image)
+    let can = if folio.disks.find(udisks, identity) is .Some(d) { if d.fit(bytes) == .Fits && !d.holds(image) { d.name() } else { "" } } else { "" }
+    if can.is_empty() { told.push(.Failed(folio.words.said("%1 can't be burned onto that drive.", [file]))); return }
+    job.expect(bytes)
+    let w = folio.disks.burn(udisks, identity, image, job)
+    let names: Vec<str> = [file.clone(), can.clone()]
+    let stopped = job.stopped()
+    // Said on the desktop too when it ends while Folio is away, but not when it was stopped, which
+    // was done here.
+    if !stopped {
+        told.push(.Note(if !w.error.is_empty() { folio.notify.Note { summary: folio.words.said("Couldn't burn %1 to %2", names.clone()), body: w.error.clone(), urgent: true } }
+            else if !w.after.is_empty() { folio.notify.Note { summary: folio.words.said("Burned %1", [file]), body: folio.words.said("Couldn't eject %1. %2", [can.clone()]).because(w.after.clone()) } }
+            else { folio.notify.Note { summary: folio.words.said("Burned %1", [file]), body: folio.words.said("%1 is ejected and safe to remove.", [can.clone()]) } }))
+    }
+    told.push(if !w.error.is_empty() { .Failed(folio.words.said("Couldn't burn %1 to %2. %3", move names).because(w.error.clone())) }
+        else if stopped && job.progress().done == 0 { .Notice(folio.words.said("Stopped before burning %1. Nothing on %2 was erased.", move names)) }
+        else if stopped { .Notice(folio.words.said("Stopped burning. %1 now holds only part of %2.", [can, folio.text.name_of(image)])) }
+        else if !w.after.is_empty() { .Failed(folio.words.said("Burned %1 to %2, but couldn't eject it. %3", move names).because(w.after.clone())) }
+        else { .Notice(folio.words.said("Burned %1 to %2. It's safe to remove now.", move names)) })
+}
+
+// ---- the state the window has
+
+/// A drive an image could be burned to.
+pub struct Target { pub identity: str, pub text: str, pub enabled: bool }
+
+pub struct Drives {
+    pub rows: Vec<Drive> = [],
+    /// What drives can be formatted as, once `.Kinds` was asked for.
+    pub kinds: Vec<folio.disks.Kind> = [],
+    /// For threads, and for the main loop.
+    pub wanted: Vec<Ask> = [],
+    pub told: Vec<Told> = [],
+    /// Rows that are being mounted.
+    pub mounting: Vec<Drive> = [],
+    priv home: str = "/",
+    priv disks: Vec<folio.disks.Disk> = [],
+    priv looking: bool = false,
+    priv again: bool = false,
+    /// The drives and the places that are being let go of.
+    priv leaving: Vec<str> = [],
+    /// The disk that is written over, its name, and the image it is written with. While it is,
+    /// nothing on it is mounted, and it isn't written while something on it is being mounted.
+    priv writing: str = "",
+    priv drive: str = "",
+    priv image: str = "",
+}
+
+pub fn Drives.new(home: str) -> Drives { let d = Drives { home: home.clone() }; d.refresh(); d }
+
+/// Looks at the drives anew. One look at a time: a file system that hangs holds up only the next one.
+pub fn Drives.refresh(mut s: Drives) {
+    if s.looking { s.again = true; return }
+    s.looking = true
+    s.wanted.push(.Look)
+}
+
+/// Takes back what a thread did.
+pub fn Drives.done(mut s: Drives, move a: Answer) {
+    let Answer { ask, rows, disks, kinds, told } = move a
+    match ask {
+        .Look => {
+            s.looking = false
+            s.disks = move disks
+            if s.rows != rows { s.rows = move rows; s.told.push(.Changed) }
+            if s.again { s.again = false; s.refresh() }
+        },
+        .Kinds => { s.kinds = move kinds; s.told.push(.Changed) },
+        .Mount(d) => { s.mounting.retain({ m => m.volume != d.volume }); s.told.push(.Changed); s.refresh() },
+        .LetGo(d) => { s.leaving.retain({ l => l != d.identity && l != d.path }); s.refresh() },
+        .Format { .. } | .Burn { .. } => { s.writing = ""; s.drive = ""; s.image = ""; s.refresh() },
+    }
+    for t in move told { s.told.push(move t) }
+}
+
+/// Has everything leave a folder that is about to go, this program included.
+pub fn Drives.leave(mut s: Drives, root: str) needs { folio.sys.Sys } {
+    s.told.push(.Leave(root.clone()))
+    if folio.text.inside(folio.sys.here(), root) { folio.sys.go(s.home) }
+}
+
+/// Lets go of the drive mounted at `path`, if it is still the one with this identity.
+pub fn Drives.eject(mut s: Drives, path: str, identity: str) needs { folio.sys.Sys } {
+    let .Some(d) = s.at(path) else { return }
+    if d.release == .No || d.identity.is_empty() || d.identity != identity { return }
+    let whole = d.release == .Eject
+    for l in s.leaving { if l == d.identity || l == d.path || whole && d.mounts.contains(l) { return } }
+    for m in s.mounting { if whole && m.identity == d.identity || m.volume == d.volume { return } }
+    for root in d.mounts { s.leave(root) }
+    s.leaving.push(if whole { d.identity.clone() } else { d.path.clone() })
+    s.wanted.push(.LetGo(move d))
+}
+
+priv fn Drives.at(s: Drives, path: str) -> Option<Drive> {
+    for d in s.rows { if !path.is_empty() && d.path == path { return .Some(d.clone()) } }
+    .None
+}
+
+pub fn Drives.is_mounting(s: Drives, d: Drive) -> bool { for m in s.mounting { if m.volume == d.volume && m.identity == d.identity && m.key == d.key { return true } }; false }
+
+/// Mounts a file system that is listed but not mounted, if it is still the one that was picked. What
+/// becomes of it is told as `.Landed`.
+pub fn Drives.mount(mut s: Drives, picked: Drive) {
+    if picked.volume.is_empty() || s.is_mounting(picked) { return }
+    let row: Option<Drive> = .None
+    let found = false
+    for d in s.rows {
+        if d.volume != picked.volume { continue }
+        found = true
+        if d.identity == picked.identity && d.key == picked.key { row = .Some(d.clone()) }
+    }
+    let busy = false
+    for m in s.mounting { if m.volume == picked.volume { busy = true } }
+    let gone = !found && !busy
+    if gone {
+        s.told.push(.Failed(folio.words.said("%1 is no longer there.", [folio.text.name_of(picked.volume)])))
+        s.refresh()
+    }
+    // Something else is there by now, or it is on its way out.
+    let .Some(d) = row else { s.told.push(landed(picked, "")); return }
+    if busy || d.identity.is_empty() || s.leaving.contains(d.identity) { s.told.push(landed(picked, "")); return }
+    if !d.path.is_empty() { s.told.push(landed(picked, d.path)); return }
+    if s.writing == d.disk {
+        s.told.push(.Failed(folio.words.said("Couldn't mount %1: %2", [d.name.clone()]).because(folio.words.said("Something is still using it."))))
+        s.told.push(landed(picked, ""))
+        return
+    }
+    s.mounting.push(d.clone())
+    s.told.push(.Changed)
+    s.wanted.push(.Mount(move d))
+}
+
+/// The disk mounted at `root`, if it may be formatted.
+pub fn Drives.disk_at(s: Drives, root: str) -> Option<folio.disks.Disk> {
+    for d in s.disks { if d.mounts.contains(root) && d.fit() == .Fits { return .Some(d.clone()) } }
+    .None
+}
+
+/// Begins to write over a disk. False when something is in the way, which is then said with `why`.
+priv fn Drives.write(mut s: Drives, d: folio.disks.Disk, move why: folio.words.Said, move ask: Ask) -> bool needs { folio.sys.Sys } {
+    for m in s.mounting { if m.disk == d.block { s.told.push(.Failed((move why).because(folio.words.said("Something is still using it.")))); return false } }
+    for root in d.mounts { s.leave(root) }
+    s.writing = d.block.clone()
+    s.drive = d.name()
+    s.wanted.push(move ask)
+    true
+}
+priv fn Drives.idle(mut s: Drives) -> bool {
+    if !s.writing.is_empty() { s.told.push(.Failed(folio.words.said("Try again once the work under way is done."))) }
+    s.writing.is_empty()
+}
+
+/// Formats a disk, unless its name won't do.
+pub fn Drives.format(mut s: Drives, identity: str, label: str, kind: str) needs { folio.sys.Sys } {
+    let label = std.text.trim(label)
+    let .Some(k) = folio.disks.kind(kind) else { s.told.push(.Failed(folio.words.said("Folio can't make that kind of drive."))); return }
+    let problem = k.refuses(label)
+    if !problem.is_empty() { s.told.push(.Failed(move problem)); return }
+    if !s.idle() { return }
+    for d in s.disks.clone() {
+        if d.identity != identity || d.fit() != .Fits { continue }
+        let _ = s.write(d, folio.words.said("Couldn't format %1. %2", [d.name()]), .Format { identity: identity.clone(), kind: kind.clone(), label })
+        return
+    }
+    s.told.push(.Failed(folio.words.said("That drive is gone.")))
+}
+
+/// Whether a file can be burned: one of these kinds, going by its name alone. Older tables of types
+/// don't make the first a kind of the second.
+pub fn is_image(kinds: [str]) -> bool { for k in kinds { if k == "application/x-cd-image" || k == "application/x-raw-disk-image" { return true } }; false }
+
+/// The drives an image could be burned to; those that are too small are listed, but not enabled.
+pub fn Drives.targets(s: Drives, image: str, w: folio.words.Words) -> Vec<Target> needs { folio.sys.Sys } {
+    let bytes = size(image)
+    let out: Vec<Target> = []
+    for d in s.disks {
+        let fit = d.fit(bytes)
+        if fit == .Unfit || d.holds(image) { continue }
+        let title = d.title(w)
+        out.push(Target { identity: d.identity.clone(), text: if fit == .Fits { title } else { w.say(folio.words.said("%1 (too small)", [title])) }, enabled: fit == .Fits })
+    }
+    out
+}
+
+pub fn Drives.burn(mut s: Drives, image: str, identity: str) needs { folio.sys.Sys } {
+    if !s.idle() { return }
+    let bytes = size(image)
+    let file = folio.text.name_of(image)
+    for d in s.disks.clone() {
+        if d.identity != identity || d.fit(bytes) != .Fits || d.holds(image) { continue }
+        if s.write(d, folio.words.said("Couldn't burn %1 to %2. %3", [file.clone(), d.name()]), .Burn { identity: identity.clone(), image: image.clone() }) { s.image = file }
+        return
+    }
+    s.told.push(.Failed(folio.words.said("%1 can't be burned onto that drive.", [file])))
+}
+
+/// What the status bar says while a disk is written, given how far it is.
+pub fn Drives.busy(s: Drives, p: folio.work.Progress, w: folio.words.Words) -> str {
+    if s.writing.is_empty() { return "" }
+    if s.image.is_empty() { return w.say(folio.words.said("Formatting %1…", [s.drive.clone()])) }
+    if p.done == 0 { return w.say(folio.words.said("Burning %1 to %2…", [s.image.clone(), s.drive.clone()])) }
+    w.say(folio.words.said("Burning %1 to %2: %3 of %4…", [s.image.clone(), s.drive.clone(), w.digits(folio.disks.size(p.done)), w.digits(folio.disks.size(p.total))]))
+}
+
+// ---- tests
+
+priv fn drive(mut t: Vec<str>, disk: str, model: str, more: str) {
+    for l in ["block_devices/$disk Block.Device y /dev/$disk", "block_devices/$disk Block.Drive o drives/$disk", "block_devices/$disk Block.Size t 64000000000", "drives/$disk Drive.Model s $model"] { t.push(l.clone()) }
+    for m in more.split(",") { if !m.is_empty() { t.push("drives/$disk Drive.$m b 1") } }
+}
+priv fn part(mut t: Vec<str>, name: str, disk: str, label: str, mounts: str) {
+    for l in [
+        "$name Block.Device y /dev/$name", "$name Block.Drive o drives/$disk", "$name Block.Size t 32000000000", "$name Block.IdUsage s filesystem",
+        "$name Block.IdLabel s $label", "$name Block.IdUUID s u-$name", "$name Partition.Table o block_devices/$disk", "$name Filesystem.MountPoints ay $mounts",
+    ] { t.push("block_devices/$l") }
+}
+priv fn at(root: str, device: str, label: str = "", kind: str = "ext4") -> Mount { Mount { root: root.clone(), device: device.clone(), kind: kind.clone(), label: label.clone(), free: 5 } }
+priv fn disks_of(t: Vec<str>) -> Vec<folio.disks.Disk> { folio.disks.parse(folio.disks.things(folio.pretend.Disks.new(t.clone()).objects())) }
+
+test "the table of mounts is read, and what covers something hides it" {
+    let t = table("36 35 98:0 / /mnt/a\\040b rw,noatime shared:1 master:2 - ext3 /dev/sda1 rw\n37 35 0:4 / /mnt/a\\040b rw - tmpfs tmpfs rw\n38 35 8:1 / /mnt/c rw - fuseblk /dev/sdb1 rw\nbroken\n")
+    assert t == [Mount { root: "/mnt/a b", device: "tmpfs", kind: "tmpfs" }, Mount { root: "/mnt/c", device: "/dev/sdb1", kind: "fuseblk" }]
+    assert is_physical(t[1]) && !is_physical(t[0]) && !is_physical(at("/home/me/x", "/dev/sda1")) && !is_physical(at("/mnt/x", "/dev/loop1")) && hex("My\\x20Disk%") == "My Disk%"
+}
+
+test "every partition that isn't the system's is a row" {
+    let t: Vec<str> = []
+    drive(mut t, "nvme0n1", "System", "")
+    part(mut t, "nvme0n1p1", "nvme0n1", "", "/")
+    part(mut t, "nvme0n1p3", "nvme0n1", "Windows", "")
+    drive(mut t, "sda", "Samsung 870", "")
+    part(mut t, "sda1", "sda", "", "/mnt/archive")
+    part(mut t, "sda2", "sda", "", "/mnt/games")
+    part(mut t, "sda3", "sda", "RECOVERY", "/mnt/recovery")
+    t.push("block_devices/sda3 Block.HintIgnore b 1")
+    drive(mut t, "sdb", "SanDisk Ultra", "Removable,CanPowerOff,Ejectable")
+    part(mut t, "sdb1", "sdb", "Photos", "/run/media/me/Photos/again,/run/media/me/Photos/")
+    part(mut t, "sdb2", "sdb", "", "/run/media/me/U-SDB2")
+    drive(mut t, "sdc", "Kingston", "Removable,CanPowerOff")
+    part(mut t, "sdc1", "sdc", "", "")
+    drive(mut t, "sdd", "Reader", "Ejectable")
+    part(mut t, "sdd1", "sdd", "", "")
+    part(mut t, "sdd2", "sdd", "", "")
+    drive(mut t, "sde", "Hidden", "")
+    t.push("block_devices/sde Block.HintIgnore b 1")
+    part(mut t, "sde1", "sde", "Hidden", "/mnt/hidden")
+    // One disk is mounted where another one already was.
+    drive(mut t, "sdf", "Under", "Ejectable")
+    part(mut t, "sdf1", "sdf", "Under", "/mnt/shared")
+    drive(mut t, "sdg", "Over", "Ejectable")
+    part(mut t, "sdg1", "sdg", "Over", "/mnt/shared")
+    let mounted = [
+        at("/", "/dev/nvme0n1p1"), at("/mnt/archive", "/dev/sda1"), at("/mnt/games", "/dev/sda2"), at("/mnt/recovery", "/dev/sda3"),
+        at("/run/media/me/Photos/again", "/dev/sdb1"), at("/run/media/me/Photos", "/dev/sdb1"), at("/run/media/me/U-SDB2", "/dev/sdb2"),
+        at("/mnt/hidden", "/dev/sde1"), at("/mnt/shared", "/dev/sdg1"), at("/mnt/volumes/data", "/dev/mapper/vg-data"), at("/mnt/again", "/dev/nvme0n1p1"),
+        at("/tmp/x", "/dev/sdz1"), at("/mnt/over", "/dev/sdz2", "", "overlay"),
+    ]
+    provide { std.Unsafe, folio.sys.Sys } {
+        let r = rows(disks_of(t), mounted, "/dev/nvme0n1p1")
+        let said: Vec<str> = []
+        for d in r { said.push("${d.name}|${d.path}|${match d.release { .No => "", .Unmount => "unmount", .Eject => "eject" }}") }
+        assert said == [
+            "archive|/mnt/archive|unmount", "games|/mnt/games|unmount", "Photos|/run/media/me/Photos|eject", "SanDisk Ultra|/run/media/me/U-SDB2|eject",
+            "Over|/mnt/shared|eject", "data|/mnt/volumes/data|",
+            "Windows||", "Kingston||", "sdd1||", "sdd2||",
+        ]
+        // A whole drive goes with all its places, a partition alone only with its own.
+        assert r[2].mounts.len() == 3 && r[2].identity == r[3].identity && r[0].mounts == ["/mnt/archive"] && r[0].free == 5 && r[6].free == -1
+        assert r[5].identity.is_empty() && r[7].volume.ends_with("sdc1") && r[7].key == "\nu-sdc1"
+        // On a disk with the system nothing is ejected.
+        let t: Vec<str> = []
+        drive(mut t, "sda", "Portable", "Removable,CanPowerOff")
+        part(mut t, "sda1", "sda", "", "/")
+        part(mut t, "sda2", "sda", "Data", "/mnt/data")
+        let r = rows(disks_of(t), [at("/", "/dev/sda1"), at("/mnt/data", "/dev/sda2")], "/dev/sda1")
+        assert r.len() == 1 && r[0].release == .Unmount && r[0].mounts == ["/mnt/data"]
+    }
+}
+
+/// Does everything that is wanted with a UDisks that is only a table, but answers looks with it too:
+/// what this machine has mounted stays out of it.
+priv fn serve(mut s: Drives, mut f: folio.pretend.Disks) needs { folio.sys.Sys } {
+    let job = folio.work.Job.new()
+    while !s.wanted.is_empty() {
+        for a in move std.mem.replace(mut s.wanted, []) {
+            let a = match a {
+                .Look => {
+                    let disks = disks_of(f.table)
+                    let mounted: Vec<Mount> = []
+                    for d in disks { for v in d.volumes { for m in v.mounts { mounted.push(at(m, v.device)) } } }
+                    Answer { ask: .Look, rows: rows(disks, mounted, ""), disks }
+                },
+                a => work({ c => f.ask(c) }, move a, job),
+            }
+            s.done(move a)
+        }
+    }
+    job.release()
+}
+priv fn heard(mut s: Drives) -> Vec<str> {
+    let w = folio.words.Words.english()
+    let out: Vec<str> = []
+    for t in std.mem.replace(mut s.told, []) {
+        match t {
+            .Changed => {},
+            .Leave(p) => out.push("leave $p"),
+            .Failed(m) => out.push("failed ${w.say(m)}"),
+            .Notice(m) => out.push("notice ${w.say(m)}"),
+            .Note(n) => out.push("note ${w.say(n.summary)}: ${w.say(n.body)}${if n.urgent { "!" } else { "" }}"),
+            .Landed { root, .. } => out.push("landed $root"),
+        }
+    }
+    out
+}
+
+test "drives are mounted and let go of once, and only while they are the same" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let f = folio.pretend.Disks.new(folio.pretend.stick())
+        let s = Drives.new("/tmp")
+        s.refresh()
+        assert s.wanted.len() == 1
+        serve(mut s, mut f)
+        let _ = heard(mut s)
+        let d = s.rows[0].clone()
+        assert d.name == "STICK" && d.release == .Eject
+        s.eject(d.path, "another")
+        assert s.wanted.is_empty()
+        s.eject(d.path, d.identity)
+        s.eject(d.path, d.identity)
+        s.mount(d)
+        assert s.wanted.len() == 1 && heard(mut s) == ["leave /run/media/me/STICK", "landed "]
+        f.refuse = "unmount"
+        serve(mut s, mut f)
+        assert heard(mut s) == ["failed Couldn't eject STICK: Something is still using it."]
+        f.refuse = ""
+        s.eject(d.path, d.identity)
+        serve(mut s, mut f)
+        assert heard(mut s) == ["leave /run/media/me/STICK"] && s.rows.len() == 1 && s.rows[0].path.is_empty()
+        // The row stays, not mounted. Opened twice, it is mounted once, and told once.
+        let d = s.rows[0].clone()
+        s.mount(d)
+        s.mount(d)
+        assert s.is_mounting(d) && s.wanted.len() == 1
+        s.eject("", d.identity)
+        serve(mut s, mut f)
+        assert heard(mut s) == ["landed /run/media/me/STICK"] && !s.is_mounting(d)
+        // Mounted by now, replaced by now, and gone by now.
+        s.mount(d)
+        s.mount(Drive { volume: d.volume.clone(), identity: "another", key: d.key.clone() })
+        s.mount(Drive { volume: "/x/sdz1" })
+        assert heard(mut s) == ["landed /run/media/me/STICK", "landed ", "failed sdz1 is no longer there.", "landed "] && f.calls.len() == 4
+        // Where only one partition is let go of, the others aren't left.
+        let t: Vec<str> = []
+        drive(mut t, "sda", "Samsung 870", "")
+        part(mut t, "sda1", "sda", "", "/mnt/archive")
+        part(mut t, "sda2", "sda", "", "/mnt/games")
+        let f = folio.pretend.Disks.new(move t)
+        serve(mut s, mut f)
+        let _ = heard(mut s)
+        let who = s.rows[0].identity.clone()
+        s.eject("/mnt/archive", who)
+        s.eject("/mnt/games", who)
+        f.refuse = "unmount sda2"
+        serve(mut s, mut f)
+        assert f.calls == ["unmount sda1", "unmount sda2"] && heard(mut s) == ["leave /mnt/archive", "leave /mnt/games", "failed Couldn't unmount games: Something is still using it."]
+    }
+}
+
+test "drives are formatted and burned one at a time, and what became of it is said" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let dir = "/tmp/folio-drives-${folio.sys.Sys.getpid()}"
+        let _ = folio.sys.mkdir(dir)
+        let _ = folio.sys.replace_file("$dir/os.iso", [1, 2, 3])
+        let f = folio.pretend.Disks.new(folio.pretend.stick())
+        f.file = "$dir/disk"
+        let _ = folio.sys.replace_file(f.file, [])
+        let s = Drives.new("/tmp")
+        s.wanted.push(.Kinds)
+        f.missing = ["ext4"]
+        serve(mut s, mut f)
+        let _ = heard(mut s)
+        assert s.kinds.len() == 2 && s.kinds[0].name == "exFAT"
+        let w = folio.words.Words.english()
+        let d = s.disk_at("/run/media/me/STICK") ?? folio.disks.Disk {}
+        let who = d.identity.clone()
+        assert d.title(w) == "SanDisk Ultra · 32 GB" && s.disk_at("/").is_none()
+        s.format(who, "a name too long", "exfat")
+        s.format("another", "", "exfat")
+        s.format(who, "", "ntfs")
+        assert heard(mut s) == ["failed exFAT keeps at most 11 characters of a drive's name.", "failed That drive is gone.", "failed Folio can't make that kind of drive."]
+        s.format(who, " Photos ", "exfat")
+        s.format(who, "", "vfat")
+        s.burn("$dir/os.iso", who)
+        assert heard(mut s) == ["leave /run/media/me/STICK", "failed Try again once the work under way is done.", "failed Try again once the work under way is done."]
+        let p = folio.work.Progress { done: 0, total: 0, items: 0, all: 0, note: "" }
+        assert s.busy(p, w) == "Formatting SanDisk Ultra…"
+        serve(mut s, mut f)
+        assert heard(mut s) == ["notice Formatted SanDisk Ultra."] && s.busy(p, w).is_empty() && s.rows[0].name == "Photos"
+        s.format(who, "", "ext4")
+        serve(mut s, mut f)
+        assert heard(mut s) == ["leave /run/media/me/Photos", "failed This computer can't make ext4 drives."]
+        // Nothing on a disk is mounted while it is written, nor is it written while something is.
+        s.eject("/run/media/me/Photos", who)
+        serve(mut s, mut f)
+        let _ = heard(mut s)
+        s.mount(s.rows[0].clone())
+        s.format(who, "", "exfat")
+        assert heard(mut s) == ["failed Couldn't format SanDisk Ultra. Something is still using it."]
+        serve(mut s, mut f)
+        s.eject("/run/media/me/Photos", who)
+        serve(mut s, mut f)
+        let _ = heard(mut s)
+        let targets = s.targets("$dir/os.iso", w)
+        assert targets.len() == 1 && targets[0].enabled && targets[0].text == "SanDisk Ultra · 32 GB"
+        s.burn("$dir/os.iso", who)
+        s.mount(s.rows[0].clone())
+        assert heard(mut s) == ["failed Couldn't mount Photos: Something is still using it.", "landed "]
+        p.done = 2
+        p.total = 3
+        assert s.busy(p, w) == "Burning os.iso to SanDisk Ultra: 2 bytes of 3 bytes…"
+        serve(mut s, mut f)
+        assert heard(mut s) == ["note Burned os.iso: SanDisk Ultra is ejected and safe to remove.", "notice Burned os.iso to SanDisk Ultra. It's safe to remove now."]
+        f.refuse = "open"
+        f.error = "org.freedesktop.UDisks2.Error.NotAuthorized"
+        s.burn("$dir/os.iso", who)
+        serve(mut s, mut f)
+        assert heard(mut s) == ["note Couldn't burn os.iso to SanDisk Ultra: Permission was refused.!", "failed Couldn't burn os.iso to SanDisk Ultra. Permission was refused."]
+        s.burn("$dir/disk", "another")
+        assert heard(mut s) == ["failed disk can't be burned onto that drive."] && is_image(["text/plain", "application/x-cd-image"])
+        for n in ["os.iso", "disk"] { let _ = folio.sys.unlink("$dir/$n") }
+        assert folio.sys.rmdir(dir) == 0
+    }
+}

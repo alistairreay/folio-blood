@@ -1,0 +1,205 @@
+/// A line of text that can be edited. Places in it are in bytes, always between characters.
+namespace folio.field
+
+pub struct Field {
+    pub text: str = "",
+    /// Where the cursor is, and where what is selected begins; the same when nothing is.
+    pub at: u64 = 0,
+    pub mark: u64 = 0,
+    /// Shows dots, for passwords.
+    pub secret: bool = false,
+    /// What an input method has not settled on yet, shown at the cursor.
+    pub pending: str = "",
+    /// How far the text is moved to the left to keep the cursor in sight.
+    pub shift: f64 = 0.0,
+    priv before: Vec<(str, u64)> = [],
+    priv after: Vec<(str, u64)> = [],
+    priv typing: bool = false,
+}
+pub fn Field.with(text: str) -> Field { Field { text: text.clone(), at: text.len(), mark: text.len() } }
+
+@derive(Copy, Eq)
+pub enum Did { Nothing, Moved, Changed }
+
+priv fn prev(s: str, at: u64) -> u64 { let i = at; while i > 0 { i -= 1; if s.byte(i) & 0xc0 != 0x80 { break } }; i }
+priv fn next(s: str, at: u64) -> u64 { let i = at; while i < s.len() { i += 1; if i == s.len() || s.byte(i) & 0xc0 != 0x80 { break } }; i }
+priv fn is_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b >= 128 }
+priv fn word_back(s: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !is_word(s.byte(i - 1)) { i -= 1 }
+    while i > 0 && is_word(s.byte(i - 1)) { i -= 1 }
+    i
+}
+priv fn word_on(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_word(s.byte(i)) { i += 1 }
+    while i < s.len() && !is_word(s.byte(i)) { i += 1 }
+    i
+}
+
+pub fn Field.put(mut f: Field, text: str) { f.text = text.clone(); f.at = text.len(); f.mark = f.at; f.pending = ""; f.before = []; f.after = []; f.typing = false }
+pub fn Field.select_all(mut f: Field) { f.mark = 0; f.at = f.text.len() }
+pub fn Field.select(mut f: Field, from: u64, to: u64) { f.mark = from; f.at = to }
+pub fn Field.selected(f: Field) -> (u64, u64) { if f.at < f.mark { (f.at, f.mark) } else { (f.mark, f.at) } }
+pub fn Field.chosen(f: Field) -> str { let (a, b) = f.selected(); if f.secret { "" } else { f.text[a..b].clone() } }
+
+/// Puts a text in place of what is selected. Line breaks have no place in a line.
+pub fn Field.insert(mut f: Field, text: str) {
+    let one = std.text.replace(std.text.replace(text, "\r", ""), "\n", " ")
+    let (a, b) = f.selected()
+    // What is typed in one go is undone in one go.
+    if !f.typing || a != b { f.before.push((f.text.clone(), f.at)) }
+    f.typing = one.len() <= 4 && one != " "
+    f.after = []
+    f.text = "${f.text[0..a]}$one${f.text[b..]}"
+    f.at = a + one.len()
+    f.mark = f.at
+}
+priv fn Field.cut(mut f: Field, from: u64, to: u64) -> Did {
+    if from == to { return .Nothing }
+    f.typing = false
+    f.mark = from
+    f.at = to
+    f.insert("")
+    f.typing = false
+    .Changed
+}
+/// What an input method wrote: first some bytes around the cursor go.
+pub fn Field.compose(mut f: Field, text: str, pending: str, before: u64, after: u64) -> Did {
+    f.pending = pending.clone()
+    if text.is_empty() && before == 0 && after == 0 { return .Moved }
+    let (a, b) = f.selected()
+    if a == b { f.mark = if before > a { 0 } else { a - before }; f.at = std.num.min(b + after, f.text.len()) }
+    f.insert(text)
+    .Changed
+}
+
+/// Works a key, if it is one for editing. Return, Escape, Tab and up and down are left alone, and so
+/// are the clipboard's.
+pub fn Field.key(mut f: Field, k: folio.keyboard.Stroke) -> Did {
+    if k.logo { return .Nothing }
+    let sym = folio.keys.plain(k.sym)
+    let (a, b) = f.selected()
+    if sym == folio.keys.LEFT || sym == folio.keys.RIGHT || sym == folio.keys.HOME || sym == folio.keys.END {
+        if k.other { return .Nothing }
+        let s = f.text.clone()
+        let to = match sym {
+            folio.keys.HOME => 0,
+            folio.keys.END => s.len(),
+            folio.keys.LEFT => if k.ctrl { word_back(s, f.at) } else if a != b && !k.shift { a } else { prev(s, f.at) },
+            _ => if k.ctrl { word_on(s, f.at) } else if a != b && !k.shift { b } else { next(s, f.at) },
+        }
+        f.at = to
+        if !k.shift { f.mark = to }
+        f.typing = false
+        return .Moved
+    }
+    if sym == folio.keys.BACKSPACE { let s = f.text.clone(); return if a != b { f.cut(a, b) } else { f.cut(if k.ctrl { word_back(s, a) } else { prev(s, a) }, a) } }
+    if sym == folio.keys.DELETE && !k.shift { let s = f.text.clone(); return if a != b { f.cut(a, b) } else { f.cut(a, if k.ctrl { word_on(s, a) } else { next(s, a) }) } }
+    if k.ctrl && !k.other {
+        if sym == 'a' { f.select_all(); return .Moved }
+        if sym == 'z' && !k.shift { return step(mut f.before, mut f.after, mut f.text, mut f.at, mut f.mark) }
+        if sym == 'y' || sym == 'z' { return step(mut f.after, mut f.before, mut f.text, mut f.at, mut f.mark) }
+        if sym == 'u' { return f.cut(0, a) }
+        return .Nothing
+    }
+    if k.other || k.text < 32 || k.text == 127 { return .Nothing }
+    f.insert(std.text.from_scalar(k.text))
+    .Changed
+}
+priv fn step(mut from: Vec<(str, u64)>, mut to: Vec<(str, u64)>, mut text: str, mut at: u64, mut mark: u64) -> Did {
+    let .Some((old, place)) = from.try_pop() else { return .Moved }
+    to.push((text.clone(), at))
+    text = old
+    at = place
+    mark = place
+    .Changed
+}
+
+/// What is seen: the text, dots for a secret one, and what is pending at the cursor.
+priv fn Field.seen(f: Field) -> str {
+    if f.secret { let out = ""; for _ in std.text.chars(f.text) { out.push("•") }; return out }
+    if f.pending.is_empty() { f.text.clone() } else { "${f.text[0..f.at]}${f.pending}${f.text[f.at..]}" }
+}
+/// A place in the text as one in what is seen, where a dot takes three bytes.
+priv fn Field.to_seen(f: Field, at: u64) -> u64 { if !f.secret { return at }; let n: u64 = 0; let i: u64 = 0; while i < at { i = next(f.text, i); n += 3 }; n }
+priv fn Field.from_seen(f: Field, at: u64) -> u64 { if !f.secret { return std.num.min(at, f.text.len()) }; let n = at / 3; let i: u64 = 0; while n > 0 { i = next(f.text, i); n -= 1 }; i }
+
+/// The place nearest to `x`, which counts from where the text begins on the screen.
+pub fn Field.place(f: Field, mut k: folio.kit.Kit, x: f64, size: f64) -> u64 needs { folio.sys.Sys } {
+    let st = k.style(size, 0)
+    let best: u64 = 0
+    let least = 1.0e9
+    for e in k.ink.edges(f.seen(), st) { let far = (e.x - (x + f.shift)).abs(); if far < least { least = far; best = e.at } }
+    f.from_seen(best)
+}
+pub fn Field.press(mut f: Field, at: u64, shift: bool) { f.at = at; if !shift { f.mark = at }; f.typing = false }
+pub fn Field.pick_word(mut f: Field) {
+    let s = f.text.clone()
+    let a = f.at
+    while a > 0 && is_word(s.byte(a - 1)) { a -= 1 }
+    let b = f.at
+    while b < s.len() && is_word(s.byte(b)) { b += 1 }
+    f.mark = a
+    f.at = b
+}
+
+/// Draws the text in a box, with the cursor if `on`. `size` is that of the text.
+pub fn Field.draw(mut f: Field, mut k: folio.kit.Kit, mut l: folio.scene.Layer, b: folio.scene.Box, size: f64, hint: str, on: bool, color: u32) needs { folio.sys.Sys } {
+    let st = k.style(size, color)
+    let line = k.ink.line_height(st.size)
+    let y = b.y + ((b.h - line) / 2.0).floor()
+    let s = f.seen()
+    let (from, to) = f.selected()
+    let caret = f.to_seen(f.at) + f.pending.len()
+    let here = 0.0
+    let wide = 0.0
+    for e in k.ink.edges(s, st) { if e.at == caret { here = e.x }; if e.x > wide { wide = e.x } }
+    // The cursor is always in sight, and no room is left over at the end while text is cut at the
+    // beginning.
+    f.shift = std.num.clamp(f.shift, 0.0, std.num.max(wide + 2.0 - b.w, 0.0))
+    if on { if here < f.shift { f.shift = here } else if here > f.shift + b.w - 2.0 { f.shift = here - b.w + 2.0 } }
+    if s.is_empty() && !hint.is_empty() { let _ = k.ink.label(mut l, b, hint, k.style(size, k.theme.second), .Left) }
+    if on && from != to {
+        for (x0, x1) in k.ink.marked(s, st, f.to_seen(from), f.to_seen(to)) {
+            let x0 = std.num.max(x0 - f.shift, 0.0)
+            let x1 = std.num.min(x1 - f.shift, b.w)
+            if x1 > x0 { l.fill(l.area(folio.scene.box(b.x + x0, y, x1 - x0, line)), folio.theme.over(k.theme.dark, k.theme.accent, 0.4)) }
+        }
+    }
+    // Only as much is drawn as fits; what sticks out on either side is cut off by the clip.
+    let _ = k.ink.clipped(mut l, b, b.x - f.shift, y, s, st)
+    if on {
+        let x = l.px(b.x + here - f.shift)
+        l.lift()
+        l.fill(folio.scene.Area { x0: x, y0: l.px(y), x1: x + l.hair(), y1: l.px(y + line) }, k.theme.accent)
+        if !f.pending.is_empty() {
+            let w = k.ink.width(f.pending, st)
+            l.fill(folio.scene.Area { x0: x - l.px(w), y0: l.px(y + line) - l.hair(), x1: x, y1: l.px(y + line) }, color)
+        }
+    }
+}
+
+priv fn press(sym: u32, shift: bool = false, ctrl: bool = false) -> folio.keyboard.Stroke {
+    folio.keyboard.Stroke { sym, text: if sym < 256 && !ctrl { sym } else { 0 }, shift, ctrl, other: false, logo: false, repeats: true }
+}
+test "a field is edited with the usual keys" {
+    let f = Field.with("one two.txt")
+    f.select(0, 7)
+    assert f.key(press('n')) == .Changed && f.text == "n.txt"
+    let _ = f.key(press('ü'))
+    assert f.text == "nü.txt" && f.at == 3
+    let _ = f.key(press(folio.keys.BACKSPACE))
+    assert f.text == "n.txt"
+    let _ = f.key(press('z', false, true))
+    let _ = f.key(press('z', false, true))
+    assert f.text == "one two.txt"
+    let _ = f.key(press('y', false, true))
+    assert f.text != "one two.txt"
+    f.put("one two")
+    let _ = f.key(press(folio.keys.LEFT, true, true))
+    assert f.chosen() == "two" && f.key(press(folio.keys.DELETE)) == .Changed && f.text == "one "
+    let _ = f.compose("日本", "", 1, 0)
+    assert f.text == "one日本" && f.key(press(folio.keys.RETURN)) == .Nothing
+    assert f.compose("", "ka", 0, 0) == .Moved && f.text == "one日本"
+}

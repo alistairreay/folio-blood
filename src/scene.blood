@@ -35,7 +35,7 @@ pub struct Spot { pub x: i32, pub y: i32 }
 pub const ORIGIN: Spot = Spot { x: 0, y: 0 }
 
 /// A rectangle in the interface's pixels.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Box { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
 pub fn box(x: f64, y: f64, w: f64, h: f64) -> Box { Box { x, y, w, h } }
 pub fn Box.right(b: Box) -> f64 { b.x + b.w }
@@ -122,6 +122,9 @@ pub fn Layer.part(mut l: Layer) {
     if n > 0 && l.parts[n - 1].hash == 0 && (l.sheets.is_empty() || l.sheets[l.sheets.len() - 1].parts < n) { return }
     l.parts.push(Part { flats: l.flats.len(), shots: l.shots.len(), stamps: l.stamps.len() })
 }
+
+/// The last part ends where its things do, after some were taken away.
+pub fn Layer.settle(mut l: Layer) { let n = l.parts.len(); if n > 0 { l.parts[n - 1].stamps = l.stamps.len() } }
 
 @inline
 @overflow(wrap)

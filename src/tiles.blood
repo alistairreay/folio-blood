@@ -1,0 +1,240 @@
+/// Files as tiles, each with a picture or something that stands for it.
+namespace folio.tiles
+
+priv fn round(v: f64) -> f64 { (v + 0.5).floor() }
+
+/// A folder on a grid of 128 by 92, cut at the height where its tab ends.
+priv fn folder_tab(r: f64) -> str {
+    let t = std.num.min(r, 3.0)
+    let low = 8.5 + r
+    if r <= 0.0 { return "M4.5 ${low}V0.5H46L50 6.5H60V${low}Z" }
+    "M4.5 ${low}V${0.5 + r}Q4.5 0.5 ${4.5 + r} 0.5H${46.0 - t}Q46 0.5 ${46.0 + t * 0.6} ${0.5 + t * 0.9}L${50.0 - t * 0.6} ${6.5 - t * 0.9}Q50 6.5 ${50.0 + t} 6.5H60V${low}Z"
+}
+priv fn folder_edge(r: f64) -> str {
+    if r <= 0.0 { return "M4.5 88.5V0.5H46L50 6.5H123.5V88.5Z" }
+    let t = std.num.min(r, 3.0)
+    "M4.5 ${88.5 - r}V${0.5 + r}Q4.5 0.5 ${4.5 + r} 0.5H${46.0 - t}Q46 0.5 ${46.0 + t * 0.6} ${0.5 + t * 0.9}L${50.0 - t * 0.6} ${6.5 - t * 0.9}Q50 6.5 ${50.0 + t} 6.5H${123.5 - r}Q123.5 6.5 123.5 ${6.5 + r}V${88.5 - r}Q123.5 88.5 ${123.5 - r} 88.5H${4.5 + r}Q4.5 88.5 4.5 ${88.5 - r}Z"
+}
+
+/// How a tile stands among the others.
+@derive(Copy)
+struct Mood { on: bool, ring: bool, hover: bool, drop: bool, cut: bool }
+
+/// The colour that goes with a kind of file.
+pub fn color_of(t: folio.theme.Theme, kind: folio.mime.Kind) -> u32 {
+    match kind {
+        .Pdf => t.red,
+        .Text | .Document => t.color("blue"),
+        .Code | .Image | .Disc | .Database => t.color("cyan"),
+        .Audio | .Font => t.color("magenta"),
+        .Video | .Presentation => t.color("orange"),
+        .Archive | .Package => t.yellow,
+        .Spreadsheet | .Executable => t.green,
+        _ => t.second,
+    }
+}
+priv fn is_symbol(kind: folio.mime.Kind) -> bool { match kind { .Archive | .Spreadsheet | .Presentation | .Font | .Database | .Package | .Executable => true, _ => false } }
+
+/// Whether a file's text can be shown as a page.
+pub fn reads_as_text(kind: folio.mime.Kind, mime: str) -> bool { kind == .Text || kind == .Code || mime.starts_with("text/") }
+
+/// Draws the lines `from` to `end` of a grid of tiles.
+pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, look: folio.rows.Look, g: folio.pane.Grid, wide: f64, from: u64, end: u64) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let n = g.columns.to_u64()
+    let z = g.zoom
+    let whole = folio.scene.box(0.0, 0.0, wide, 1.0e6)
+    let small = k.style(12.0, 0)
+    let line = k.ink.line_height(small.size)
+    let art_w = 128.0 * z
+    let art_h = 92.0 * z
+    for i in from * n..std.num.min(end * n, f.count()) {
+        let at = i.to_i64()
+        let r = f.row(i)
+        let cell = k.side(folio.scene.box((i % n).to_f64() * g.wide, folio.rows.top(l, g.high, i / n, from), g.wide, g.high), whole)
+        let mood = Mood {
+            on: r.selected, ring: look.cursor && f.cursor == at && !r.selected, hover: look.hover == at, drop: look.drop == at,
+            cut: !look.cut.is_empty() && look.cut.contains(f.path_of(i)),
+        }
+        l.part()
+        let b = folio.scene.box(cell.x + ((g.wide - art_w) / 2.0).floor(), cell.y + 18.0, art_w, art_h)
+        if r.kind == folio.listing.FOLDER { folder(mut l, mut k, b, z, mood) }
+        else if f.item(i) is .Some(item) {
+            let color = if mood.on { t.accent } else if mood.hover { if t.bright == t.ink { folio.theme.over(t.ink, t.accent, 0.35) } else { t.bright } } else { t.ink }
+            k.icon(mut l, folio.icon.named(item.icon), b, 76.0 * z, color, 1.2)
+            if mood.ring { frame(mut l, mut k, b.middle(82.0 * z, 82.0 * z), if t.radius > 0.0 { k.corner(10.0) + 3.0 } else { 0.0 }, l.hair(), t.accent) }
+        } else { file(mut l, mut k, f, i, b, z, mood) }
+        l.lift()
+
+        // The name on one line or two, then its size and date.
+        let x = cell.x + 14.0
+        let w = cell.w - 28.0
+        let y = b.y + art_h + 12.0
+        let st = folio.ink.Style { size: small.size, color: if mood.cut { t.second } else if mood.on { t.accent } else { t.ink } }
+        let name = f.name(i)
+        let used: f64 = 1.0
+        if k.ink.width(name, st) <= w { let _ = k.ink.label(mut l, folio.scene.box(x, y, w, line), name, st, .Center) }
+        else {
+            let parts = k.ink.wrap(name, st, w, true)
+            let (a, first) = parts[0]
+            let _ = k.ink.label(mut l, folio.scene.box(x, y, w, line), std.text.trim(name[a..first].clone()).clone(), st, .Center)
+            if parts.len() > 1 {
+                used = 2.0
+                let rest: (u64, u64) = parts[1]
+                let _ = k.ink.label(mut l, folio.scene.box(x, y + round(line * 1.15), w, line), name[rest.0..].clone(), st, .Center)
+            }
+        }
+        let tiny = k.style(10.0, t.second)
+        let said = if r.kind == folio.listing.ITEM { f.extension(i) } else if r.kind == folio.listing.FOLDER { k.words.contents(r.count.to_i64()) } else {
+            let size = k.words.size(r.size)
+            let date = k.when(r.modified, look.now)
+            if size.is_empty() || date.is_empty() { "$size$date" } else { k.words.say(folio.words.said("%1 · %2", [size, date])) }
+        }
+        let _ = k.ink.label(mut l, folio.scene.box(x, y + round(line * 1.15 * used) + 3.0, w, k.ink.line_height(tiny.size)), said, tiny, .Center)
+        l.lift()
+    }
+    l.end()
+}
+
+priv fn frame(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, radius: f64, line: i32, color: u32) { l.round(mut k.ink.masks, l.area(b), radius * l.scale, 0, line, color) }
+priv fn dim(t: folio.theme.Theme, color: u32, cut: bool) -> u32 { if cut { folio.theme.over(t.ground, color, 0.4) } else { color } }
+
+priv fn folder(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, z: f64, m: Mood) {
+    let t = k.theme.clone()
+    let r = k.corner(10.0)
+    let fill = dim(t, if m.on || m.drop { folio.theme.over(t.folder, t.accent, 0.3) } else if m.hover { folio.theme.over(t.folder, t.ink, 0.06) } else { t.folder }, m.cut)
+    // Most of it is a plain box, which costs next to nothing. Only the tab is a mask.
+    let body = l.area(folio.scene.box(b.x + 4.5 * z, b.y + 6.5 * z, 119.0 * z, 82.0 * z))
+    l.round(mut k.ink.masks, body, r * z * l.scale, fill)
+    let size = l.px(60.0 * z)
+    let n = k.ink.masks.shape(1 + (r * 8.0).to_u32(), folder_tab(r), 60.0, size)
+    let mask = k.ink.masks.list[n.to_u64()]
+    l.stamp(mask, n, l.px(b.x), l.px(b.y), fill)
+    if m.on || m.ring || m.drop {
+        l.lift()
+        let line = (if m.drop { 2.5 } else if m.on { 1.5 } else { 1.0 }) * z * l.scale
+        let whole = l.px(128.0 * z)
+        let e = k.ink.masks.shape(101 + (r * 8.0).to_u32(), folder_edge(r), 128.0, whole, line)
+        let mask = k.ink.masks.list[e.to_u64()]
+        l.stamp(mask, e, l.px(b.x), l.px(b.y), t.accent)
+    }
+}
+
+/// A box on the grid of 128 by 92.
+priv fn on(z: f64, b: folio.scene.Box, x: f64, y: f64, w: f64, h: f64) -> folio.scene.Box { folio.scene.box(b.x + x * z, b.y + y * z, w * z, h * z) }
+
+priv fn file(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, i: u64, b: folio.scene.Box, z: f64, m: Mood) needs { folio.sys.Sys } {
+    let t = k.theme.clone()
+    let kind = f.kind(i)
+    let mime = f.mime(i)
+    let r = f.row(i)
+    let tint = dim(t, color_of(t, kind), m.cut)
+    let card = dim(t, t.lighter, m.cut)
+    let edge = dim(t, folio.theme.over(t.ground, t.ink, 0.16), m.cut)
+    let radius = k.corner(10.0)
+    let page = reads_as_text(kind, mime)
+    let size: i32 = if z * l.scale > 1.0 { 512 } else { 256 }
+    // Where it is within its box, on the grid of 128 by 92.
+    let own = folio.scene.box(31.0, 0.0, 66.0, 92.0)
+    let disc = false
+    let found: Option<folio.kit.Thumb> = if r.kind > folio.listing.ITEM { k.thumb(f.path_of(i), mime, r.modified, size, page) } else { .None }
+    if found is .Some(p) {
+        let (w, h) = (p.w.to_f64(), p.h.to_f64())
+        let from = folio.scene.Area { x0: 0, y0: 0, x1: p.w, y1: p.h }
+        if kind == .Video {
+            own = folio.scene.box(0.0, 0.0, 128.0, 92.0)
+            let s = std.num.min(w / 128.0, h / 92.0)
+            let (cw, ch) = ((128.0 * s).to_i32(), (92.0 * s).to_i32())
+            from = folio.scene.Area { x0: (p.w - cw) / 2, y0: (p.h - ch) / 2, x1: (p.w + cw) / 2, y1: (p.h + ch) / 2 }
+        } else {
+            let fit = std.num.min(128.0 / w, 92.0 / h)
+            own = folio.scene.box((128.0 - w * fit) / 2.0, (92.0 - h * fit) / 2.0, w * fit, h * fit)
+        }
+        let area = l.area(on(z, b, own.x, own.y, own.w, own.h))
+        l.show(p.picture - 1, area, from, if m.cut { 102 } else { 255 })
+        if radius > 0.0 { mat(mut l, mut k, area, radius * z * l.scale, t.ground) }
+        if kind == .Video {
+            l.lift()
+            l.round(mut k.ink.masks, l.area(on(z, b, 49.0, 31.0, 30.0, 30.0)), k.corner(4.0) * z * l.scale, folio.theme.fade(t.dark, 0.75))
+            k.icon(mut l, .Play, on(z, b, 49.0, 31.0, 30.0, 30.0), 16.0 * z, t.bright)
+        }
+    } else if kind == .Audio || kind == .Video {
+        own = folio.scene.box(0.0, 0.0, 128.0, 92.0)
+        l.round(mut k.ink.masks, l.area(b), radius * z * l.scale, if kind == .Video { dim(t, t.dark, m.cut) } else { card })
+        if kind == .Video { k.icon(mut l, .Play, b, 22.0 * z, tint) }
+        else {
+            l.lift()
+            let name = f.name(i)
+            for bar in 0..18 {
+                let h: u32 = 0
+                let p: u64 = 0
+                while p < name.len() { h = (h * 31 + folio.ink.next_char(name, mut p) + bar.to_u32() * 7) % 997 }
+                let high = (10 + h % 40).to_f64()
+                l.fill(l.area(on(z, b, 11.5 + bar.to_f64() * 6.0, (92.0 - high) / 2.0, 3.0, high)), tint)
+            }
+            tag(mut l, mut k, on(z, b, 0.0, 76.0, 123.0, 12.0), f.extension(i), z, t.second)
+        }
+    } else if kind == .Disc {
+        own = folio.scene.box(20.0, 2.0, 88.0, 88.0)
+        disc = true
+        let whole = on(z, b, 20.0, 2.0, 88.0, 88.0)
+        l.round(mut k.ink.masks, l.area(whole), 44.0 * z * l.scale, card, thick(l, 1.5 * z), folio.theme.over(t.lighter, tint, 0.55))
+        l.lift()
+        k.icon(mut l, .DiscShine, whole, 88.0 * z, folio.theme.over(t.lighter, tint, 0.45), 2.0 * 24.0 / 88.0)
+        l.round(mut k.ink.masks, l.area(on(z, b, 48.0, 30.0, 32.0, 32.0)), 16.0 * z * l.scale, 0, thick(l, z), folio.theme.over(t.lighter, tint, 0.45))
+        l.round(mut k.ink.masks, l.area(on(z, b, 56.0, 38.0, 16.0, 16.0)), 8.0 * z * l.scale, t.ground, thick(l, 1.5 * z), folio.theme.over(t.ground, t.ink, 0.22))
+        badge(mut l, mut k, on(z, b, 0.0, 0.0, 128.0, 83.0), true, f.extension(i), z, tint)
+    } else if is_symbol(kind) && !page {
+        own = folio.scene.box(22.0, 0.0, 84.0, 92.0)
+        l.round(mut k.ink.masks, l.area(on(z, b, 22.0, 0.0, 84.0, 92.0)), radius * z * l.scale, card, l.hair(), edge)
+        l.lift()
+        let ext = f.extension(i)
+        k.icon(mut l, folio.kit.icon_of(kind), on(z, b, 22.0, if ext.is_empty() { 0.0 } else { 0.0 - 8.0 }, 84.0, 92.0), 40.0 * z, tint, 1.4)
+        badge(mut l, mut k, on(z, b, 22.0, 0.0, 84.0, 86.0), false, ext, z, tint)
+    } else {
+        l.round(mut k.ink.masks, l.area(on(z, b, 31.0, 0.0, 66.0, 92.0)), radius * z * l.scale, card, l.hair(), edge)
+        l.lift()
+        l.fill(l.area(on(z, b, 40.0, 11.0, 34.0, 4.0)), tint)
+        let ink = dim(t, folio.theme.over(t.lighter, t.ink, 0.3), m.cut)
+        let lines: [(f64, f64); 5] = [(21.0, 48.0), (29.0, 48.0), (37.0, 40.0), (45.0, 48.0), (53.0, 30.0)]
+        for (y, w) in lines { l.fill(l.area(on(z, b, 40.0, y, w, 2.0)), ink) }
+        badge(mut l, mut k, on(z, b, 31.0, 0.0, 66.0, 86.0), false, f.extension(i), z, tint)
+    }
+    if m.on || m.ring || m.hover {
+        l.lift()
+        let whole = on(z, b, own.x, own.y, own.w, own.h).inset(-3.0, -3.0)
+        let line = std.num.max((( if m.on { 2.0 } else { 1.0 }) * l.scale + 0.5).floor().to_i32(), 1)
+        frame(mut l, mut k, whole, if disc { whole.w / 2.0 } else if radius > 0.0 { radius * z + 3.0 } else { 0.0 }, line, if m.on || m.ring { t.accent } else { folio.theme.over(t.ground, t.ink, 0.2) })
+    }
+}
+priv fn thick(l: folio.scene.Layer, w: f64) -> i32 { std.num.max((w * l.scale + 0.5).floor().to_i32(), 1) }
+
+/// Rounds the corners of a picture by laying the ground's colour over them.
+pub fn mat(mut l: folio.scene.Layer, mut k: folio.kit.Kit, a: folio.scene.Area, radius: f64, ground: u32) {
+    if radius <= 0.0 { return }
+    let n = k.ink.masks.nook(std.num.min(radius, std.num.min(a.wide(), a.high()).to_f64() / 2.0))
+    let m = k.ink.masks.list[n.to_u64()]
+    l.stamp(m, n, a.x0, a.y0, ground)
+    l.stamp(m, n, a.x1 - m.w, a.y0, ground, 1)
+    l.stamp(m, n, a.x0, a.y1 - m.h, ground, 2)
+    l.stamp(m, n, a.x1 - m.w, a.y1 - m.h, ground, 3)
+}
+
+/// Small letters at the lower right.
+priv fn tag(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, text: str, z: f64, color: u32) needs { folio.sys.Sys } {
+    let _ = k.ink.label(mut l, b, text, folio.ink.Style { size: 9.0 * z, color }, .Right)
+}
+/// The extension on a patch of its kind's colour, at the foot of a box.
+priv fn badge(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, middle: bool, ext: str, z: f64, color: u32) needs { folio.sys.Sys } {
+    if ext.is_empty() { return }
+    let short = ""
+    let n: u64 = 0
+    for c in std.text.chars(ext) { if n < 4 { short.push_char(c); n += 1 } }
+    let st = folio.ink.Style { size: 9.0 * z, color: k.theme.ground, bold: true }
+    let w = k.ink.width(short, st) + 8.0 * z
+    let h = k.ink.line_height(st.size) + 2.0 * z
+    let own = folio.scene.box(if middle { b.x + (b.w - w) / 2.0 } else { b.x }, b.y + b.h - h, w, h)
+    l.fill(l.area(own), color)
+    l.lift()
+    let _ = k.ink.label(mut l, own.inset(4.0 * z - 0.5, 0.0), short, st, .Center)
+}
