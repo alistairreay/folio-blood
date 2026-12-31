@@ -154,7 +154,7 @@ priv fn fitted(w: u64, h: u64, size: u64) -> (u64, u64) {
 /// Whether Folio reads pictures of a type itself.
 pub fn reads(mime: str) -> bool {
     match mime {
-        "image/png" | "image/apng" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/tiff" | "image/qoi" | "image/x-qoi" | "image/x-tga" | "image/x-portable-pixmap" | "image/x-portable-anymap" | "image/vnd.microsoft.icon" => true,
+        "image/png" | "image/apng" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/tiff" | "image/qoi" | "image/x-qoi" | "image/x-tga" | "image/x-portable-pixmap" | "image/x-portable-anymap" | "image/x-portable-bitmap" | "image/x-portable-graymap" | "image/x-xbitmap" | "image/x-xpixmap" | "image/vnd.microsoft.icon" => true,
         _ => is_drawing(mime),
     }
 }
@@ -186,6 +186,7 @@ priv fn picture(d: [u8], mime: str, size: u64, grow: bool) -> Option<Image> need
         return .Some(Image { w: s.width.to_i32(), h: s.height.to_i32(), pixels: folio.pictures.from_rgba(s.pixels.view_of()) })
     }
     if icon(d) is .Some(i) { return .Some(reduced(i, size)) }
+    if folio.pixmap.read(d, CAPS.max_pixels) is .Some(i) { return .Some(reduced(i, size)) }
     let head = image.inspect(d, CAPS) catch { _ => return .None }
     if head.format != .Jpeg {
         let i = image.decode(d, CAPS) catch { _ => return .None }

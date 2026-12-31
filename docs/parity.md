@@ -37,7 +37,7 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Views on Ctrl+1/2/3 and a button, remembered | `ViewButtons.qml`, `Main.qml` | `hand`, `settings` | works | test "settings are read and written as the original does"; beside, started with each |
 | Tiles and rows in steps: Ctrl+=, Ctrl+-, Ctrl+0, Ctrl+scroll | `FolderPane.qml` | `pane`, `hand` | works | tests "files grow and shrink in steps", "what is selected, and the way to it, stay in sight when files or letters grow"; beside |
 | Sorting by name, kind, newest, oldest, size; folders first; one order for each folder in all windows | `SortMenu.qml`, `foldermodel` | `listing`, `folder`, `settings` | works | tests "a folder is read, told apart and sorted", "Ctrl+S goes through the orders and says which"; beside |
-| Names sort as the language's alphabet does | `foldermodel.cpp` (ICU) | `order` | works, but | test "names sort as in a dictionary". Chinese isn't sorted by pinyin, and the sidebar's home folders sort by number and code point |
+| Names sort as the language's alphabet does | `foldermodel.cpp` (ICU) | `order` | works, but | test "names sort as in a dictionary". Chinese isn't sorted by pinyin |
 | Hidden files on Ctrl+H | `FolderPane.qml` | `folder` | works | beside |
 | Several windows in one process, Ctrl+N; Ctrl+W closes a half | `windows.cpp` | `app` | works | scenes clipboard, dragging |
 | A window split in two, Ctrl+Alt+N; each half with its own folder, history, size and keys | `Main.qml` | `front`, `hand` | works | test "each half has keys, history and size of its own"; beside |
@@ -64,7 +64,7 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Names of buttons after a moment | `FolioToolTip.qml` | `tips` | works | test "a button says what it is for after a moment"; beside |
 | Hover only after the pointer, frame of the cursor only after keys | `inputmode.cpp` | `hand` | works | beside |
 | Scrolling: touchpad, wheel that glides, flicks that coast | `kineticscroll.cpp` | `scroll` | works, but | tests "a flick goes on as fast as the fingers were", "a wheel glides, and notches add up", "speeds come from the last moments, across the end of the device's clock too", "fingers that moved both ways throw the columns and the list"; how it feels, nobody knows. A wheel's click moves 96 pixels in 110 ms, as the original's source has it; with Qt 6.12 on Wayland the original moves 72 in about 300 ms |
-| Scroll bars, shown while something moves or the pointer is on them | `FolioScrollBar.qml` | `rows`, `front`, `hand` | works, but | tests "a scroll bar shows while its list moves or the pointer is on it, and takes what is pressed there", "the keys have a scroll bar that can be taken"; beside. Those of the preview stay for 900 ms and don't show for the pointer |
+| Scroll bars, shown while something moves or the pointer is on them | `FolioScrollBar.qml` | `rows`, `front`, `hand`, `viewer` | works | tests "a scroll bar shows while its list moves or the pointer is on it, and takes what is pressed there", "the keys have a scroll bar that can be taken", "a preview's scroll bar shows while it moves or the pointer is there, and takes what is pressed"; beside |
 | Fingers | Qt's defaults | `hand` | differs | tests with made-up touches: "a finger throws a list as fast as it was, …" |
 
 ## Sidebar
@@ -123,7 +123,7 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Sharp pictures, those beside read ahead | `PreviewPane.qml` | `details`, `thumbs` | works | tests "sharp pictures are kept until the file changes", "what is said of the selected file" |
 | What plugins say about a file | `plugins.cpp` | `plugins` | works | test "plugins are asked once about a file, and again when it may have changed" |
 | Preview on Space, in a process of its own, which steps along with the window | `previewer.cpp` | `follow`, `preview`, `previewing` | works | tests "the preview and its pane go together", "arrows wait for Folio's step"; scene previews; beside |
-| Pictures: fitted, zoomed, dragged, double click; ones that move | `PreviewWindow.qml` | `viewer`, `animation` | works, but | tests "pictures fit the window, and are zoomed and dragged", "pictures move"; beside. XBM, XPM, PGM and PBM aren't read |
+| Pictures: fitted, zoomed, dragged, double click; ones that move | `PreviewWindow.qml` | `viewer`, `animation`, `pixmap` | works | tests "pictures fit the window, and are zoomed and dragged", "pictures move", "old kinds of pictures are read"; beside |
 | Drawings (SVG) | Qt SVG | `thumbs`, `cairo` | works, but | beside. Those with text or filters need librsvg, else an icon stands in |
 | Films and sound: K, Shift+arrows, bar, title and artist | `MediaPreview.qml` | `media` | works, but | tests "films and sound play, pause, jump and end", "films and sound are played by keys and the pointer"; sound beside, films only here, since Qt can't show them in software. Needs FFmpeg 6 to 9; ALSA's default output only; HDR isn't adapted |
 | PDFs: pages, zoom, text to mark and copy | `PdfPreview.qml` | `pdf`, `pages` | works, but | tests "pages are drawn and their text is selected", "pages are as wide as fits, and one is turned at a time"; seen here only, the original here had no Qt PDF. Needs poppler-glib |
@@ -141,7 +141,7 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 | Open and save dialogs through xdg-desktop-portal: files, several, folders, names, filters, Replace? | `chooser.cpp`, `ChooserBar.qml` | `chooser`, `dialogs`, `asking`, `foot` | works | five tests in `chooser`, two in `asking`; scene dialogs, which calls it as the portal does; beside: open, filters, save, replace. The portal itself wasn't in between |
 | The dialog knows the window that asked | `foreignparent.cpp` | `chooser`, `wayland` | written | test "the asking window is known by its handle". X11 windows are ignored, as in the original |
 | A program's own choices in a dialog | not supported | not supported | the same | |
-| `org.freedesktop.FileManager1`: shows files and folders | `filemanager1.cpp` | `notify`, `app` | works, but | test "others have folders and files shown"; scene shown_for_others. It doesn't answer Introspect |
+| `org.freedesktop.FileManager1`: shows files and folders | `filemanager1.cpp` | `notify`, `app` | works | test "others have folders and files shown"; scene shown_for_others |
 | Notifications, whose click goes to their window | `notifications.cpp` | `notify` | works | test "a click reaches who sent the notification, once", against a stand-in |
 | Command line: a path, a URI, `chooser`, `preview`, `--help` | `main.cpp` | `main` | works | test "the command line is understood as the original does". Qt's own options, such as `-platform`, aren't known. More here: `--version`, `--renderer`, `--bench` |
 | Desktop files, portal and D-Bus services, icon | `share/`, `CMakeLists.txt` | `share/`, `pkgbuild/` | works | the same files byte for byte; the package's contents were looked at |

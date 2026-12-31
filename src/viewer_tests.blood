@@ -200,6 +200,50 @@ test "pictures fit the window, and are zoomed and dragged" {
     } }
 }
 
+test "a preview's scroll bar shows while it moves or the pointer is there, and takes what is pressed" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        put("$d/b.txt", std.text.repeat("bravo\n", 200))
+        let r = shows(d, "b.txt")
+        r.settle()
+        assert !r.view.scene.layers[DOWN].shown
+        r.key(folio.keys.DOWN)
+        r.settle()
+        assert r.view.scene.layers[DOWN].shown
+        let n: f64 = 0.0
+        while r.view.tick(n) { r.settle(); n += 16.0 }
+        // It goes at once when that stands still, which has to be drawn once more.
+        assert r.view.dirty
+        r.settle()
+        assert !r.view.scene.layers[DOWN].shown && !r.view.tick(n)
+        let edge = r.view.room.right() - 3.0
+        r.view.motion(mut r.kit, edge, 600.0)
+        r.settle()
+        assert r.view.scene.layers[DOWN].shown && r.view.over == BAR_DOWN
+        r.view.motion(mut r.kit, 300.0, 600.0)
+        r.settle()
+        assert !r.view.scene.layers[DOWN].shown
+        // Pressed far below its handle, that comes there, and goes along even beside it.
+        r.view.press(mut r.kit, edge, r.view.room.y + r.view.room.h / 2.0)
+        assert (r.view.down.at / r.view.down.most - 0.5).abs() < 0.01
+        r.view.motion(mut r.kit, 300.0, 5000.0)
+        r.settle()
+        assert r.view.down.at == r.view.down.most && r.view.scene.layers[DOWN].shown
+        r.view.release(mut r.kit)
+        r.view.motion(mut r.kit, 300.0, 600.0)
+        r.settle()
+        assert !r.view.scene.layers[DOWN].shown
+        // Read from the right it is on the left.
+        r.kit.words.mirrored = true
+        r.view.dirty = true
+        r.settle()
+        r.view.motion(mut r.kit, 3.0, 600.0)
+        assert r.view.over == BAR_DOWN
+    } }
+}
+
 test "two fingers zoom, and one scrolls" {
     provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
         let dir = std.test.TempDir.new_in("/tmp", "folio-viewer")?
