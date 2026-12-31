@@ -120,8 +120,8 @@ pub fn Side.draw(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, wi
 priv fn heading(mut l: folio.scene.Layer, mut k: folio.kit.Kit, y: f64, text: str, w: f64, whole: folio.scene.Box, st: folio.ink.Style) -> f64 needs { folio.sys.Sys } {
     let line = k.ink.line_height(st.size)
     l.part()
-    let _ = k.ink.label(mut l, k.side(folio.scene.box(26.0, y + 20.0, w - 14.0, line), whole), std.text.upper(text), st, k.near())
-    y + 21.0 + line + 6.0
+    let _ = k.ink.label(mut l, k.side(folio.scene.box(26.0, y + 21.0, w - 14.0, line), whole), std.text.upper(text), st, k.near())
+    y + 21.0 + line + 6.0 + 1.0
 }
 
 priv fn Side.row(mut s: Side, mut l: folio.scene.Layer, mut k: folio.kit.Kit, i: u64, b: folio.scene.Box, whole: folio.scene.Box, active: bool, look: Look, radius: f64) needs { folio.sys.Sys } {

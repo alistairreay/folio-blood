@@ -23,7 +23,7 @@ Package {
             "utimensat", "faccessat", "copy_file_range", "ioctl", "fsync", "flock", "llistxattr", "lgetxattr", "lsetxattr", "realpath", "free",
             "posix_spawnp", "posix_spawn_file_actions_init", "posix_spawn_file_actions_destroy", "posix_spawn_file_actions_adddup2",
             "posix_spawn_file_actions_addchdir_np", "posix_spawnattr_init", "posix_spawnattr_destroy", "posix_spawnattr_setflags",
-            "posix_spawnattr_setsigdefault", "waitpid", "kill", "setpriority", "clock_gettime", "localtime_r", "getpwuid", "gethostname", "umask", "_exit",
+            "posix_spawnattr_setsigdefault", "waitpid", "kill", "setpriority", "clock_gettime", "localtime_r", "getpwuid", "gethostname", "umask", "setenv", "_exit",
             "posix_fadvise64", "chdir", "strerror", "getenv", "linkat", "lseek", "syscall",
             "@indirect",
         ]

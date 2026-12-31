@@ -28,10 +28,9 @@ pub enum Event {
     Active { on: bool },
     Motion { x: f64, y: f64 },
     Leave,
-    /// `at` is the time in milliseconds that the device gave, here and below.
-    Button { button: u32, down: bool, at: u32 },
+    Button { button: u32, down: bool, x: f64, y: f64 },
     /// By how much to scroll. `clicks` are those of a wheel, in 120ths. `stop` says that fingers
-    /// left the touchpad.
+    /// left the touchpad. `at` is the time in milliseconds that the device gave, here and below.
     Scroll { x: f64, y: f64, clicks_x: i32, clicks_y: i32, stop: bool, at: u32 },
     TouchDown { id: i32, x: f64, y: f64, at: u32 },
     TouchMove { id: i32, x: f64, y: f64, at: u32 },
@@ -47,12 +46,12 @@ pub enum Event {
     Clipboard,
     /// What the clipboard held, of the kind that was asked for.
     Pasted { kind: str, data: std.bytes.Bytes },
-    /// Something is dragged over the window; `DragLeave` ends it, or `Dropped` with what it was.
+    /// Files are dragged over the window: where they are, and which, as a text/uri-list, once their
+    /// program has said so. `DragLeave` ends it, or `Dropped`, which wants `end_drop` as an answer.
     DragOver { x: f64, y: f64 },
+    DragFiles { list: str },
     DragLeave,
-    Dropped { x: f64, y: f64, kind: str, data: std.bytes.Bytes },
-    /// What was dragged from here has been taken, or not. `moved` if the files are to go.
-    DragDone { moved: bool },
+    Dropped,
     /// What an input method writes: a text to put in, one that is not settled yet, and how many
     /// bytes before and after the cursor go first.
     Input { text: str, pending: str, before: u64, after: u64 },
@@ -130,6 +129,7 @@ struct Ids {
     source: u32 = 0,
     offer: u32 = 0,
     dragged: u32 = 0,
+    dropped: u32 = 0,
     dragging: u32 = 0,
     icon: u32 = 0,
     // Input methods.
@@ -146,7 +146,7 @@ pub fn Parcel.nothing() -> Parcel { Parcel {} }
 
 /// What is still being written to another program, or read from it.
 struct Out { fd: i32, text: str, at: u64 = 0 }
-struct In { fd: i32, kind: str, data: std.bytes.Bytes, offer: u32, dropped: bool, x: f64 = 0.0, y: f64 = 0.0 }
+struct In { fd: i32, kind: str, data: std.bytes.Bytes, dragged: bool }
 
 /// What scrolled since the pointer's last frame.
 @derive(Copy)
@@ -199,6 +199,12 @@ pub struct Window {
     priv cursor_size: u32,
     priv home: str,
     priv cursor_buffer: u32 = 0,
+    /// Pixels that were painted in software so far, and those that were only moved; for `--bench`.
+    pub painted: u64 = 0,
+    pub moved: u64 = 0,
+    /// Frames shown so far, and times that the screen could have shown another one in between.
+    pub frames: u64 = 0,
+    pub missed: u64 = 0,
     /// A frame was given and not yet shown.
     pub waiting: bool = false,
     /// When the compositor last asked for a frame, by its own clock and by ours, and the
@@ -211,12 +217,16 @@ pub struct Window {
     /// The buffer with the frame after that, which the surface has but does not show yet; 0 for
     /// none.
     priv next: u32 = 0,
+    /// What moves did not come far enough to look different, so that the next frame is for later.
+    priv skipped: bool = false,
     /// The compositor went away, or refused something.
     pub broken: bool = false,
     pub error: str = "",
     pub events: Vec<Event> = [],
     pub keys: folio.keyboard.Keyboard = folio.keyboard.Keyboard.new(),
     priv serial: u32 = 0,
+    /// That of the button or finger that went down last, which is what can drag something.
+    priv pressed: u32 = 0,
     priv pointer_serial: u32 = 0,
     priv shape: Option<Shape> = .None,
     priv rolled: Rolled = Rolled {},
@@ -225,9 +235,6 @@ pub struct Window {
     priv copied: Parcel = Parcel.nothing(),
     priv carried: Parcel = Parcel.nothing(),
     priv drag_serial: u32 = 0,
-    priv drag_at: (f64, f64),
-    /// What the target of a drag from here does with it.
-    priv carried_as: u32 = 0,
     priv icon_buffer: u32 = 0,
     priv giving: Vec<Out> = [],
     priv taking: Vec<In> = [],
@@ -396,7 +403,7 @@ pub fn Window.open(session: Session, wish: Wish) -> Option<Window> needs { folio
     if fd < 0 { return .None }
     let page = folio.sys.pages(DATA + ROOM)
     if page == 0 { return .None }
-    let w = Window { fd, number: wish.number, page, mouse: (0.0, 0.0), drag_at: (0.0, 0.0), want: (0, 0), cursor_theme: session.cursor_theme.clone(), cursor_size: session.cursor_size, home: session.home.clone() }
+    let w = Window { fd, number: wish.number, page, mouse: (0.0, 0.0), want: (0, 0), cursor_theme: session.cursor_theme.clone(), cursor_size: session.cursor_size, home: session.home.clone() }
     w.ids.registry = w.make(1, 1, [])
     w.settle()
     if w.broken || w.ids.compositor == 0 || w.ids.shm == 0 || w.ids.wm == 0 { return .None }
@@ -525,10 +532,13 @@ priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { foli
     } else if object == i.frame {
         w.ids.frame = 0
         w.waiting = false
+        w.skipped = false
         // One refresh is what most frames are apart; pauses and doubled ones say nothing.
         let at = get(d, 0)
         let gone = (at.to_i64() - w.frame_at.to_i64()).to_f64()
         if gone >= 3.0 && gone < w.beat * 1.5 { w.beat += (gone - w.beat) * 0.1 }
+        w.frames += 1
+        w.missed += std.num.clamp((gone / w.beat + 0.5).floor() - 1.0, 0.0, 1000.0).to_u64()
         w.frame_at = at
         w.asked_at = folio.sys.now_ms()
     } else if object == i.wm {
@@ -652,6 +662,7 @@ priv fn Window.touch_event(mut w: Window, op: u32, d: [u8]) {
     match op {
         0 => {
             w.serial = get(d, 0)
+            w.pressed = w.serial
             w.tell(.TouchDown { id: int(d, 12), x: fixed(d, 16), y: fixed(d, 20), at: get(d, 4) })
         },
         1 => { w.serial = get(d, 0); w.tell(.TouchUp { id: int(d, 8), at: get(d, 4) }) },
@@ -673,8 +684,9 @@ priv fn Window.pointer_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.
         2 => w.moved(fixed(d, 4), fixed(d, 8)),
         3 => {
             w.serial = get(d, 0)
+            if get(d, 12) == 1 { w.pressed = w.serial }
             let button = match get(d, 8) { 0x110 => LEFT, 0x111 => RIGHT, 0x112 => MIDDLE, 0x113 | 0x116 => BACK, 0x114 | 0x115 => FORWARD, _ => return }
-            w.tell(.Button { button, down: get(d, 12) == 1, at: get(d, 4) })
+            w.tell(.Button { button, down: get(d, 12) == 1, x: w.mouse.0, y: w.mouse.1 })
         },
         // A frame holds all that happened at once.
         4 => {
@@ -780,19 +792,22 @@ priv fn Window.board_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sy
     match op {
         0 => w.offers.push(Offer { id: get(d, 0) }),
         1 => {
+            w.stop_looking()
+            if w.ids.dropped != 0 { w.end_drop(false, false); w.tell(.DragLeave) }
             w.drag_serial = get(d, 0)
             w.ids.dragged = get(d, 16)
-            w.drag_at = (fixed(d, 8), fixed(d, 12))
-            w.tell(.DragOver { x: w.drag_at.0, y: w.drag_at.1 })
+            if !w.has(w.ids.dragged, FILES) || !w.fetch(w.ids.dragged, FILES, true) { return }
+            w.tell(.DragOver { x: fixed(d, 8), y: fixed(d, 12) })
         },
-        2 => { w.ids.dragged = 0; w.drop_offers(); w.tell(.DragLeave) },
-        3 => {
-            w.drag_at = (fixed(d, 4), fixed(d, 8))
-            w.tell(.DragOver { x: w.drag_at.0, y: w.drag_at.1 })
-        },
+        // After a drop this comes too, and means nothing.
+        2 => { w.ids.dragged = 0; w.drop_offers(); if w.ids.dropped == 0 { w.stop_looking(); w.tell(.DragLeave) } },
+        3 => if w.has(w.ids.dragged, FILES) { w.tell(.DragOver { x: fixed(d, 4), y: fixed(d, 8) }) },
         4 => {
-            let kind = w.dragged_as("text/uri-list")
-            if kind.is_empty() || !w.fetch(w.ids.dragged, kind, true) { w.ids.dragged = 0; w.drop_offers(); w.tell(.DragLeave) }
+            w.ids.dropped = w.ids.dragged
+            w.ids.dragged = 0
+            // Which files they are may still be on its way.
+            for t in w.taking { if t.dragged { return } }
+            w.tell(.Dropped)
         },
         5 => { w.ids.offer = get(d, 0); w.drop_offers(); w.tell(.Clipboard) },
         _ => {},
@@ -804,7 +819,7 @@ priv fn Window.drop_offers(mut w: Window) {
     let i: u64 = 0
     while i < w.offers.len() {
         let id = w.offers[i].id
-        if id != w.ids.offer && id != w.ids.dragged {
+        if id != w.ids.offer && id != w.ids.dragged && id != w.ids.dropped {
             w.call(id, 2, [])
             let _ = w.offers.try_remove(i)
         } else { i += 1 }
@@ -815,14 +830,13 @@ priv fn Window.has(w: Window, offer: u32, kind: str) -> bool {
     for o in w.offers { if o.id == offer && offer != 0 { for k in o.kinds { if k == kind { return true } } } }
     false
 }
-priv fn Window.dragged_as(w: Window, kind: str) -> str { if w.has(w.ids.dragged, kind) { kind.clone() } else { "" } }
+priv const FILES: str = "text/uri-list"
+/// What was dragged is not to be known any more.
+priv fn Window.stop_looking(mut w: Window) needs { folio.sys.Sys } {
+    for t in w.taking { if t.dragged { let _ = folio.sys.Sys.close(t.fd) } }
+    w.taking.retain({ t => !t.dragged })
+}
 
-/// Whether files are what is dragged over the window.
-pub fn Window.files_dragged(w: Window) -> bool { w.has(w.ids.dragged, "text/uri-list") }
-/// Whether they come from this very window.
-pub fn Window.own_drag(w: Window) -> bool { w.ids.dragging != 0 }
-/// What was dragged from here, in one of its forms.
-pub fn Window.carried_form(w: Window, kind: str) -> str { for (k, text) in w.carried.forms { if k == kind { return text.clone() } }; "" }
 /// What the source of a drag allows.
 pub fn Window.drag_allows(w: Window) -> u32 { for o in w.offers { if o.id == w.ids.dragged && o.id != 0 { return o.actions } }; 0 }
 
@@ -832,9 +846,18 @@ pub fn Window.accept_drag(mut w: Window, action: u32) {
     if w.ids.dragged == 0 { return }
     let at = w.begin(w.ids.dragged, 0)
     w.out.push_u32_le(w.drag_serial)
-    if action != 0 { w.string("text/uri-list") } else { w.out.push_u32_le(0) }
+    if action != 0 { w.string(FILES) } else { w.out.push_u32_le(0) }
     w.end(at)
     w.call(w.ids.dragged, 4, [if action == 0 { 0 } else { COPY | MOVE }, action])
+}
+
+/// Tells the source of what was dropped what became of it. When nothing was done, or it believes
+/// that its files were moved and they weren't, it hears that they weren't taken.
+pub fn Window.end_drop(mut w: Window, taken: bool, moved: bool) {
+    let id = w.ids.dropped
+    w.ids.dropped = 0
+    for o in w.offers { if o.id == id && id != 0 && taken && o.action != 0 && (moved || o.action != MOVE) { w.call(id, 3, []); break } }
+    w.drop_offers()
 }
 
 /// Begins to drag something. `icon` is what hangs at the pointer: its size, its pixels, and where
@@ -846,21 +869,23 @@ pub fn Window.start_drag(mut w: Window, move what: Parcel, actions: u32, size: (
     for (kind, _) in what.forms { w.say(w.ids.dragging, 0, kind) }
     w.call(w.ids.dragging, 2, [actions])
     w.carried = move what
-    w.carried_as = 0
     if w.ids.icon != 0 { w.call(w.ids.icon, 0, []) }
     w.ids.icon = 0
     let b = w.still(size.0, size.1, pixels)
     if b != 0 { w.ids.icon = w.make(w.ids.compositor, 0, []) }
-    w.call(w.ids.board, 0, [w.ids.dragging, w.ids.surface, w.ids.icon, w.serial])
+    w.call(w.ids.board, 0, [w.ids.dragging, w.ids.surface, w.ids.icon, w.pressed])
     if b != 0 {
+        let view: u32 = 0
         if w.ids.viewport != 0 {
-            let view = w.make(w.ids.viewporter, 1, [w.ids.icon])
+            view = w.make(w.ids.viewporter, 1, [w.ids.icon])
             w.call(view, 2, [signed((size.0.to_f64() / scale + 0.5).to_i32()), signed((size.1.to_f64() / scale + 0.5).to_i32())])
         } else { w.call(w.ids.icon, 8, [scale.to_u32()]) }
         w.call(w.ids.icon, 1, [b, 0, 0])
         w.call(w.ids.icon, 10, [signed(0 - hold.0), signed(0 - hold.1)])
         w.call(w.ids.icon, 2, [0, 0, signed(size.0), signed(size.1)])
         w.call(w.ids.icon, 6, [])
+        // The size stays until the next commit, which there isn't.
+        if view != 0 { w.call(view, 0, []) }
         if w.icon_buffer != 0 { w.call(w.icon_buffer, 0, []) }
         w.icon_buffer = b
     }
@@ -868,13 +893,18 @@ pub fn Window.start_drag(mut w: Window, move what: Parcel, actions: u32, size: (
 
 priv fn Window.drag_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.Sys } {
     match op {
-        1 => { let kind = string_at(d, 0).0; let text = w.carried_form(kind); w.give(text) },
-        5 => w.carried_as = get(d, 0),
+        1 => {
+            let kind = string_at(d, 0).0
+            let text = ""
+            for (k, t) in w.carried.forms { if k == kind { text = t.clone() } }
+            w.give(text)
+        },
+        // It was taken, or not. Whatever was to be done with the files has been done where they went.
         2 | 4 => {
             w.call(w.ids.dragging, 1, [])
             w.ids.dragging = 0
             if w.ids.icon != 0 { w.call(w.ids.icon, 0, []); w.ids.icon = 0 }
-            w.tell(.DragDone { moved: op == 4 && w.carried_as == MOVE })
+            w.carried = Parcel {}
         },
         _ => {},
     }
@@ -944,6 +974,14 @@ pub fn Window.put_text(mut w: Window, text: str) { w.put_on_clipboard(Parcel.of_
 pub fn Parcel.of_text(text: str) -> Parcel { let p = Parcel {}; for i in 0..5u64 { p.forms.push((TEXTS[i].clone(), text.clone())) }; p }
 /// The names that text goes by.
 pub const TEXTS: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+pub fn Window.owns_clipboard(w: Window) -> bool { w.ids.source != 0 }
+/// Takes back what it put on the clipboard, for another window to offer when this one closes.
+pub fn Window.keep_clipboard(mut w: Window) -> Option<Parcel> {
+    if w.ids.source == 0 { return .None }
+    w.call(w.ids.source, 1, [])
+    w.ids.source = 0
+    .Some(std.mem.replace(mut w.copied, Parcel {}))
+}
 /// Leaves nothing on the clipboard.
 pub fn Window.clear_clipboard(mut w: Window) {
     if w.ids.board == 0 { return }
@@ -953,6 +991,8 @@ pub fn Window.clear_clipboard(mut w: Window) {
     w.tell(.Clipboard)
 }
 
+/// Whether another window or program has something on the clipboard.
+pub fn Window.has_clipboard(w: Window) -> bool { w.ids.offer != 0 }
 /// The first of these kinds that the clipboard has, or an empty string.
 pub fn Window.clipboard_as(w: Window, kinds: [str]) -> str {
     for kind in kinds {
@@ -971,7 +1011,7 @@ pub fn Window.paste(mut w: Window, kind: str) needs { folio.sys.Sys } {
     if w.ids.offer != 0 { let _ = w.fetch(w.ids.offer, kind, false) }
 }
 
-priv fn Window.fetch(mut w: Window, offer: u32, kind: str, dropped: bool) -> bool needs { folio.sys.Sys } {
+priv fn Window.fetch(mut w: Window, offer: u32, kind: str, dragged: bool) -> bool needs { folio.sys.Sys } {
     let ends = folio.sys.pipe(folio.sys.O_NONBLOCK)
     if ends.first < 0 { return false }
     let at = w.begin(offer, 1)
@@ -981,7 +1021,7 @@ priv fn Window.fetch(mut w: Window, offer: u32, kind: str, dropped: bool) -> boo
     folio.sys.set_blocking(ends.second, true)
     w.send_with(at, ends.second)
     let _ = folio.sys.Sys.close(ends.second)
-    w.taking.push(In { fd: ends.first, kind: kind.clone(), data: std.bytes.Bytes.new(), offer, dropped, x: w.drag_at.0, y: w.drag_at.1 })
+    w.taking.push(In { fd: ends.first, kind: kind.clone(), data: std.bytes.Bytes.new(), dragged })
     true
 }
 priv const LARGEST: u64 = 33554432
@@ -1000,17 +1040,15 @@ priv fn Window.take_on(mut w: Window) needs { folio.sys.Sys } {
         if !done { i += 1; continue }
         let .Some(t) = w.taking.try_remove(i) else { break }
         let _ = folio.sys.Sys.close(t.fd)
-        if !t.dropped { w.tell(.Pasted { kind: t.kind, data: t.data }); continue }
-        // The other side may forget about it now, or remove what was moved.
-        w.call(t.offer, 3, [])
-        w.ids.dragged = 0
-        w.drop_offers()
-        w.tell(.Dropped { x: t.x, y: t.y, kind: t.kind, data: t.data })
+        if !t.dragged { w.tell(.Pasted { kind: t.kind, data: t.data }); continue }
+        w.tell(.DragFiles { list: std.text.from_utf8_lossy(t.data.view_of()) })
+        if w.ids.dropped != 0 { w.tell(.Dropped) }
     }
 }
 
 // ---- input methods, and keyboards on the screen
 
+pub fn Window.takes_input(w: Window) -> bool { w.input_on }
 /// Says that a field takes text at that place, or that none does.
 pub fn Window.take_input(mut w: Window, on: bool, area: (i32, i32, i32, i32)) {
     if w.ids.input == 0 || !on && !w.input_on { return }
@@ -1204,44 +1242,13 @@ priv fn Window.paint(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, ink:
         at = .Some(sheet.buffers.len() - 1)
     }
     let .Some(n) = at else { return false }
-    let map = sheet.buffers[n].map
-    let row = s.w.to_u64() * 4
-    let todo = s.changes(sheet.buffers[n].shown, true)
-    for m in todo.shifts { shift(map, row, m) }
-    for a in todo.areas {
-        // In strips, so that the pixels fit the processor's cache.
-        let y = a.y0
-        while y < a.y1 {
-            let strip = folio.scene.Area { x0: a.x0, y0: y, x1: a.x1, y1: std.num.min(y + STRIP, a.y1) }
-            folio.soft.paint(s, ink, strip, mut w.pixels)
-            let each = a.wide().to_u64()
-            let to = map + y.to_u64() * row + a.x0.to_u64() * 4
-            if a.wide() == s.w { folio.sys.Sys.copy_words(to, w.pixels.view_of()) } else {
-                for k in 0..strip.high().to_u64() { folio.sys.Sys.copy_words(to + k * row, w.pixels.view_of()[k * each..(k + 1) * each]) }
-            }
-            y = strip.y1
-        }
-    }
+    let done = folio.soft.renew(sheet.buffers[n].map, s, ink, s.changes(sheet.buffers[n].shown, true), mut w.pixels)
+    w.painted += done.0
+    w.moved += done.1
     s.note(mut sheet.buffers[n].shown)
     w.attach(mut sheet, n, s, wide, high, damage)
     true
 }
-priv const STRIP: i32 = 32
-
-/// Moves rows of pixels that stay the same within a buffer.
-priv fn shift(map: u64, row: u64, m: folio.scene.Shift) needs { folio.sys.Sys } {
-    let from = std.num.max(m.box.y0, m.box.y0 - m.by)
-    let rows = (m.box.high() - (if m.by < 0 { 0 - m.by } else { m.by })).to_u64()
-    let source = map + from.to_u64() * row + m.box.x0.to_u64() * 4
-    let target = map + (from + m.by).to_u64() * row + m.box.x0.to_u64() * 4
-    let bytes = m.box.wide().to_u64() * 4
-    if bytes == row { folio.sys.Sys.shift(target, source, rows * row); return }
-    for k in 0..rows {
-        let r = if m.by > 0 { rows - 1 - k } else { k }
-        folio.sys.Sys.shift(target + r * row, source + r * row, bytes)
-    }
-}
-
 /// Gives the surface a buffer that was drawn.
 priv fn Window.attach(mut w: Window, mut sheet: Sheet, n: u64, s: folio.scene.Scene, wide: i32, high: i32, damage: Vec<folio.scene.Area>) {
     s.note(mut sheet.shown)
@@ -1255,7 +1262,7 @@ priv fn Window.attach(mut w: Window, mut sheet: Sheet, n: u64, s: folio.scene.Sc
 /// Whether a frame can be drawn. While one waits to be shown, the next can be drawn: then that is
 /// ready as soon as the compositor asks, and a slow machine does not miss every other picture of
 /// the screen. Not while the size changes, which would make that a waste.
-pub fn Window.room(w: Window) -> bool { !w.waiting || w.settled && w.next == 0 }
+pub fn Window.room(w: Window) -> bool { !w.waiting || w.settled && w.next == 0 && !w.skipped }
 
 /// When a frame that is drawn now will be seen, in milliseconds by this program's clock. What moves
 /// is drawn where it is then, so that it moves evenly however long the drawing takes.
@@ -1292,8 +1299,9 @@ priv fn Window.commit(mut w: Window) {
 }
 
 /// Shows a scene, if it differs from what is shown. `wide` by `high` is the window's size in
-/// interface pixels. While the last one waits to be shown, this one becomes the next.
-pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) needs { folio.sys.Sys, folio.gpu.Gl } {
+/// interface pixels. While the last one waits to be shown, this one becomes the next. With `more`
+/// to come the compositor is asked when, even if this one looks like the last.
+pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32, more: bool) needs { folio.sys.Sys, folio.gpu.Gl } {
     let sheet = std.mem.replace(mut w.sheet, Sheet {})
     let new = false
     if w.hard { new = w.paint_hard(mut sheet, s, mut ink, mut gpu, wide, high) }
@@ -1302,12 +1310,15 @@ pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.In
         if new && w.turned { w.call(w.ids.surface, 7, [0]); w.turned = false }
     }
     w.sheet = move sheet
-    if new && !w.waiting { w.commit() }
+    if w.waiting { w.skipped = !new && more } else if new || more { w.commit() }
 }
+
+/// Whether pictures of the last frame are still to be sent to the graphics processor.
+pub fn Window.is_late(w: Window, gpu: Option<folio.gpu.Gpu>) -> bool { if gpu is .Some(g) { w.hard && g.is_late(w.number) } else { false } }
 
 /// The same with the graphics processor. When that has no memory left, the software goes on.
 priv fn Window.paint_hard(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
-    let late = if gpu is .Some(g) { g.late } else { false }
+    let late = w.is_late(gpu)
     let damage = s.changes(sheet.shown, false).areas
     if late && damage.is_empty() { damage.push(s.whole()) }
     if damage.is_empty() { return false }

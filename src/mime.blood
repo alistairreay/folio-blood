@@ -19,6 +19,8 @@ priv struct Source { dir: str, data: std.bytes.Bytes, hidden: Vec<str> = [] }
 /// The database: the user's directory first, then the system's.
 pub struct Types { priv sources: Vec<Source> }
 
+pub fn none() -> Types { Types { sources: [] } }
+
 /// Where XDG has data files: the user's directory first.
 pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
     let home = std.sys.Env.var_non_empty("HOME") ?? ""
@@ -203,14 +205,21 @@ priv fn Types.walk(t: Types, mut f: Found, source: u64, first: u64, count: u64, 
 }
 
 /// Tries the patterns of a list one by one: there are few that aren't plain endings.
+/// Whether the first or last character of a pattern can stand for that of a name.
+priv fn may_stand(c: u8, name: u8, fold: bool) -> bool { c == '*' || c == '?' || c == '[' || c == ']' || c == name || fold && lower(c) == lower(name) }
 priv fn Types.patterns(t: Types, mut f: Found, source: u64, list: u64, name: [u8]) -> bool {
     let d = t.sources[source].data.view_of()
     let any = false
     for i in 0..place(d, list) {
         let at = list + 4 + 12 * i
-        let pattern = chars(d, place(d, at))
         let flags = word(d, at + 8)
-        if !matches(pattern, name, flags & 256 == 0) { continue }
+        let fold = flags & 256 == 0
+        // The first letter rules most of them out, for every name in a folder.
+        let from = place(d, at)
+        if from >= d.len() || !may_stand(d[from], name[0], fold) { continue }
+        let pattern = chars(d, from)
+        if pattern.is_empty() || !may_stand(pattern[pattern.len() - 1], name[name.len() - 1], fold) { continue }
+        if !matches(pattern, name, fold) { continue }
         t.add(mut f, Name { source, at: place(d, at + 4) }, flags & 255, pattern.len())
         any = true
     }
@@ -524,6 +533,18 @@ test "a pattern fits a name" {
     assert matches("a*b*c", "aXbYbZc") && !matches("a*b*c", "aXbY") && matches("[", "[")
 }
 
+test "what the ends of a name rule out doesn't fit" {
+    let names = ["a", "A", "b.so.1", "core", "Core", "x~", "read.1", "[ab", "b]", "*", "a,v", "001.vdr", "Makefile.am"]
+    for p in ["a", "A", "*", "*~", "?", "*.so.[0-9]*", "[0-9][0-9][0-9].vdr", "*.[1-9]", "[ab", "b]", "[!a]", "core", "*,v", "makefile.*", "*.[a-z]*"] {
+        let pattern: [u8] = p
+        for n in names {
+            let name: [u8] = n
+            for fold in [true, false] {
+                if matches(pattern, name, fold) { assert may_stand(pattern[0], name[0], fold) && may_stand(pattern[pattern.len() - 1], name[name.len() - 1], fold) }
+            }
+        }
+    }
+}
 test "types by name, content and both, as Qt tells them" {
     provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
         let t = Types.load(["/usr/share"])

@@ -160,6 +160,7 @@ pub shareable extern service Sys {
     priv fn getpwuid_c(uid: u32) -> std.ffi.CSize = "getpwuid"
     priv fn gethostname_c(@ptr mut out: [u8], n: std.ffi.CSize) -> i32 = "gethostname"
     fn umask(mode: u32) -> u32 = "umask"
+    priv fn setenv_c(@ptr name: [u8], @ptr value: [u8], over: i32) -> i32 = "setenv"
     /// Ends the program at once, whatever its threads are doing.
     fn exit(code: i32) = "_exit"
     // HarfBuzz and FreeType.
@@ -552,7 +553,7 @@ pub fn advise(fd: i32, from: i64, n: i64, advice: i32) needs { Sys } { let _ = S
 pub fn here() -> str needs { Sys } { read_link("/proc/self/cwd") }
 pub fn go(path: str) needs { Sys } { let _ = Sys.chdir_c("$path\0") catch { std.os.Errno { .. } => 0i32 } }
 
-/// A variable of the environment that isn't empty. For threads too: nothing here changes any.
+/// A variable of the environment that isn't empty. For threads too: none changes once they run.
 pub fn env(name: str) -> Option<str> needs { Sys } {
     let at = Sys.getenv_c("$name\0").to_u64()
     if at == 0 { return .None }
@@ -598,6 +599,9 @@ pub fn shared(bytes: u64) -> i32 needs { Sys } {
     let _ = Sys.ftruncate_c(fd, Wide { bits: bytes.to_i64() }) catch { std.os.Errno { .. } => { let _ = Sys.close(fd); return -1 } }
     fd
 }
+
+/// Says something to libraries, and to programs started later. Only before there are threads.
+pub fn set_env(name: str, value: str) needs { Sys } { let _ = Sys.setenv_c("$name\0", "$value\0", 1) }
 
 /// The C string at `at`.
 pub fn text_at(at: u64) -> str needs { Sys } {

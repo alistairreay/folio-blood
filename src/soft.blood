@@ -31,6 +31,47 @@ priv fn fill(mut row: [u32], color: u32, fade: u32) {
     for i in 0..row.len() { row[i] = over(row[i], color & 0xff00ff, color >> 8 & 0xff, a) }
 }
 
+/// Brings a buffer in shared memory up to date. Answers how many pixels were painted, and how many
+/// moved.
+pub fn renew(map: u64, s: folio.scene.Scene, ink: folio.ink.Ink, todo: folio.scene.Changes, mut pixels: Vec<u32>) -> (u64, u64) needs { folio.sys.Sys } {
+    let row = s.w.to_u64() * 4
+    let (painted, moved): (u64, u64) = (0, 0)
+    for m in todo.shifts { moved += shift(map, row, m) }
+    for a in todo.areas {
+        let each = a.wide().to_u64()
+        painted += each * a.high().to_u64()
+        // In strips, so that the pixels fit the processor's cache.
+        let y = a.y0
+        while y < a.y1 {
+            let strip = folio.scene.Area { x0: a.x0, y0: y, x1: a.x1, y1: std.num.min(y + STRIP, a.y1) }
+            paint(s, ink, strip, mut pixels)
+            let to = map + y.to_u64() * row + a.x0.to_u64() * 4
+            if a.wide() == s.w { folio.sys.Sys.copy_words(to, pixels.view_of()) } else {
+                for k in 0..strip.high().to_u64() { folio.sys.Sys.copy_words(to + k * row, pixels.view_of()[k * each..(k + 1) * each]) }
+            }
+            y = strip.y1
+        }
+    }
+    (painted, moved)
+}
+priv const STRIP: i32 = 32
+
+/// Moves rows of pixels that stay the same within a buffer.
+priv fn shift(map: u64, row: u64, m: folio.scene.Shift) -> u64 needs { folio.sys.Sys } {
+    let from = std.num.max(m.box.y0, m.box.y0 - m.by)
+    let rows = (m.box.high() - (if m.by < 0 { 0 - m.by } else { m.by })).to_u64()
+    let source = map + from.to_u64() * row + m.box.x0.to_u64() * 4
+    let target = map + (from + m.by).to_u64() * row + m.box.x0.to_u64() * 4
+    let bytes = m.box.wide().to_u64() * 4
+    if bytes == row { folio.sys.Sys.shift(target, source, rows * row) } else {
+        for k in 0..rows {
+            let r = if m.by > 0 { rows - 1 - k } else { k }
+            folio.sys.Sys.shift(target + r * row, source + r * row, bytes)
+        }
+    }
+    rows * bytes / 4
+}
+
 /// Paints one part of a scene. `out` holds its rows, and nothing else.
 pub fn paint(s: folio.scene.Scene, ink: folio.ink.Ink, a: folio.scene.Area, mut out: Vec<u32>) {
     let wide = a.wide().to_u64()
@@ -46,7 +87,7 @@ pub fn paint(s: folio.scene.Scene, ink: folio.ink.Ink, a: folio.scene.Area, mut 
         if ground != 0 {
             for y in seen.y0..seen.y1 {
                 let at = (y - a.y0).to_u64() * wide
-                fill(mut out.slice_mut(at + (seen.x0 - a.x0).to_u64(), at + (seen.x1 - a.x0).to_u64()), ground, 256)
+                fill(mut out.slice_mut(at + (seen.x0 - a.x0).to_u64(), at + (seen.x1 - a.x0).to_u64()), ground, s.layers[n].fade)
             }
         }
         layer(s.layers[n], ink, a, seen, wide, mut out)

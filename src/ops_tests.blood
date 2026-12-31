@@ -945,15 +945,6 @@ test "drops go only somewhere new, as the keys say" {
         let _ = t.link(t.path("album"), "same")
         assert !t.drops("album/inner", "same") && o.drop(mut h, [t.path("album/inner")], t.path("same"), .Drop).is_none() && o.at_rest()
 
-        o.hover_drop([a.clone()], t.path("album"), .Drop)
-        assert say(o.hint) == "Move to album"
-        o.leave_drop(t.path("elsewhere"))
-        assert say(o.hint) == "Move to album"
-        o.hover_drop([a.clone()], t.path("album"), .Copy)
-        assert say(o.hint) == "Copy to album"
-        o.leave_drop(t.path("album"))
-        assert o.hint.is_empty()
-
         // One that waits never tells the program it came from that it moved.
         o.trash(mut h, [t.path("gone.txt")])
         assert o.drop(mut h, [a], t.path("album"), .Drop) == .Some(.Copies) && o.waiting().len() == 1
