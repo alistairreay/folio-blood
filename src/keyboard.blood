@@ -1,0 +1,139 @@
+/// What keys mean, by libxkbcommon. It is opened, and the keymap read, when the first key is
+/// pressed: a tablet without a keyboard never pays for it.
+namespace folio.keyboard
+
+/// `sym` is an XKB keysym, `text` a character or 0. `other` is Alt.
+@derive(Copy)
+pub struct Stroke { pub sym: u32, pub text: u32, pub shift: bool, pub ctrl: bool, pub other: bool, pub logo: bool, pub repeats: bool }
+
+priv const NAMES: [str; 13] = [
+    "xkb_context_new", "xkb_context_unref", "xkb_keymap_new_from_string", "xkb_keymap_unref", "xkb_state_new", "xkb_state_unref",
+    "xkb_state_update_mask", "xkb_state_key_get_one_sym", "xkb_state_key_get_utf32", "xkb_state_get_keymap", "xkb_keymap_num_layouts_for_key",
+    "xkb_keymap_key_get_syms_by_level", "xkb_keymap_key_repeats",
+]
+// Their places in `f`.
+priv const CONTEXT_NEW: u64 = 0
+priv const CONTEXT_UNREF: u64 = 1
+priv const KEYMAP_NEW: u64 = 2
+priv const KEYMAP_UNREF: u64 = 3
+priv const STATE_NEW: u64 = 4
+priv const STATE_UNREF: u64 = 5
+priv const UPDATE_MASK: u64 = 6
+priv const ONE_SYM: u64 = 7
+priv const UTF32: u64 = 8
+priv const GET_KEYMAP: u64 = 9
+priv const LAYOUTS: u64 = 10
+priv const SYMS_BY_LEVEL: u64 = 11
+priv const REPEATS: u64 = 12
+
+priv const DEAD_CIRCUMFLEX: u32 = 0xfe52
+
+pub struct Keyboard {
+    priv f: Vec<u64> = [],
+    priv tried: bool = false,
+    /// The keymap as the compositor sent it, until it is read.
+    priv fd: i32 = -1,
+    priv bytes: u64 = 0,
+    priv state: u64 = 0,
+    /// Pressed, latched and locked modifiers, and the layout.
+    priv mods: [u32; 4] = [0, 0, 0, 0],
+    /// Repeats a second, and the wait before the first in ms.
+    pub rate: i32 = 25,
+    pub delay: i32 = 600,
+}
+
+pub fn Keyboard.new() -> Keyboard { Keyboard {} }
+
+@inline
+priv fn low(v: u64) -> u32 { (v & 0xffff_ffff).to_u32() }
+
+priv fn Keyboard.do(k: Keyboard, n: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0) -> u64 needs { folio.sys.Sys } {
+    folio.sys.Sys.call(k.f[n], a, b, c, d, e, f, g)
+}
+
+/// Takes a keymap over.
+pub fn Keyboard.keymap(mut k: Keyboard, fd: i32, bytes: u32) needs { folio.sys.Sys } {
+    if k.fd >= 0 { let _ = folio.sys.Sys.close(k.fd) }
+    k.fd = fd
+    k.bytes = bytes.to_u64()
+    if k.state != 0 { let _ = k.do(STATE_UNREF, k.state) }
+    k.state = 0
+}
+
+pub fn Keyboard.modifiers(mut k: Keyboard, mods: [u32; 4]) needs { folio.sys.Sys } {
+    k.mods = mods
+    if k.state != 0 { k.update() }
+}
+
+priv fn Keyboard.update(k: Keyboard) needs { folio.sys.Sys } {
+    let m = k.mods
+    let _ = k.do(UPDATE_MASK, k.state, m[0].to_u64(), m[1].to_u64(), m[2].to_u64(), 0, 0, m[3].to_u64())
+}
+
+/// `.None`: without the library, or nothing to say yet.
+pub fn Keyboard.press(mut k: Keyboard, key: u32) -> Option<Stroke> needs { folio.sys.Sys } {
+    k.read()
+    if k.state == 0 { return .None }
+    let code = key.to_u64() + 8
+    let sym = low(k.do(ONE_SYM, k.state, code))
+    let text = low(k.do(UTF32, k.state, code))
+    // On German and French keyboards, among others, `^` waits for a letter to sit on. Here it is
+    // the power.
+    if sym == DEAD_CIRCUMFLEX { text = '^' }
+    // These are always the same bits of the mask.
+    let mods = k.mods[0] | k.mods[1]
+    let ctrl = mods & 4 != 0
+    let logo = mods & 0x40 != 0
+    if ctrl || logo { sym = k.latin(code, sym) }
+    let map = k.do(GET_KEYMAP, k.state)
+    .Some(Stroke { sym, text, shift: mods & 1 != 0, ctrl, other: mods & 8 != 0, logo, repeats: low(k.do(REPEATS, map, code)) != 0 })
+}
+
+/// Reads the keymap, if that was not done yet.
+priv fn Keyboard.read(mut k: Keyboard) needs { folio.sys.Sys } {
+    if k.state != 0 || k.fd < 0 { return }
+    if !k.tried {
+        k.tried = true
+        let lib = folio.sys.Sys.library("libxkbcommon.so.0")
+        if lib != 0 {
+            for n in NAMES { k.f.push(folio.sys.Sys.function(lib, n)) }
+            for f in k.f.clone() { if f == 0 { k.f = [] } }
+        }
+    }
+    if k.f.is_empty() { return }
+    let at = folio.sys.view(k.fd, k.bytes)
+    if at != 0 {
+        let ctx = k.do(CONTEXT_NEW)
+        let map = if ctx != 0 { k.do(KEYMAP_NEW, ctx, at, 1) } else { 0 }
+        if map != 0 {
+            k.state = k.do(STATE_NEW, map)
+            k.update()
+            let _ = k.do(KEYMAP_UNREF, map)
+        }
+        if ctx != 0 { let _ = k.do(CONTEXT_UNREF, ctx) }
+        folio.sys.Sys.munmap(at, k.bytes)
+    }
+    let _ = folio.sys.Sys.close(k.fd)
+    k.fd = -1
+}
+
+/// A shortcut means the same in every layout: for a key that is Cyrillic, say, the letter it has
+/// in another of the user's layouts.
+priv fn Keyboard.latin(k: Keyboard, code: u64, sym: u32) -> u32 needs { folio.sys.Sys } {
+    if sym < 0x100 || sym >= 0xfe00 && sym < 0x1000000 { return sym }
+    let page = folio.sys.pages(4096)
+    if page == 0 { return sym }
+    let map = k.do(GET_KEYMAP, k.state)
+    let found = sym
+    for layout in 0..low(k.do(LAYOUTS, map, code)) {
+        if low(k.do(SYMS_BY_LEVEL, map, code, layout.to_u64(), 0, page)) != 1 { continue }
+        let b: [u8; 8] = [0; 8]
+        folio.sys.Sys.copy_from(mut b, page)
+        let four: [u8; 4] = [0; 4]
+        folio.sys.Sys.copy_from(mut four, folio.sys.native_at(b, 0))
+        let v = std.bytes.load_u32_le(four, 0)
+        if v >= 'a' && v <= 'z' { found = v; break }
+    }
+    folio.sys.Sys.munmap(page, 4096)
+    found
+}

@@ -1,0 +1,77 @@
+/// Pictures with colours of their own: thumbnails, previews and emoji.
+namespace folio.pictures
+
+pub struct Picture {
+    pub w: i32,
+    pub h: i32,
+    /// Alpha, red, green and blue in a word, multiplied by the alpha. Empty when only the graphics
+    /// processor still has them.
+    pub pixels: Vec<u32>,
+    /// Nothing shows through.
+    pub solid: bool,
+    /// Tells this one from others that had the same number.
+    pub stamp: u32,
+    pub live: bool,
+}
+
+pub struct Pictures {
+    pub list: Vec<Picture> = [],
+    priv free: Vec<u32> = [],
+    priv stamps: u32 = 0,
+    /// How many pixels all of them have.
+    pub total: u64 = 0,
+    /// Those that are gone, for the graphics processor to forget.
+    pub gone: Vec<u32> = [],
+}
+
+pub fn Pictures.new() -> Pictures { Pictures {} }
+
+/// Takes a picture over. Answers its number.
+pub fn Pictures.add(mut p: Pictures, w: i32, h: i32, move pixels: Vec<u32>) -> u32 {
+    let solid = true
+    for v in pixels { if v >> 24 != 255 { solid = false; break } }
+    p.stamps += 1
+    p.total += (w * h).to_u64()
+    let one = Picture { w, h, pixels: move pixels, solid, stamp: p.stamps, live: true }
+    if p.free.try_pop() is .Some(n) { p.list[n.to_u64()] = move one; return n }
+    p.list.push(move one)
+    (p.list.len() - 1).to_u32()
+}
+
+pub fn Pictures.drop(mut p: Pictures, n: u32) {
+    let i = n.to_u64()
+    if i >= p.list.len() || !p.list[i].live { return }
+    p.total -= (p.list[i].w * p.list[i].h).to_u64()
+    p.list[i].pixels = []
+    p.list[i].live = false
+    p.free.push(n)
+    p.gone.push(n)
+}
+
+/// Another content for a picture that keeps its number and size: a film's next frame.
+pub fn Pictures.change(mut p: Pictures, n: u32, move pixels: Vec<u32>) {
+    let i = n.to_u64()
+    if i >= p.list.len() || !p.list[i].live { return }
+    p.stamps += 1
+    p.list[i].stamp = p.stamps
+    p.list[i].pixels = move pixels
+}
+
+/// Straight red, green, blue and alpha as the pixels used here.
+pub fn from_rgba(d: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(d.len() / 4)
+    let i: u64 = 0
+    while i + 4 <= d.len() {
+        let a = d[i + 3].to_u32()
+        if a == 255 { out.push(0xff000000 | d[i].to_u32() << 16 | d[i + 1].to_u32() << 8 | d[i + 2].to_u32()) }
+        else if a == 0 { out.push(0) }
+        else {
+            let r = (d[i].to_u32() * a + 127) / 255
+            let g = (d[i + 1].to_u32() * a + 127) / 255
+            let b = (d[i + 2].to_u32() * a + 127) / 255
+            out.push(a << 24 | r << 16 | g << 8 | b)
+        }
+        i += 4
+    }
+    out
+}

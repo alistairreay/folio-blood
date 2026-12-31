@@ -1,0 +1,362 @@
+/// What a window looks like, as a few layers that lie on one another.
+///
+/// A layer keeps what was drawn into it, in coordinates of its own contents, until something in
+/// it changes. Scrolling a layer only changes `at`, where its contents begin: nothing is listed,
+/// measured or drawn again but what comes into sight. So the work of a frame depends on what
+/// changed, not on how much a window shows.
+namespace folio.scene
+
+/// A rectangle in the screen's pixels; x1 and y1 are outside.
+@derive(Copy, Eq)
+pub struct Area { pub x0: i32, pub y0: i32, pub x1: i32, pub y1: i32 }
+
+pub const NOWHERE: Area = Area { x0: 0, y0: 0, x1: 0, y1: 0 }
+
+@inline
+pub fn Area.and(a: Area, b: Area) -> Area {
+    Area { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+pub fn Area.with(a: Area, b: Area) -> Area {
+    if a.empty() { return b }
+    if b.empty() { return a }
+    Area { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+@inline
+pub fn Area.empty(a: Area) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
+@inline
+pub fn Area.moved(a: Area, by: Spot) -> Area { Area { x0: a.x0 + by.x, y0: a.y0 + by.y, x1: a.x1 + by.x, y1: a.y1 + by.y } }
+pub fn Area.has(a: Area, x: i32, y: i32) -> bool { x >= a.x0 && x < a.x1 && y >= a.y0 && y < a.y1 }
+pub fn Area.wide(a: Area) -> i32 { a.x1 - a.x0 }
+pub fn Area.high(a: Area) -> i32 { a.y1 - a.y0 }
+
+/// A place in the screen's pixels.
+@derive(Copy, Eq)
+pub struct Spot { pub x: i32, pub y: i32 }
+pub const ORIGIN: Spot = Spot { x: 0, y: 0 }
+
+/// A rectangle in the interface's pixels.
+@derive(Copy)
+pub struct Box { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+pub fn box(x: f64, y: f64, w: f64, h: f64) -> Box { Box { x, y, w, h } }
+pub fn Box.right(b: Box) -> f64 { b.x + b.w }
+pub fn Box.bottom(b: Box) -> f64 { b.y + b.h }
+pub fn Box.inset(b: Box, x: f64, y: f64) -> Box { Box { x: b.x + x, y: b.y + y, w: b.w - 2.0 * x, h: b.h - 2.0 * y } }
+pub fn Box.has(b: Box, x: f64, y: f64) -> bool { x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h }
+/// A box of that size in the middle.
+pub fn Box.middle(b: Box, w: f64, h: f64) -> Box { Box { x: b.x + (b.w - w) / 2.0, y: b.y + (b.h - h) / 2.0, w, h } }
+
+@derive(Copy)
+pub struct Flat { pub area: Area, pub color: u32 }
+
+/// A picture stretched over an area. `from` is the part of it that is shown, in its own pixels;
+/// `fade` is how much shows, up to 255.
+@derive(Copy)
+pub struct Shot { pub picture: u32, pub area: Area, pub from: Area, pub fade: u32 }
+
+/// A mask with its upper left pixel at (x, y). `flip` turns it: 1 left to right, 2 upside down.
+@derive(Copy)
+pub struct Stamp { pub mask: u32, pub x: i32, pub y: i32, pub flip: u32, pub color: u32 }
+
+/// Something that changes as a whole: a row, a button. Its things are those from the ones of the
+/// part before it on, up to these.
+@derive(Copy)
+pub struct Part { pub area: Area = NOWHERE, pub hash: u32 = 0, pub flats: u64 = 0, pub shots: u64 = 0, pub stamps: u64 = 0 }
+
+/// Within a sheet all rectangles lie at the bottom, then the pictures, then the masks. What has
+/// to lie on top of a mask goes into the next sheet of the layer. These are ends, as in a part.
+@derive(Copy)
+pub struct Sheet { pub parts: u64 = 0, pub flats: u64 = 0, pub shots: u64 = 0, pub stamps: u64 = 0 }
+
+/// A place that can be pointed at: what is there, and which one of its kind.
+@derive(Copy)
+pub struct Hit { pub area: Area, pub what: u32, pub which: u32 }
+
+pub struct Layer {
+    pub shown: bool = false,
+    /// Where on the window it is seen. Nothing of it shows elsewhere.
+    pub box: Area = NOWHERE,
+    /// Where its contents begin, on the window.
+    pub at: Spot = ORIGIN,
+    /// The colour under everything in it, or 0 when other layers shine through.
+    pub ground: u32 = 0,
+    /// How much of it shows, up to 256.
+    pub fade: u32 = 256,
+    pub scale: f64 = 1.0,
+    /// Changes whenever the contents do.
+    pub version: u32 = 0,
+    pub flats: Vec<Flat> = [],
+    pub shots: Vec<Shot> = [],
+    pub stamps: Vec<Stamp> = [],
+    pub parts: Vec<Part> = [],
+    pub sheets: Vec<Sheet> = [],
+    pub hits: Vec<Hit> = [],
+}
+
+/// Begins its contents anew.
+pub fn Layer.begin(mut l: Layer, scale: f64) {
+    l.shown = true
+    l.fade = 256
+    l.scale = scale
+    l.version = if l.version == 0xffff_ffff { 1 } else { l.version + 1 }
+    l.flats.clear()
+    l.shots.clear()
+    l.stamps.clear()
+    l.parts.clear()
+    l.sheets.clear()
+    l.hits.clear()
+    l.part()
+}
+
+pub fn Layer.end(mut l: Layer) { l.lift() }
+
+/// What follows lies on top of everything so far.
+pub fn Layer.lift(mut l: Layer) {
+    let from = if l.sheets.is_empty() { 0 } else { l.sheets[l.sheets.len() - 1].parts }
+    if l.parts.len() > from { l.sheets.push(Sheet { parts: l.parts.len(), flats: l.flats.len(), shots: l.shots.len(), stamps: l.stamps.len() }) }
+    l.part()
+}
+
+/// Begins a part. What follows belongs to it.
+pub fn Layer.part(mut l: Layer) {
+    let n = l.parts.len()
+    if n > 0 && l.parts[n - 1].hash == 0 && (l.sheets.is_empty() || l.sheets[l.sheets.len() - 1].parts < n) { return }
+    l.parts.push(Part { flats: l.flats.len(), shots: l.shots.len(), stamps: l.stamps.len() })
+}
+
+@inline
+@overflow(wrap)
+pub fn stir(h: u32, v: u32) -> u32 {
+    let x = (h ^ v) * 0x9e3779b1
+    x ^ (x >> 15)
+}
+@inline
+fn bits(v: i32) -> u32 { v.cast_unsigned() }
+
+@inline
+priv fn Layer.grow(mut l: Layer, a: Area, c: u32, d: u32) {
+    let n = l.parts.len() - 1
+    let p = l.parts[n]
+    p.area = p.area.with(a)
+    let h = stir(stir(stir(p.hash, bits(a.x0) << 16 ^ bits(a.y0)), bits(a.x1) << 16 ^ bits(a.y1)), c)
+    p.hash = stir(h, d) | 1
+    p.flats = l.flats.len()
+    p.shots = l.shots.len()
+    p.stamps = l.stamps.len()
+    l.parts[n] = p
+}
+
+@inline
+pub fn Layer.px(l: Layer, v: f64) -> i32 { (v * l.scale + 0.5).floor().to_i32() }
+/// A box as an area. Edges that meet in one meet in the other.
+pub fn Layer.area(l: Layer, b: Box) -> Area { Area { x0: l.px(b.x), y0: l.px(b.y), x1: l.px(b.x + b.w), y1: l.px(b.y + b.h) } }
+/// One of the interface's pixels, but at least one of the screen's.
+pub fn Layer.hair(l: Layer) -> i32 { std.num.max((l.scale + 0.01).floor().to_i32(), 1) }
+
+pub fn Layer.fill(mut l: Layer, a: Area, color: u32) {
+    if a.empty() || color >> 24 == 0 { return }
+    l.flats.push(Flat { area: a, color })
+    l.grow(a, color, 1)
+}
+
+/// `area` is where the picture goes; `version` says when it looks different.
+pub fn Layer.show(mut l: Layer, picture: u32, area: Area, from: Area, fade: u32 = 255) {
+    if area.empty() || from.empty() { return }
+    l.shots.push(Shot { picture, area, from, fade })
+    l.grow(area, picture << 8 ^ fade, bits(from.x0) ^ bits(from.y0) << 8 ^ bits(from.x1) << 16 ^ bits(from.y1) << 4)
+}
+
+@inline
+pub fn Layer.stamp(mut l: Layer, m: folio.raster.Mask, mask: u32, x: i32, y: i32, color: u32, flip: u32 = 0) {
+    if m.w == 0 || color >> 24 == 0 { return }
+    l.stamps.push(Stamp { mask, x, y, flip, color })
+    l.grow(Area { x0: x, y0: y, x1: x + m.w, y1: y + m.h }, color, mask << 2 ^ flip)
+}
+
+/// Marks a place that can be pointed at. Later ones lie on top.
+pub fn Layer.hit(mut l: Layer, a: Area, what: u32, which: u32 = 0) { l.hits.push(Hit { area: a, what, which }) }
+
+/// A box with round corners. With an edge of `line` pixels in another colour, if that is not 0.
+/// `corner` finds the mask of a quarter of a disc.
+pub fn Layer.round(mut l: Layer, mut m: folio.raster.Masks, a: Area, radius: f64, color: u32, line: i32 = 0, edge: u32 = 0) {
+    let radius = std.num.max(std.num.min(radius, std.num.min(a.wide(), a.high()).to_f64() / 2.0), 0.0)
+    let k = std.num.max(radius.ceil().to_i32(), line)
+    if line > 0 && edge >> 24 != 0 {
+        if edge >> 24 == 255 && color >> 24 == 255 && radius > 0.0 {
+            // The edge as a whole box, the colour as a smaller one on it: no seam in the corners.
+            l.disc(mut m, a, radius, edge)
+            let b = Area { x0: a.x0 + line, y0: a.y0 + line, x1: a.x1 - line, y1: a.y1 - line }
+            l.lift()
+            l.disc(mut m, b, std.num.max(radius - line.to_f64(), 0.0), color)
+            return
+        }
+        l.fill(Area { x0: a.x0 + k, y0: a.y0, x1: a.x1 - k, y1: a.y0 + line }, edge)
+        l.fill(Area { x0: a.x0 + k, y0: a.y1 - line, x1: a.x1 - k, y1: a.y1 }, edge)
+        l.fill(Area { x0: a.x0, y0: a.y0 + k, x1: a.x0 + line, y1: a.y1 - k }, edge)
+        l.fill(Area { x0: a.x1 - line, y0: a.y0 + k, x1: a.x1, y1: a.y1 - k }, edge)
+        if radius > 0.0 { l.corners(mut m, a, radius, line, edge) }
+        if color >> 24 == 0 { return }
+        l.disc(mut m, Area { x0: a.x0 + line, y0: a.y0 + line, x1: a.x1 - line, y1: a.y1 - line }, std.num.max(radius - line.to_f64(), 0.0), color)
+        return
+    }
+    l.disc(mut m, a, radius, color)
+}
+
+priv fn Layer.disc(mut l: Layer, mut m: folio.raster.Masks, a: Area, radius: f64, color: u32) {
+    if radius <= 0.0 { l.fill(a, color); return }
+    let k = radius.ceil().to_i32()
+    l.fill(Area { x0: a.x0 + k, y0: a.y0, x1: a.x1 - k, y1: a.y0 + k }, color)
+    l.fill(Area { x0: a.x0, y0: a.y0 + k, x1: a.x1, y1: a.y1 - k }, color)
+    l.fill(Area { x0: a.x0 + k, y0: a.y1 - k, x1: a.x1 - k, y1: a.y1 }, color)
+    l.corners(mut m, a, radius, 0, color)
+}
+
+priv fn Layer.corners(mut l: Layer, mut m: folio.raster.Masks, a: Area, radius: f64, line: i32, color: u32) {
+    let n = m.corner(radius, line)
+    let k = m.list[n.to_u64()]
+    l.stamp(k, n, a.x0, a.y0, color)
+    l.stamp(k, n, a.x1 - k.w, a.y0, color, 1)
+    l.stamp(k, n, a.x0, a.y1 - k.h, color, 2)
+    l.stamp(k, n, a.x1 - k.w, a.y1 - k.h, color, 3)
+}
+
+// ---- windows
+
+pub struct Scene {
+    /// Size in the screen's pixels, and how many of them make one of the interface's.
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+    pub scale: f64 = 1.0,
+    /// The colour behind all layers.
+    pub page: u32 = 0xff000000,
+    pub layers: Vec<Layer> = [],
+}
+
+pub fn Scene.new(layers: u64) -> Scene {
+    let s = Scene {}
+    for _ in 0..layers { s.layers.push(Layer {}) }
+    s
+}
+
+pub fn Scene.whole(s: Scene) -> Area { Area { x0: 0, y0: 0, x1: s.w, y1: s.h } }
+
+/// What is at a place of the window, in the screen's pixels: the layer, and what was marked there.
+/// A layer that is hit hides those under it, even where nothing is marked.
+pub fn Scene.find(s: Scene, x: i32, y: i32) -> Option<(u64, Option<Hit>)> {
+    for back in 0..s.layers.len() {
+        let n = s.layers.len() - 1 - back
+        if !s.layers[n].shown || !s.layers[n].box.has(x, y) { continue }
+        let at = s.layers[n].at
+        for k in 0..s.layers[n].hits.len() {
+            let h = s.layers[n].hits[s.layers[n].hits.len() - 1 - k]
+            if h.area.has(x - at.x, y - at.y) { return .Some((n, .Some(h))) }
+        }
+        if s.layers[n].ground != 0 { return .Some((n, .None)) }
+    }
+    .None
+}
+
+/// What a buffer has of a layer.
+struct Trace { shown: bool = false, box: Area = NOWHERE, at: Spot = ORIGIN, ground: u32 = 0, fade: u32 = 256, version: u32 = 0, parts: Vec<(Area, u32)> = [] }
+
+/// What a buffer shows.
+pub struct Shown { size: Spot = ORIGIN, page: u32 = 0, layers: Vec<Trace> = [] }
+
+pub fn Shown.nothing() -> Shown { Shown {} }
+pub fn Shown.is_nothing(s: Shown) -> bool { s.size.x == 0 }
+
+/// Pixels a buffer already has, that only have to move down by `by`.
+@derive(Copy)
+pub struct Shift { pub box: Area, pub by: i32 }
+
+/// What has to be done to a buffer: first the shifts, then the areas are to be painted.
+pub struct Changes { pub shifts: Vec<Shift> = [], pub areas: Vec<Area> = [] }
+
+priv fn Changes.add(mut c: Changes, a: Area) {
+    if a.empty() { return }
+    // Rows under one another become one area.
+    if !c.areas.is_empty() {
+        let n = c.areas.len() - 1
+        let b = c.areas[n]
+        if a.x0 == b.x0 && a.x1 == b.x1 && a.y0 <= b.y1 && a.y1 >= b.y0 { c.areas[n] = b.with(a); return }
+    }
+    c.areas.push(a)
+}
+
+/// Whether another layer lies on that one, now or in the buffer.
+priv fn Scene.covered(s: Scene, old: Shown, n: u64) -> bool {
+    let box = s.layers[n].box
+    for i in n + 1..s.layers.len() {
+        if s.layers[i].shown && !s.layers[i].box.and(box).empty() { return true }
+        if old.layers[i].shown && !old.layers[i].box.and(box).empty() { return true }
+    }
+    false
+}
+
+/// What has to be done so that a buffer that shows `old` shows this scene. With `shift`, pixels
+/// that only moved are not among the areas.
+pub fn Scene.changes(s: Scene, old: Shown, shift: bool) -> Changes {
+    let out = Changes {}
+    if old.size.x != s.w || old.size.y != s.h || old.page != s.page || old.layers.len() != s.layers.len() { out.areas.push(s.whole()); return out }
+    for n in 0..s.layers.len() {
+        let t = old.layers[n]
+        if !s.layers[n].shown && !t.shown { continue }
+        let box = s.layers[n].box
+        if s.layers[n].shown != t.shown || box != t.box || s.layers[n].ground != t.ground || s.layers[n].fade != t.fade {
+            if t.shown { out.add(t.box.and(s.whole())) }
+            if s.layers[n].shown { out.add(box.and(s.whole())) }
+            continue
+        }
+        let (dx, dy) = (s.layers[n].at.x - t.at.x, s.layers[n].at.y - t.at.y)
+        if dx != 0 || dy != 0 {
+            let far = if dy < 0 { 0 - dy } else { dy }
+            if !shift || dx != 0 || s.layers[n].ground >> 24 != 255 || far * 4 > box.high() * 3 || s.covered(old, n) { out.add(box); continue }
+            out.shifts.push(Shift { box, by: dy })
+            out.add(if dy > 0 { Area { x0: box.x0, y0: box.y0, x1: box.x1, y1: box.y0 + dy } } else { Area { x0: box.x0, y0: box.y1 + dy, x1: box.x1, y1: box.y1 } })
+        }
+        if s.layers[n].version != t.version { s.compare(n, t, mut out) }
+    }
+    if out.areas.len() > 24 {
+        let all = NOWHERE
+        for a in out.areas { all = all.with(a) }
+        out.areas = [all]
+    }
+    out
+}
+
+/// Notes where the contents of a layer differ from what a buffer has. A part that only comes at
+/// another place in the list is the same.
+priv fn Scene.compare(s: Scene, n: u64, t: Trace, mut out: Changes) {
+    let box = s.layers[n].box
+    let at = s.layers[n].at
+    // Parts keep their order, as rows do, so what is next in both lists is looked at first.
+    let i: u64 = 0
+    let had: Vec<bool> = Vec.filled(t.parts.len(), false)
+    for p in s.layers[n].parts {
+        if p.hash == 0 { continue }
+        let found = false
+        for k in i..t.parts.len() {
+            if t.parts[k].1 == p.hash && t.parts[k].0 == p.area { had[k] = true; i = k + 1; found = true; break }
+            if k > i + 64 { break }
+        }
+        if !found { out.add(p.area.moved(at).and(box)) }
+    }
+    for k in 0..t.parts.len() { if !had[k] && t.parts[k].1 != 0 { out.add(t.parts[k].0.moved(at).and(box)) } }
+}
+
+/// Notes that a buffer shows this scene now.
+pub fn Scene.note(s: Scene, mut old: Shown) {
+    old.size = Spot { x: s.w, y: s.h }
+    old.page = s.page
+    while old.layers.len() < s.layers.len() { old.layers.push(Trace {}) }
+    for n in 0..s.layers.len() {
+        old.layers[n].shown = s.layers[n].shown
+        old.layers[n].box = s.layers[n].box
+        old.layers[n].at = s.layers[n].at
+        old.layers[n].ground = s.layers[n].ground
+        old.layers[n].fade = s.layers[n].fade
+        if old.layers[n].version == s.layers[n].version || !s.layers[n].shown { continue }
+        old.layers[n].version = s.layers[n].version
+        old.layers[n].parts.clear()
+        for p in s.layers[n].parts { old.layers[n].parts.push((p.area, p.hash)) }
+    }
+}

@@ -147,6 +147,14 @@ pub extern service Sys {
     priv fn getpwuid_c(uid: u32) -> std.ffi.CSize = "getpwuid"
     priv fn gethostname_c(@ptr mut out: [u8], n: std.ffi.CSize) -> i32 = "gethostname"
     fn umask(mode: u32) -> u32 = "umask"
+    // HarfBuzz and FreeType.
+    @indirect priv fn with_text_c(fp: u64, buffer: std.ffi.CSize, @ptr text: [u8], n: i32, from: u32, len: i32) -> std.ffi.CSize
+    @indirect priv fn with_words_c(fp: u64, a: std.ffi.CSize, n: u32, @ptr words: [u8]) -> std.ffi.CSize
+    @indirect priv fn with_floats_c(fp: u64, a: std.ffi.CSize, @ptr floats: [f32], n: u32) -> std.ffi.CSize
+    @indirect priv fn with_count_c(fp: u64, a: std.ffi.CSize, mut n: u32) -> std.ffi.CSize
+    @indirect priv fn open_c(fp: u64, @ptr path: [u8]) -> std.ffi.CSize
+    @indirect priv fn new_library_c(fp: u64, @ptr mut out: [u64]) -> i32
+    @indirect priv fn new_face_c(fp: u64, lib: std.ffi.CSize, @ptr path: [u8], index: std.ffi.CLong, @ptr mut out: [u64]) -> i32
     @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize, f: std.ffi.CSize, g: std.ffi.CSize) -> std.ffi.CSize
 }
 
@@ -187,6 +195,25 @@ pub fn Sys.function(lib: u64, name: str) -> u64 needs { Sys } { Sys.dlsym_c(size
 /// Calls a C function that takes and answers numbers and pointers.
 pub fn Sys.call(fp: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0) -> u64 needs { Sys } {
     Sys.call_c(fp, size(a), size(b), size(c), size(d), size(e), size(f), size(g)).to_u64()
+}
+
+pub fn Sys.with_text(fp: u64, buffer: u64, text: [u8], n: u64, from: u64, len: u64) -> u64 needs { Sys } { Sys.with_text_c(fp, size(buffer), text, n.to_i32(), from.to_u32(), len.to_i32()).to_u64() }
+/// `words` are `long`s.
+pub fn Sys.with_words(fp: u64, a: u64, words: [u64]) -> u64 needs { Sys } { Sys.with_words_c(fp, size(a), words.len().to_u32(), native(words).view_of()).to_u64() }
+pub fn Sys.with_floats(fp: u64, a: u64, floats: [f32], n: u64) -> u64 needs { Sys } { Sys.with_floats_c(fp, size(a), floats, n.to_u32()).to_u64() }
+pub fn Sys.with_count(fp: u64, a: u64, mut n: u32) -> u64 needs { Sys } { Sys.with_count_c(fp, size(a), mut n).to_u64() }
+pub fn Sys.open(fp: u64, path: [u8]) -> u64 needs { Sys } { Sys.open_c(fp, path).to_u64() }
+pub fn Sys.new_face(fp: u64, lib: u64, path: [u8], index: i64, mut out: u64) -> i32 needs { Sys } {
+    let word: [u64; 1] = [0]
+    let r = Sys.new_face_c(fp, size(lib), path, std.ffi.CLong.from_i64(index), mut word)
+    out = word[0]
+    r
+}
+pub fn Sys.new_library(fp: u64, mut out: u64) -> i32 needs { Sys } {
+    let word: [u64; 1] = [0]
+    let r = Sys.new_library_c(fp, mut word)
+    out = word[0]
+    r
 }
 
 /// The bytes of a pointer.
@@ -351,6 +378,12 @@ pub fn names(path: str) -> Vec<str> needs { Sys } {
     let _ = Sys.close(fd)
     out.sort()
     out
+}
+
+/// The first name in a directory that begins with `start`, or an empty string.
+pub fn find_name(path: str, start: str) -> str needs { Sys } {
+    for n in names(path) { if n.starts_with(start) { return n.clone() } }
+    ""
 }
 
 /// Bytes: all of a file system, what is free for everyone, and whether it is read-only.

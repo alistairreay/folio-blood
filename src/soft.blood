@@ -1,0 +1,160 @@
+/// Drawing without a graphics processor.
+namespace folio.soft
+
+/// `p` with a colour over it; a is 0 to 256.
+@inline
+priv fn over(p: u32, rb: u32, g: u32, a: u32) -> u32 {
+    let k = 256 - a
+    let x = ((p & 0xff00ff) * k + rb * a + 0x800080) >> 8 & 0xff00ff
+    let y = ((p & 0x00ff00) >> 8) * k + g * a + 0x80 & 0xff00
+    0xff000000 | x | y
+}
+
+@inline
+priv fn weight(alpha: u32) -> u32 { alpha + (alpha >> 7) }
+
+/// `p` with a pixel over it that is multiplied by its alpha already; `fade` is up to 256.
+@inline
+priv fn above(p: u32, v: u32, fade: u32) -> u32 {
+    let rb = (v & 0xff00ff) * fade >> 8 & 0xff00ff
+    let ag = (v >> 8 & 0xff00ff) * fade >> 8 & 0xff00ff
+    let k = 256 - weight(ag >> 16)
+    let x = ((p & 0xff00ff) * k >> 8 & 0xff00ff) + rb
+    let y = ((p >> 8 & 0xff) * k >> 8) + (ag & 0xff)
+    0xff000000 | x | y << 8
+}
+
+@inline
+priv fn fill(mut row: [u32], color: u32, fade: u32) {
+    let a = weight(color >> 24) * fade >> 8
+    if a == 256 { std.slice.fill(mut row, color); return }
+    for i in 0..row.len() { row[i] = over(row[i], color & 0xff00ff, color >> 8 & 0xff, a) }
+}
+
+/// Paints one part of a scene. `out` holds its rows, and nothing else.
+pub fn paint(s: folio.scene.Scene, ink: folio.ink.Ink, a: folio.scene.Area, mut out: Vec<u32>) {
+    let wide = a.wide().to_u64()
+    let room = wide * a.high().to_u64()
+    out.truncate(std.num.min(room, out.len()))
+    std.slice.fill(mut out.view_of_mut(), s.page | 0xff00_0000)
+    while out.len() < room { out.push(s.page | 0xff00_0000) }
+    for n in 0..s.layers.len() {
+        if !s.layers[n].shown { continue }
+        let seen = s.layers[n].box.and(a)
+        if seen.empty() { continue }
+        let ground = s.layers[n].ground
+        if ground != 0 {
+            for y in seen.y0..seen.y1 {
+                let at = (y - a.y0).to_u64() * wide
+                fill(mut out.slice_mut(at + (seen.x0 - a.x0).to_u64(), at + (seen.x1 - a.x0).to_u64()), ground, 256)
+            }
+        }
+        layer(s.layers[n], ink, a, seen, wide, mut out)
+    }
+}
+
+/// `seen` is what shows of the layer in `a`.
+priv fn layer(l: folio.scene.Layer, ink: folio.ink.Ink, a: folio.scene.Area, seen: folio.scene.Area, wide: u64, mut out: Vec<u32>) {
+    let at = l.at
+    let from = folio.scene.Sheet {}
+    for e in l.sheets {
+        // Parts that do not lie here are passed over with all they have.
+        for kind in 0u64..3u64 {
+            for k in from.parts..e.parts {
+                let p = l.parts[k]
+                if p.hash == 0 || p.area.moved(at).and(seen).empty() { continue }
+                let first = if k == 0 { folio.scene.Part {} } else { l.parts[k - 1] }
+                match kind {
+                    0 => for i in first.flats..p.flats {
+                        let r = l.flats[i].area.moved(at).and(seen)
+                        if r.empty() { continue }
+                        for y in r.y0..r.y1 {
+                            let row = (y - a.y0).to_u64() * wide
+                            fill(mut out.slice_mut(row + (r.x0 - a.x0).to_u64(), row + (r.x1 - a.x0).to_u64()), l.flats[i].color, l.fade)
+                        }
+                    },
+                    1 => for i in first.shots..p.shots { shot(l.shots[i], ink.pictures, at, l.fade, a, seen, wide, mut out) },
+                    _ => for i in first.stamps..p.stamps { stamp(l.stamps[i], ink.masks, at, l.fade, a, seen, wide, mut out) },
+                }
+            }
+        }
+        from = e
+    }
+}
+
+@inline
+priv fn stamp(t: folio.scene.Stamp, masks: folio.raster.Masks, at: folio.scene.Spot, fade: u32, a: folio.scene.Area, seen: folio.scene.Area, wide: u64, mut out: Vec<u32>) {
+    let m = masks.list[t.mask.to_u64()]
+    let (x, y0) = (t.x + at.x, t.y + at.y)
+    let r = folio.scene.Area { x0: x, y0, x1: x + m.w, y1: y0 + m.h }.and(seen)
+    if r.empty() { return }
+    let full = weight(t.color >> 24) * fade >> 8
+    let rb = t.color & 0xff00ff
+    let g = t.color >> 8 & 0xff
+    let n = r.wide().to_u64()
+    let first = (r.x0 - x).to_u64()
+    for y in r.y0..r.y1 {
+        let line = if t.flip & 2 == 0 { y - y0 } else { m.h - 1 - y + y0 }
+        let from = m.start.to_u64() + (line * m.w).to_u64()
+        let mask = masks.bytes.view_of()[from..from + m.w.to_u64()]
+        let to = (y - a.y0).to_u64() * wide + (r.x0 - a.x0).to_u64()
+        let row = out.slice_mut(to, to + n)
+        for i in 0..n {
+            let v = mask[if t.flip & 1 == 0 { first + i } else { m.w.to_u64() - 1 - first - i }].to_u32()
+            if v != 0 { row[i] = over(row[i], rb, g, weight(v) * full >> 8) }
+        }
+    }
+}
+
+@inline
+priv fn shot(t: folio.scene.Shot, pictures: folio.pictures.Pictures, at: folio.scene.Spot, fade: u32, a: folio.scene.Area, seen: folio.scene.Area, wide: u64, mut out: Vec<u32>) {
+    let i = t.picture.to_u64()
+    if i >= pictures.list.len() || pictures.list[i].pixels.is_empty() { return }
+    let area = t.area.moved(at)
+    let r = area.and(seen)
+    if r.empty() { return }
+    let w = pictures.list[i].w
+    let h = pictures.list[i].h
+    let fade = weight(t.fade) * fade >> 8
+    let solid = pictures.list[i].solid && fade == 256
+    let n = r.wide().to_u64()
+    let plain = area.wide() == t.from.wide() && area.high() == t.from.high()
+    // Steps through the picture, in 1/65536 of its pixels, from the middle of the first.
+    let dx = (t.from.wide().to_i64() << 16) / area.wide().to_i64()
+    let dy = (t.from.high().to_i64() << 16) / area.high().to_i64()
+    for y in r.y0..r.y1 {
+        let to = (y - a.y0).to_u64() * wide + (r.x0 - a.x0).to_u64()
+        let row = out.slice_mut(to, to + n)
+        if plain {
+            let line = (y - area.y0 + t.from.y0).to_u64() * w.to_u64() + (r.x0 - area.x0 + t.from.x0).to_u64()
+            let px: [u32] = pictures.list[i].pixels.view_of()[line..line + n]
+            if solid { let _ = std.slice.copy_from(mut row, px) } else { for k in 0..n { let v = px[k]; if v >> 24 != 0 { row[k] = above(row[k], v, fade) } } }
+            continue
+        }
+        // Between four pixels, as the graphics processor does it.
+        let v = (y - area.y0).to_i64() * dy + dy / 2 + (t.from.y0.to_i64() << 16) - 32768
+        let v0 = std.num.clamp(v >> 16, 0, h.to_i64() - 1)
+        let v1 = std.num.clamp((v >> 16) + 1, 0, h.to_i64() - 1)
+        let fy = (std.num.max(v, 0) >> 8 & 255).to_u32()
+        let u = (r.x0 - area.x0).to_i64() * dx + dx / 2 + (t.from.x0.to_i64() << 16) - 32768
+        let up: [u32] = pictures.list[i].pixels.view_of()[v0.to_u64() * w.to_u64()..(v0.to_u64() + 1) * w.to_u64()]
+        let down: [u32] = pictures.list[i].pixels.view_of()[v1.to_u64() * w.to_u64()..(v1.to_u64() + 1) * w.to_u64()]
+        for k in 0..n {
+            let u0 = std.num.clamp(u >> 16, 0, w.to_i64() - 1).to_u64()
+            let u1 = std.num.clamp((u >> 16) + 1, 0, w.to_i64() - 1).to_u64()
+            let fx = (std.num.max(u, 0) >> 8 & 255).to_u32()
+            let p = mix(mix(up[u0], up[u1], fx), mix(down[u0], down[u1], fx), fy)
+            row[k] = above(row[k], p, fade)
+            u += dx
+        }
+    }
+}
+
+/// Between two pixels, `t` of 256 towards the second.
+@inline
+pub fn mix(a: u32, b: u32, t: u32) -> u32 {
+    let k = 256 - t
+    let rb = ((a & 0xff00ff) * k + (b & 0xff00ff) * t) >> 8 & 0xff00ff
+    let ag = ((a >> 8 & 0xff00ff) * k + (b >> 8 & 0xff00ff) * t) & 0xff00ff00
+    rb | ag
+}
