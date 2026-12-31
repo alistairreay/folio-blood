@@ -111,22 +111,6 @@ fn App.file_menu(mut a: App, i: u64, h: u64, path: str, folder: str) -> Vec<foli
     out
 }
 
-/// What a phone's menu for files has on top, as buttons. Sharing comes when it is known with whom.
-priv fn App.quick_row(a: App, paths: Vec<str>, trash: bool) -> Vec<folio.popup.Entry> {
-    let k: view folio.kit.Kit = a.kit
-    let copy = item(k.tr("Copy"), .Do(.Copy(paths.clone())))
-    copy.icon = .Copy
-    let cut = item(k.tr("Cut"), .Do(.Cut(paths.clone())))
-    cut.icon = .Cut
-    cut.off = trash
-    let share = item(k.tr("Share"), .Nothing)
-    share.icon = .Share
-    share.off = true
-    let last = if trash { item(k.tr("Delete…"), .Do(.AskDelete(paths.clone()))) } else { item(k.tr("Trash"), .Do(.Trash(paths.clone()))) }
-    last.icon = .Trash
-    [copy, cut, share, last]
-}
-
 /// The menu for a row of the sidebar; nothing for most plugins' rows.
 fn App.side_menu(a: App, r: folio.side.Row) -> Vec<folio.popup.Entry> {
     let k: view folio.kit.Kit = a.kit
@@ -277,4 +261,20 @@ fn App.system_menu(a: App, now: u64) -> Vec<folio.popup.Entry> {
         out.push(e)
     }
     out
+}
+
+/// What a phone's menu for files has on top, as buttons. Sharing comes when it is known with whom.
+priv fn App.quick_row(a: App, paths: Vec<str>, trash: bool) -> Vec<folio.popup.Entry> {
+    let k: view folio.kit.Kit = a.kit
+    let copy = item(k.tr("Copy"), .Do(.Copy(paths.clone())))
+    copy.icon = .Copy
+    let cut = item(k.tr("Cut"), .Do(.Cut(paths.clone())))
+    cut.icon = .Cut
+    cut.off = trash
+    let share = item(k.tr("Share"), .Nothing)
+    share.icon = .Share
+    share.off = true
+    let last = if trash { item(k.tr("Delete…"), .Do(.AskDelete(paths.clone()))) } else { item(k.tr("Trash"), .Do(.Trash(paths.clone()))) }
+    last.icon = .Trash
+    [copy, cut, share, last]
 }
