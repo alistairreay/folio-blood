@@ -944,6 +944,7 @@ pub fn Window.put_text(mut w: Window, text: str) { w.put_on_clipboard(Parcel.of_
 pub fn Parcel.of_text(text: str) -> Parcel { let p = Parcel {}; for i in 0..5u64 { p.forms.push((TEXTS[i].clone(), text.clone())) }; p }
 /// The names that text goes by.
 pub const TEXTS: [str; 5] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+pub fn Window.owns_clipboard(w: Window) -> bool { w.ids.source != 0 }
 /// Leaves nothing on the clipboard.
 pub fn Window.clear_clipboard(mut w: Window) {
     if w.ids.board == 0 { return }

@@ -2,7 +2,7 @@
 namespace folio.desk
 
 /// What a pane or a dialog can't do by itself. The main loop does it. The numbers are those of the
-/// pane that asked, or for folders the column's.
+/// pane that asked, or for `Work` the column's.
 pub enum Want {
     /// Something for a folder's worker.
     Work(u64, folio.folder.Wish),
@@ -46,6 +46,9 @@ pub struct Desk {
     pub home: str = "/",
     /// Where the home trash keeps its files. A folder like any other, but shown as "Trash".
     pub trash: str = "",
+    /// How to find every drive's trash, and where data is kept ($XDG_DATA_HOME).
+    pub trashes: Option<folio.ops.Home> = .None,
+    pub data: str = "",
     pub settings: folio.settings.Settings = folio.settings.none(),
     pub cache: folio.folder.Cache = folio.folder.empty_cache(),
     pub language: str = "en",
@@ -61,7 +64,7 @@ pub struct Desk {
 }
 pub struct View { pub path: str, pub title: str, pub empty: str, pub items: Vec<folio.listing.Item> }
 
-pub fn Desk.new(home: str) -> Desk { Desk { home: home.clone(), trash: "$home/.local/share/Trash/files" } }
+pub fn Desk.new(home: str) -> Desk { Desk { home: home.clone(), trash: "$home/.local/share/Trash/files", data: "$home/.local/share" } }
 /// A number that tells one column from all others.
 pub fn Desk.number(mut d: Desk) -> u64 { d.next += 1; d.next }
 
