@@ -12,11 +12,6 @@ pub fn App.hear(mut a: App) needs { folio.sys.Sys } {
         if m.kind == folio.bus.CALL { a.answer_call(m) }
     }
 }
-/// Another program wants something of this one.
-fn App.answer_call(mut a: App, m: folio.bus.Message) needs { folio.sys.Sys } {
-    let .Some(show) = folio.notify.serve(mut a.bus, m) else { return }
-    let _ = a.open(if show.select.is_empty() { show.folder.clone() } else { folio.text.join(show.folder, show.select) }, "")
-}
 pub fn App.flush_bus(mut a: App) needs { folio.sys.Sys } { if a.bus.fd >= 0 { a.bus.flush() } }
 
 /// Brings a window to the front, as far as the compositor allows that.

@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Plays with the window the way a person does, and looks at what became of the files.
+
+    tools/check [--program build/folio] [--keep] [NAME…]
+
+Everything happens in a headless sway, with a bus and a home of its own in a new folder below /tmp,
+which goes when all is well. Needs sway, dbus-daemon and tools/drive; wl-clipboard if it is there.
+A step is over as soon as its outcome is there, so a run takes well under a minute."""
+
+import argparse, os, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PATIENCE = 6.0
+
+
+class Failed(Exception):
+    pass
+
+
+class Session:
+    """A compositor, a bus and a home."""
+
+    def __init__(self, program):
+        self.top = Path(tempfile.mkdtemp(prefix="folio-check-"))
+        self.program, self.home, self.run = program, self.top / "home", self.top / "run"
+        self.home.mkdir(), self.run.mkdir(mode=0o700)
+        keep = {k: v for k, v in os.environ.items() if not k.startswith(("XDG_", "WAYLAND", "DBUS", "SWAY", "FOLIO", "DISPLAY"))}
+        self.env = dict(keep, HOME=str(self.home), XDG_RUNTIME_DIR=str(self.run), LANG="C.UTF-8", FOLIO_SHARE=str(HERE.parent / "share/folio"),
+                        DBUS_SESSION_BUS_ADDRESS=f"unix:path={self.run}/bus", WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_LIBINPUT_NO_DEVICES="1")
+        self.log = open(self.top / "log", "w")
+        (self.top / "sway.conf").write_text("output * resolution 1280x800\ndefault_border none\nfocus_follows_mouse no\n")
+        self.own = [self.start(["dbus-daemon", "--session", "--nofork", f"--address=unix:path={self.run}/bus"]), self.start(["sway", "-c", str(self.top / "sway.conf")])]
+        self.until(lambda: any(self.run.glob("wayland-?")) and any(self.run.glob("sway-ipc.*")), "sway starts")
+        self.env["WAYLAND_DISPLAY"] = next(p.name for p in self.run.glob("wayland-?"))
+        self.env["SWAYSOCK"] = str(next(self.run.glob("sway-ipc.*")))
+        self.app = None
+
+    def start(self, args):
+        return subprocess.Popen(args, env=self.env, stdout=self.log, stderr=self.log, stdin=subprocess.DEVNULL, cwd=self.home)
+
+    def ask(self, *args, data=None):
+        return subprocess.run(args, env=self.env, input=data, capture_output=True, text=True, timeout=20)
+
+    def until(self, there, what):
+        end = time.monotonic() + PATIENCE
+        while not there():
+            if self.own and any(p.poll() is not None for p in self.own):
+                raise Failed(f"{what}: sway or the bus ended")
+            if time.monotonic() > end:
+                raise Failed(what)
+            time.sleep(0.02)
+
+    # what a scene uses
+
+    def fresh(self):
+        """A folder to play in: a.txt, b.txt and sub with another a.txt."""
+        self.quit()
+        for p in (self.home / "Work", self.home / ".local/share/Trash", self.home / ".config/folio"):
+            shutil.rmtree(p, ignore_errors=True)
+        work = self.home / "Work"
+        (work / "sub").mkdir(parents=True)
+        for name, text in (("a.txt", "one\n"), ("b.txt", "two\n"), ("sub/a.txt", "three\n")):
+            (work / name).write_text(text)
+        return work
+
+    def open(self, *args):
+        self.app = self.start([self.program, *map(str, args)])
+        self.until(lambda: self.windows() == 1, "the window opens")
+        self.do("wait", "150")
+
+    def windows(self):
+        return self.ask("swaymsg", "-t", "get_tree").stdout.count('"app_id": "folio"')
+
+    def do(self, *steps):
+        r = self.ask(str(HERE / "drive"), *map(str, steps))
+        if r.returncode:
+            raise Failed(f"drive {' '.join(map(str, steps))}: {r.stderr.strip()}")
+        if self.app and self.app.poll() is not None:
+            raise Failed(f"the program ended with {self.app.returncode}")
+
+    def quit(self):
+        if self.app and self.app.poll() is None:
+            self.app.terminate()
+            self.app.wait(5)
+        self.app = None
+
+    def close(self, keep):
+        self.quit()
+        if (self.run / "wayland-1.drive").exists():
+            self.ask(str(HERE / "drive"), "quit")
+        for p in reversed(self.own):
+            p.terminate()
+            p.wait(5)
+        self.log.close()
+        if not keep:
+            shutil.rmtree(self.top)
+
+
+def names(folder):
+    return sorted(str(p.relative_to(folder)) for p in folder.rglob("*"))
+
+
+SCENES = {}
+
+
+def scene(f):
+    SCENES[f.__name__] = f
+    return f
+
+
+PLAIN = ["a.txt", "b.txt", "sub", "sub/a.txt"]
+
+
+@scene
+def names_and_undo(s):
+    """New folders, new names and duplicates, all undone and one done again."""
+    work = s.fresh()
+    s.open(work)
+    s.do("key", "Ctrl+Shift+n", "wait", 100, "type", "made", "key", "Return")
+    s.until(lambda: "made" in names(work), "a folder is made")
+    s.do("wait", 100, "key", "Ctrl+z")
+    s.until(lambda: names(work) == PLAIN, "making it is undone")
+    s.do("wait", 100, "key", "Ctrl+Shift+z")
+    s.until(lambda: "made" in names(work), "and done again")
+    s.do("wait", 350, "key", "Home", "key", "F2", "wait", 100, "key", "Ctrl+a", "type", "b.txt", "key", "Return", "wait", 200)
+    if (work / "a.txt").read_text() != "one\n" or (work / "b.txt").read_text() != "two\n":
+        raise Failed("a name that is taken is refused")
+    s.do("key", "Ctrl+a", "type", "c.txt", "key", "Return")
+    s.until(lambda: names(work) == ["b.txt", "c.txt", "made", "sub", "sub/a.txt"], "the file has another name")
+    s.do("wait", 400, "key", "Ctrl+Shift+d")
+    s.until(lambda: "c (copy).txt" in names(work), "it is duplicated")
+
+
+@scene
+def clashes(s):
+    """What is pasted never replaces anything by itself."""
+    work = s.fresh()
+    s.open(work)
+    s.do("key", "Home", "key", "Ctrl+c", "wait", 100, "key", "End", "key", "Return", "wait", 300, "key", "Ctrl+v", "wait", 300)
+    if names(work) != PLAIN:
+        raise Failed("a clash is asked about first")
+    s.do("key", "Return")
+    s.until(lambda: "sub/a (copy).txt" in names(work), "both are kept unless told otherwise")
+    if (work / "sub/a.txt").read_text() != "three\n" or (work / "sub/a (copy).txt").read_text() != "one\n":
+        raise Failed("neither is changed")
+    s.do("wait", 200, "key", "Ctrl+z")
+    s.until(lambda: names(work) == PLAIN, "the copy is undone")
+
+
+@scene
+def trash(s):
+    """To the trash and back, and gone for good only after a question."""
+    work = s.fresh()
+    bin = s.home / ".local/share/Trash"
+    s.open(work)
+    s.do("key", "Home", "key", "Delete")
+    s.until(lambda: names(work) == PLAIN[1:] and (bin / "files/a.txt").exists() and (bin / "info/a.txt.trashinfo").exists(), "a file goes to the trash")
+    s.do("wait", 100, "key", "Ctrl+l", "key", "Ctrl+a", "type", f"{bin}/files", "key", "Return", "wait", 400, "key", "Home", "key", "Alt+Return", "wait", 200, "key", "Down", "key", "Return")
+    s.until(lambda: names(work) == PLAIN, "the menu restores it")
+    s.quit()
+    s.open(work)
+    s.do("key", "Home", "key", "Shift+Delete", "wait", 200, "key", "Escape", "wait", 200)
+    if names(work) != PLAIN:
+        raise Failed("Escape leaves the file alone")
+    s.do("key", "Shift+Delete", "wait", 200, "key", "Return")
+    s.until(lambda: names(work) == PLAIN[1:] and not (bin / "files/a.txt").exists(), "it is deleted for good")
+
+
+@scene
+def clipboard(s):
+    """Files and paths to other programs and back, also when the window that had them is gone."""
+    if not shutil.which("wl-copy"):
+        return "wl-clipboard isn't here"
+    work = s.fresh()
+    s.open(work)
+    s.do("key", "Home", "key", "Ctrl+x", "wait", 150)
+    if s.ask("wl-paste", "-n", "-t", "x-special/gnome-copied-files").stdout != f"cut\nfile://{work}/a.txt":
+        raise Failed("others can see that a file was cut")
+    s.do("key", "Ctrl+n")
+    s.until(lambda: s.windows() == 2, "a second window opens")
+    s.do("wait", 200)
+    s.ask("swaymsg", "focus left")
+    s.ask("swaymsg", "kill")
+    s.until(lambda: s.windows() == 1, "the first one closes")
+    s.do("click", "left", 300, 95, "wait", 200)
+    if s.ask("wl-paste", "-n", "-t", "text/uri-list").stdout.strip() != f"file://{work}/a.txt":
+        raise Failed("the other window offers what the first had")
+    copier = s.start(["wl-copy", "-f", "-t", "x-special/gnome-copied-files", f"cut\nfile://{work}/a.txt"])
+    s.do("wait", 200, "key", "End", "key", "Return", "wait", 300)
+    (work / "sub/a.txt").unlink()
+    s.do("key", "Ctrl+v")
+    s.until(lambda: names(work) == PLAIN[1:] and (work / "sub/a.txt").read_text() == "one\n", "what another program cut is moved")
+    copier.terminate()
+    copier.wait(5)
+
+
+@scene
+def dragging(s):
+    """Files dragged onto a folder, into one that springs open, to another window, the trash and the pins."""
+    work = s.fresh()
+    s.open(work)
+    s.do("move", 300, 123, "down", "move", 300, 140, "move", 300, 155, "wait", 1300, "move", 600, 500, "wait", 100, "up")
+    s.until(lambda: "sub/b.txt" in names(work), "the folder opens under the file")
+    s.do("wait", 300, "drag", 600, 123, 300, 500)
+    s.until(lambda: names(work) == PLAIN, "the column before takes it back")
+    s.quit()
+    s.open(work)
+    s.do("key", "Ctrl+n")
+    s.until(lambda: s.windows() == 2, "a second window opens")
+    # Below the home folders there is room for a pin as soon as files are over the sidebar.
+    s.do("wait", 300, "move", 300, 123, "down", "move", 320, 130, "move", 700, 250, "wait", 100, "move", 700, 303, "wait", 100, "up")
+    s.until(lambda: "b.txt" not in names(work) and (s.home / ".local/share/Trash/files/b.txt").exists(), "the other window's trash takes one")
+    s.do("wait", 300, "move", 300, 123, "down", "move", 320, 130, "move", 700, 250, "wait", 100, "move", 700, 196, "wait", 100, "up")
+    s.until(lambda: f"{work}/sub" in (s.home / ".config/folio/bookmarks.json").read_text(), "a folder is pinned")
+    if names(work) != ["a.txt", "sub", "sub/a.txt"]:
+        raise Failed("a pinned folder stays where it is")
+    s.do("wait", 200, "drag", 300, 91, 300, 123, "wait", 300)
+    if names(work) != ["a.txt", "sub", "sub/a.txt"]:
+        raise Failed("a clash is asked about first")
+    s.do("key", "Return")
+    s.until(lambda: names(work) == ["sub", "sub/a (copy).txt", "sub/a.txt"], "both are kept")
+
+
+@scene
+def archives(s):
+    """Packed from the menu, unpacked by opening."""
+    if not shutil.which("bsdtar"):
+        return "bsdtar isn't here"
+    work = s.fresh()
+    s.open(work)
+    # Last in a folder's menu are Compress, Open Terminal Here and Trash.
+    s.do("key", "End", "key", "Alt+Return", "wait", 200, "key", "Up", "key", "Up", "key", "Up", "key", "Return")
+    s.until(lambda: "sub.zip" in names(work), "a folder is packed")
+    shutil.rmtree(work / "sub")
+    s.do("wait", 400, "key", "End", "key", "Return")
+    s.until(lambda: names(work) == ["a.txt", "b.txt", "sub", "sub.zip", "sub/a.txt"], "opening the archive unpacks it")
+    if (work / "sub/a.txt").read_text() != "three\n":
+        raise Failed("what comes out is what went in")
+
+
+@scene
+def working_when_closed(s):
+    """Work goes on when the window is closed, and the program ends when it is done."""
+    work = s.fresh()
+    with open(work / "big.bin", "wb") as f:
+        for _ in range(400):
+            f.write(os.urandom(1 << 20))
+    s.open(work)
+    s.do("key", "End", "key", "Up", "key", "Ctrl+Shift+d")
+    s.ask("swaymsg", "kill")
+    app, s.app = s.app, None
+    app.wait(20)
+    if (work / "big (copy).bin").stat().st_size != 400 << 20 or app.returncode:
+        raise Failed("the copy is whole")
+
+
+def call(s, name, path, method, *args):
+    """Has gdbus call another program; what comes back is read from its output."""
+    return subprocess.Popen(["gdbus", "call", "--session", "--timeout", "20", "--dest", name, "--object-path", path, "--method", method, *args],
+                            env=s.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def serve(s, option, name):
+    s.app = s.start([s.program, option])
+    s.until(lambda: name in call(s, "org.freedesktop.DBus", "/", "org.freedesktop.DBus.ListNames").communicate()[0], "it is on the bus")
+
+
+@scene
+def dialogs(s):
+    """The file dialogs of other programs: what is opened and saved, and what is asked first."""
+    if not shutil.which("gdbus"):
+        return "gdbus isn't here"
+    work = s.fresh()
+    portal = "org.freedesktop.impl.portal.desktop.folio"
+    serve(s, "chooser", portal)
+
+    def answer(method, options, *steps):
+        asked = call(s, portal, "/org/freedesktop/portal/desktop", f"org.freedesktop.impl.portal.FileChooser.{method}",
+                     "objectpath '/org/freedesktop/portal/desktop/request/1_1/t'", "org.example.App", "''", "''", f"{{'current_folder': <b'{work}'>, {options}}}")
+        s.until(lambda: '"folio-chooser"' in s.ask("swaymsg", "-t", "get_tree").stdout, "the dialog opens")
+        s.do("wait", 250, *steps)
+        said = asked.communicate(timeout=10)[0]
+        s.until(lambda: '"folio-chooser"' not in s.ask("swaymsg", "-t", "get_tree").stdout, "the dialog closes")
+        return said.replace(f"file://{work}/", "")
+
+    for what, wanted, told in (
+        ("a file is opened", "(uint32 0, {'uris': <['a.txt']>})", answer("OpenFile", "'directory': <false>", "key", "Home", "key", "Return")),
+        ("a filter leaves out the rest", "'uris': <['b.txt']>", answer("OpenFile", "'filters': <[('B', [(uint32 0, 'B*')])]>", "key", "Home", "key", "Ctrl+Return")),
+        ("a folder is chosen", "(uint32 0, {'uris': <['sub']>})", answer("OpenFile", "'directory': <true>", "key", "Down", "key", "Ctrl+Return")),
+        ("Escape cancels", "(uint32 1, ", answer("OpenFile", "'directory': <false>", "key", "Escape")),
+        ("a new name keeps its ending", "(uint32 0, {'uris': <['new.txt']>})", answer("SaveFile", "'current_name': <'a.txt'>", "type", "new", "key", "Return")),
+        ("a file is replaced once that is confirmed", "(uint32 0, {'uris': <['a.txt']>})",
+         answer("SaveFile", "'current_name': <'a.txt'>", "key", "Return", "wait", 150, "key", "Escape", "wait", 150, "key", "Ctrl+Return", "wait", 150, "key", "Return")),
+    ):
+        if wanted not in told:
+            raise Failed(f"{what}: {told.strip()}")
+    if names(work) != PLAIN:
+        raise Failed("a dialog leaves the files alone")
+
+
+@scene
+def shown_for_others(s):
+    """Files that other programs want shown, by the service the bus starts."""
+    if not shutil.which("gdbus"):
+        return "gdbus isn't here"
+    work = s.fresh()
+    name, path = "org.freedesktop.FileManager1", "/org/freedesktop/FileManager1"
+    serve(s, "--file-manager-service", name)
+    call(s, name, path, f"{name}.ShowItems", f"['file://{work}/b.txt']", "").wait(5)
+    s.until(lambda: s.windows() == 1, "a window opens")
+    s.do("wait", 250, "key", "Delete")
+    s.until(lambda: names(work) == ["a.txt", "sub", "sub/a.txt"], "the file is selected in it")
+    call(s, name, path, f"{name}.ShowFolders", f"['file://{work}/gone']", "").wait(5)
+    s.until(lambda: s.windows() == 2, "one that is gone opens a window too")
+    app, s.app = s.app, None
+    s.ask("swaymsg", '[app_id="folio"] kill')
+    app.wait(5)
+    if app.returncode:
+        raise Failed(f"the service ends well, not with {app.returncode}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--program", default=str(HERE.parent / "build/folio"))
+    p.add_argument("--keep", action="store_true", help="leaves the folder with the log")
+    p.add_argument("scenes", nargs="*", metavar="NAME", help=", ".join(SCENES))
+    o = p.parse_args()
+    s, bad = Session(os.path.abspath(o.program)), 0
+    try:
+        for name in o.scenes or SCENES:
+            began = time.monotonic()
+            try:
+                left = SCENES[name](s)
+                print(f"{'left out' if left else 'ok':8} {name}  {left or f'{time.monotonic() - began:.1f} s'}", flush=True)
+            except (Failed, OSError, subprocess.TimeoutExpired) as e:
+                bad += 1
+                print(f"{'FAILED':8} {name}: {e}\n         files: {names(s.home / 'Work')}", flush=True)
+                s.do("shot", str(s.top / f"{name}.png")) if s.app and s.app.poll() is None else None
+    finally:
+        s.close(o.keep or bad)
+        if o.keep or bad:
+            print(f"left in {s.top}")
+    sys.exit(1 if bad else 0)
+
+
+main()

@@ -1,0 +1,484 @@
+/// Files that are dragged: where in a window they would go, how that is shown, when a folder springs
+/// open under them, and what hangs at the pointer when they come from one of our windows.
+namespace folio.drag
+
+/// What takes files: a folder in a list, the folder a list shows, one on the way to it, a row of the
+/// sidebar, and the box there that pins them.
+@derive(Copy, Eq)
+pub enum Place { Nowhere, Item(u64, folio.front.Which, i64), List(u64, folio.front.Which), Crumb(u64, u32), Side(u64), Pin }
+
+/// There is one pointer, so there is one of these for all windows.
+pub struct Drag {
+    /// The number of the window the files are over, or 0.
+    pub window: u32 = 0,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    /// Which they are. Their program needs a moment to say so.
+    pub files: Vec<str> = [],
+    /// Where they are, and whether they can go there. The folder is empty for the trash and for pins.
+    pub place: Place = .Nowhere,
+    pub folder: str = "",
+    pub takes: bool = false,
+    /// Over the sidebar, wherever on it.
+    pub aside: bool = false,
+    /// What a drop would do without keys. It is worked out once for each folder.
+    pub unkeyed: folio.ops.DropAction = .Copies,
+    /// Since when they are over a folder that opens, or 0, and whether its light is on.
+    pub since: i64 = 0,
+    pub lit: bool = true,
+    /// What their program was told would be done with them.
+    pub told: u32 = 0,
+    // The keys that choose what a drop does, whichever window was told last.
+    pub ctrl: bool = false,
+    pub shift: bool = false,
+}
+pub fn Drag.new() -> Drag { Drag {} }
+
+/// The drag is over, or somewhere else. The keys are still held.
+pub fn Drag.end(mut d: Drag) { d = Drag { ctrl: d.ctrl, shift: d.shift } }
+pub fn Drag.mode(d: Drag) -> folio.ops.Mode { folio.ops.drop_mode(d.ctrl, d.shift) }
+/// What a drop here would do, for folders.
+pub fn Drag.action(d: Drag) -> folio.ops.DropAction { match d.mode() { .Copy => .Copies, .Move => .Moves, _ => d.unkeyed } }
+
+// ---- where
+
+/// What takes files where a window has `over`.
+priv fn find(f: folio.front.Front, over: folio.front.Over, x: f64, y: f64) -> Place {
+    match over {
+        // Nothing is chosen there while the pane has a question.
+        .Side(_, _) if f.pop.is_open() => .Nowhere,
+        .Side(folio.side.PIN_HERE, _) => .Pin,
+        .Side(what, n) if what != 0 && what != folio.side.HOME => .Side(n.to_u64()),
+        // The last one is the folder that is shown.
+        .Bar(i, folio.bar.CRUMB, n) if n + 1 < f.halves[i].bar.crumbs => .Crumb(i, n),
+        .File(i, w, _, _) | .Empty(i, w) | .Slider(i, w) => in_list(f, i, w, x, y),
+        _ => .Nowhere,
+    }
+}
+/// A folder takes what is dropped anywhere in its row or its tile's cell; the rest is the list's.
+priv fn in_list(f: folio.front.Front, i: u64, w: folio.front.Which, x: f64, y: f64) -> Place {
+    let c = f.column(i, w)
+    if !c.box.has(x, y) || c.folder.path.is_empty() { return .Nowhere }
+    let row = f.row_at(i, w, x - c.box.x, y - c.box.y + c.scroll.at, true)
+    if row >= 0 && c.folder.is_dir(row.to_u64()) { .Item(i, w, row) } else { .List(i, w) }
+}
+/// The folder of a place; none for the trash, which takes files in its own way.
+pub fn folder_at(f: folio.front.Front, d: folio.desk.Desk, w: folio.words.Words, p: Place) -> str {
+    match p {
+        .Item(i, w, row) => f.column(i, w).folder.path_of(row.to_u64()),
+        .List(i, w) => f.column(i, w).folder.path.clone(),
+        .Crumb(i, n) => { let all = d.crumbs(w, f.halves[i].pane.path()); if n.to_u64() < all.len() { all[n.to_u64()].path.clone() } else { "" } },
+        .Side(n) => f.side.rows[n].takes.clone(),
+        _ => "",
+    }
+}
+/// The half whose pane does the work, and says what it would be.
+pub fn half_at(f: folio.front.Front, p: Place) -> u64 { match p { .Item(i, _, _) => i, .List(i, _) => i, .Crumb(i, _) => i, _ => f.active } }
+pub fn is_trash(f: folio.front.Front, p: Place) -> bool { if p is .Side(n) { f.side.rows[n].trash } else { false } }
+
+/// Looks what the files are over now, at the place that was heard last: a list may have moved, or be
+/// another one. Answers whether that is something else than before.
+pub fn Drag.look(mut d: Drag, f: folio.front.Front, desk: folio.desk.Desk, w: folio.words.Words, home: folio.ops.Home) -> bool needs { folio.sys.Sys } {
+    let over = f.under(d.x, d.y)
+    let place = find(f, over, d.x, d.y)
+    let folder = folder_at(f, desk, w, place)
+    let aside = match over { .Side(_, _) => true, .Foot(_) => true, _ => false }
+    if place == d.place && folder == d.folder && aside == d.aside { return false }
+    // A folder that only moved goes on with what it had begun, and isn't opened again.
+    let same = d.takes && folder == d.folder && springs(place) && springs(d.place)
+    if folder != d.folder || place == .Nowhere || d.place == .Nowhere || folder.is_empty() {
+        d.takes = !d.files.is_empty() && (if folder.is_empty() { place == .Pin || is_trash(f, place) } else { folio.ops.can_drop(home, d.files, folder) })
+        if d.takes && !folder.is_empty() { d.unkeyed = folio.ops.drop_action(d.files, folder, .Drop) }
+    }
+    if !same { d.since = if d.takes && !folder.is_empty() && springs(place) { desk.now } else { 0 }; d.lit = true }
+    d.place = place
+    d.folder = folder
+    d.aside = aside
+    true
+}
+/// A folder on the way to the one shown is a place to drop something, not one to look into.
+priv fn springs(p: Place) -> bool { match p { .Item(_, _, _) => true, .Side(_) => true, _ => false } }
+
+/// What the files' program is told would be done with them. One that lets them only be moved hears
+/// of that; when they are dropped and weren't moved, it hears that nothing was done.
+pub fn told(moves: bool, allowed: u32) -> u32 {
+    if allowed == folio.wayland.MOVE || moves && allowed & folio.wayland.MOVE != 0 { folio.wayland.MOVE } else { folio.wayland.COPY }
+}
+
+/// Lights up what would take the files, and says what a drop would do. Without a drag over the
+/// window it clears all that.
+pub fn Drag.show(d: Drag, mut f: folio.front.Front) {
+    let at: Place = if d.takes && d.lit { d.place } else { .Nowhere }
+    let hint = if d.takes && !d.folder.is_empty() { folio.ops.drop_hint(d.action(), d.folder) } else { folio.words.nothing() }
+    let half = half_at(f, d.place)
+    for i in 0..f.halves.len() {
+        f.halves[i].pane.here.drop = -1
+        f.halves[i].pane.inside.drop = -1
+        for t in 0..f.halves[i].pane.trail.len() { f.halves[i].pane.trail[t].drop = -1 }
+        f.halves[i].drop_in = .None
+        f.halves[i].hint = if i == half { hint.clone() } else { folio.words.nothing() }
+        let crumb: i64 = if at is .Crumb(h, n) { if h == i { n.to_i64() } else { -1 } } else { -1 }
+        if crumb != f.halves[i].crumb_drop { f.halves[i].crumb_drop = crumb; f.touch() }
+    }
+    match at {
+        .Item(i, .Here, row) => f.halves[i].pane.here.drop = row,
+        .Item(i, .Inside, row) => f.halves[i].pane.inside.drop = row,
+        .Item(i, .Trail(t), row) => f.halves[i].pane.trail[t].drop = row,
+        .List(i, w) => f.halves[i].drop_in = .Some(w),
+        _ => {},
+    }
+    let row: i64 = if at is .Side(n) { n.to_i64() } else { -1 }
+    if f.side.drop != row || f.side.drop_pin != (at == .Pin) || f.side.dragging != d.aside {
+        f.side.drop = row
+        f.side.drop_pin = at == .Pin
+        f.side.dragging = d.aside
+        f.touch()
+    }
+}
+
+// ---- springing open
+
+/// A folder's light goes out twice before it opens, to say that it is about to.
+priv const RESTS: i64 = 700
+priv const BLINK: i64 = 75
+priv const OPENS: i64 = RESTS + 4 * BLINK
+priv fn is_lit(age: i64) -> bool { age < RESTS || age >= OPENS || (age - RESTS) / BLINK % 2 == 1 }
+
+@derive(Copy, Eq)
+pub enum News { Nothing, Blinks, Opens }
+/// Goes on with the folder under the files.
+pub fn Drag.tick(mut d: Drag, now: i64) -> News {
+    if d.since == 0 { return .Nothing }
+    let age = now - d.since
+    if age >= OPENS { d.since = 0; d.lit = true; return .Opens }
+    if is_lit(age) == d.lit { return .Nothing }
+    d.lit = !d.lit
+    .Blinks
+}
+/// When `tick` is due, or 0.
+pub fn Drag.due(d: Drag, now: i64) -> i64 {
+    if d.since == 0 { return 0 }
+    let age = now - d.since
+    d.since + (if age < RESTS { RESTS } else { RESTS + ((age - RESTS) / BLINK + 1) * BLINK })
+}
+
+// ---- what hangs at the pointer
+
+/// In the screen's pixels, but for where it is held.
+pub struct Picture { pub size: (i32, i32), pub pixels: Vec<u32>, pub hold: (i32, i32) }
+
+/// A list's whole row, held at its beginning, or a tile's picture, held in the middle.
+pub fn picture(mut k: folio.kit.Kit, mut gpu: Option<folio.gpu.Gpu>, f: folio.front.Front, d: folio.desk.Desk, i: u64, w: folio.front.Which, row: i64) -> Picture needs { folio.sys.Sys, folio.gpu.Gl } {
+    let c = f.column(i, w)
+    let g = f.halves[i].pane.grid
+    let grid = f.halves[i].pane.mode == .Grid
+    let wide = c.box.w
+    let line = (row / g.columns).to_u64()
+    let look = f.look_of(k, d, i, w, row)
+    let whole = folio.scene.box(0.0, 0.0, wide, g.high)
+    let own = if grid { folio.tiles.art(g, k.side(folio.scene.box((row % g.columns).to_f64() * g.wide, 0.0, g.wide, g.high), whole)) } else { whole }
+    let s = folio.scene.Scene.new(1)
+    s.scale = f.scene.scale
+    let area = s.layers[0].area(own)
+    // Drawn on black and on white: how much that differs is how much shows through.
+    let on: Vec<Vec<u32>> = []
+    let ground = k.theme.ground
+    for page in [0xff000000u32, 0xffffffffu32] {
+        k.theme.ground = page
+        s.page = page
+        s.layers[0].begin(s.scale)
+        area = s.layers[0].area(own)
+        s.layers[0].box = area
+        if grid { folio.tiles.draw(mut s.layers[0], mut k, c.folder, look, g, wide, line, line + 1) }
+        else { folio.rows.draw(mut s.layers[0], mut k, c.folder, look, wide, line, line + 1) }
+        let fetched = fetch(s.layers[0], mut k.ink.pictures, mut gpu)
+        let out: Vec<u32> = []
+        folio.soft.paint(s, k.ink, area, mut out)
+        for n in fetched { k.ink.pictures.list[n.to_u64()].pixels = [] }
+        on.push(move out)
+    }
+    k.theme.ground = ground
+    let pixels: Vec<u32> = Vec.with_capacity(on[0].len())
+    for n in 0..on[0].len() { pixels.push(between(on[0][n], on[1][n])) }
+    let hold: (f64, f64) = if grid { (own.w / 2.0, own.h / 2.0) } else if k.words.mirrored { (own.w, 0.0) } else { (0.0, 0.0) }
+    Picture { size: (area.wide(), area.high()), pixels: move pixels, hold: ((hold.0 + 0.5).to_i32(), (hold.1 + 0.5).to_i32()) }
+}
+/// Gets back the pixels of those pictures in a layer that only the graphics processor has.
+priv fn fetch(l: folio.scene.Layer, mut all: folio.pictures.Pictures, mut gpu: Option<folio.gpu.Gpu>) -> Vec<u32> needs { folio.sys.Sys, folio.gpu.Gl } {
+    let out: Vec<u32> = []
+    let .Some(g) = std.mem.replace(mut gpu, .None) else { return out }
+    for t in l.shots { if all.list[t.picture.to_u64()].pixels.is_empty() { g.recall(t.picture, mut all); out.push(t.picture) } }
+    gpu = .Some(g)
+    out
+}
+/// The pixel that looks like `black` on black and like `white` on white, multiplied by its alpha.
+priv fn between(black: u32, white: u32) -> u32 {
+    let through: u32 = 0
+    for shift in [0u32, 8u32, 16u32] { through = std.num.max(through, std.num.max(white >> shift & 255, black >> shift & 255) - (black >> shift & 255)) }
+    let alpha = 255 - through
+    alpha << 24 | std.num.min(black >> 16 & 255, alpha) << 16 | std.num.min(black >> 8 & 255, alpha) << 8 | std.num.min(black & 255, alpha)
+}
+
+// ---- tests
+
+/// A window on a folder with things to drop on, drawn as it is on the screen.
+struct Stage { root: str, kit: folio.kit.Kit, desk: folio.desk.Desk, front: folio.front.Front, words: folio.words.Words }
+priv fn stage(name: str) -> Stage needs { folio.sys.Sys } {
+    let root = "/tmp/folio-drag-$name-${folio.sys.Sys.getpid()}"
+    for d in ["a/deep", "b"] { let _ = folio.sys.make_dirs("$root/$d") }
+    for n in ["file.txt", "other.txt", "a/inner.txt"] { let _ = folio.sys.replace_file("$root/$n", "1") }
+    let desk = folio.desk.Desk.new(root)
+    let front = folio.front.Front.new(mut desk)
+    let t = Stage { root: root.clone(), kit: folio.kit.Kit.new(), desk, front, words: folio.words.Words.english() }
+    // No font is needed to know where things are.
+    t.kit.ink.set_fonts("", "")
+    t.front.side.rows = [
+        folio.side.Row { sort: .Home, title: "Home", name: "b", path: "$root/b", takes: "$root/b" },
+        folio.side.Row { sort: .View, title: "Views", name: "Recents", path: "recents:" },
+        folio.side.Row { sort: .View, title: "Views", name: "Trash", path: "trash:", trash: true },
+    ]
+    t.go(root)
+    t
+}
+priv fn Stage.go(mut t: Stage, path: str) needs { folio.sys.Sys } { t.front.halves[0].pane.navigate(mut t.desk, path); t.draw() }
+priv fn Stage.draw(mut t: Stage) needs { folio.sys.Sys } {
+    // Columns ask for others once they have their place.
+    for _ in 0..3 {
+        t.front.arrange(mut t.kit, mut t.desk, 1200.0, 700.0, 1.0)
+        let now = t.desk.now
+        folio.folder.settle(mut t.front.halves[0].pane.here.folder, now, mut t.desk.cache)
+        t.front.halves[0].pane.arrived()
+        folio.folder.settle(mut t.front.halves[0].pane.inside.folder, now, mut t.desk.cache)
+        for c in 0..t.front.halves[0].pane.trail.len() { folio.folder.settle(mut t.front.halves[0].pane.trail[c].folder, now, mut t.desk.cache) }
+    }
+    t.front.draw(mut t.kit, mut t.desk)
+}
+priv fn Stage.home(t: Stage) -> folio.ops.Home needs { folio.sys.Sys } { folio.ops.Home { trash: folio.ops.home_trash("${t.root}/data") } }
+priv fn Stage.gone(t: Stage) needs { folio.sys.Sys } {
+    for n in ["file.txt", "other.txt", "a/inner.txt"] { let _ = folio.sys.unlink("${t.root}/$n") }
+    for d in ["a/deep", "a", "b", ""] { let _ = folio.sys.rmdir("${t.root}/$d") }
+}
+/// The middle of a row, or of a tile's cell.
+priv fn Stage.spot(t: Stage, w: folio.front.Which, row: i64) -> (f64, f64) {
+    let c = t.front.column(0, w)
+    let g = t.front.halves[0].pane.grid
+    let wide = if t.front.halves[0].pane.mode == .Grid { g.wide } else { c.box.w }
+    (c.box.x + ((row % g.columns).to_f64() + 0.5) * wide, c.box.y + ((row / g.columns).to_f64() + 0.5) * g.high - c.scroll.at)
+}
+/// Where a button or a row of the sidebar is.
+priv fn Stage.spot_of(t: Stage, over: folio.front.Over) -> (f64, f64) { let b = t.front.box_of(over); (b.x + b.w / 2.0, b.y + b.h / 2.0) }
+priv fn Stage.hold(t: Stage, mut d: Drag, at: (f64, f64)) needs { folio.sys.Sys } {
+    d.x = at.0
+    d.y = at.1
+    let _ = d.look(t.front, t.desk, t.words, t.home())
+}
+priv fn Stage.said(t: Stage) -> str { t.words.say(t.front.halves[0].hint) }
+
+test "a held file finds what would take it" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = stage("find")
+        let d = Drag { window: 1, files: ["${t.root}/file.txt"] }
+        for mode in [folio.pane.Mode.Columns, folio.pane.Mode.List, folio.pane.Mode.Grid] {
+            t.front.halves[0].pane.set_mode(mut t.desk, mode)
+            t.go("${t.root}/a")
+            t.go(t.root)
+            assert t.front.halves[0].pane.here.folder.count() == 4
+            t.hold(mut d, t.spot(.Here, 1))
+            assert d.place == .Item(0, .Here, 1) && d.folder == "${t.root}/b" && d.takes
+            d.show(mut t.front)
+            assert t.front.halves[0].pane.here.drop == 1 && t.said() == "Move to b" && t.front.halves[0].drop_in.is_none()
+            // Over a file it is the folder that is shown, where this one is already.
+            t.hold(mut d, t.spot(.Here, 3))
+            assert d.place == .List(0, .Here) && !d.takes
+            d.show(mut t.front)
+            assert t.front.halves[0].pane.here.drop == -1 && t.said().is_empty() && t.front.halves[0].drop_in.is_none()
+        }
+        // A tile takes files in all of its cell.
+        let (x, y) = t.spot(.Here, 0)
+        let g = t.front.halves[0].pane.grid
+        t.hold(mut d, (x - g.wide / 2.0 + 2.0, y - g.high / 2.0 + 2.0))
+        assert d.place == .Item(0, .Here, 0)
+        // A folder that refuses isn't seen through: what is held over it goes nowhere.
+        d.end()
+        d.files = ["${t.root}/a"]
+        t.hold(mut d, t.spot(.Here, 0))
+        assert d.place == .Item(0, .Here, 0) && !d.takes && d.since == 0
+        d.end()
+        // Nor does anything while its program hasn't said which files it brings.
+        t.hold(mut d, t.spot(.Here, 1))
+        assert !d.takes
+        t.gone()
+    }
+}
+
+test "the path, the sidebar and the trash take files" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = stage("side")
+        t.go("${t.root}/a/deep")
+        let d = Drag { window: 1, files: ["${t.root}/file.txt", "${t.root}/other.txt"] }
+        // The path is ~ / a / deep. The last one is where we are.
+        assert t.front.halves[0].bar.crumbs == 3
+        t.hold(mut d, t.spot_of(.Bar(0, folio.bar.CRUMB, 1)))
+        assert d.place == .Crumb(0, 1) && d.folder == "${t.root}/a" && d.takes && d.since == 0 && !d.aside
+        d.show(mut t.front)
+        assert t.front.halves[0].crumb_drop == 1 && t.said() == "Move to a"
+        t.hold(mut d, t.spot_of(.Bar(0, folio.bar.CRUMB, 0)))
+        assert d.place == .Crumb(0, 0) && !d.takes
+        t.hold(mut d, t.spot_of(.Bar(0, folio.bar.CRUMB, 2)))
+        assert d.place == .Nowhere && !d.takes
+
+        t.hold(mut d, t.spot_of(.Side(folio.side.ROW, 0)))
+        assert d.place == .Side(0) && d.takes && d.aside && d.since == t.desk.now
+        d.show(mut t.front)
+        assert t.front.side.drop == 0 && t.front.side.dragging && t.said() == "Move to b" && t.front.halves[0].crumb_drop == -1
+        // The box to pin them shows, and the rows below it make room.
+        t.draw()
+        t.hold(mut d, t.spot_of(.Side(folio.side.PIN_HERE, 0)))
+        assert d.place == .Pin && d.takes && d.folder.is_empty() && d.since == 0
+        d.show(mut t.front)
+        assert t.front.side.drop_pin && t.front.side.drop == -1 && t.said().is_empty()
+        t.hold(mut d, t.spot_of(.Side(folio.side.ROW, 1)))
+        assert !d.takes && d.aside
+        t.hold(mut d, t.spot_of(.Side(folio.side.ROW, 2)))
+        assert d.takes && is_trash(t.front, d.place) && d.since == 0
+        d.show(mut t.front)
+        assert t.front.side.drop == 2 && t.said().is_empty()
+        t.hold(mut d, t.spot_of(.Side(folio.side.HOME, 0)))
+        assert !d.takes && d.aside
+
+        d.end()
+        d.show(mut t.front)
+        assert t.front.side.drop == -1 && !t.front.side.dragging && !t.front.side.drop_pin
+        t.gone()
+    }
+}
+
+test "each column takes files, and what is beside them doesn't" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = stage("columns")
+        t.go("${t.root}/a")
+        t.front.halves[0].pane.select(0, false)
+        t.draw()
+        let last = t.front.halves[0].pane.trail.len() - 1
+        let foot = (t.spot(.Here, 0).0, t.front.halves[0].pane.view.y + t.front.halves[0].pane.view.h - 20.0)
+        let d = Drag { window: 1, files: ["${t.root}/file.txt"] }
+        t.hold(mut d, foot)
+        assert d.place == .List(0, .Here) && d.folder == "${t.root}/a" && d.takes && d.since == 0
+        d.show(mut t.front)
+        assert t.front.halves[0].drop_in == .Some(.Here)
+        t.hold(mut d, (t.front.halves[0].pane.inside.box.x + 50.0, foot.1))
+        assert d.place == .List(0, .Inside) && d.folder == "${t.root}/a/deep" && d.takes
+        t.hold(mut d, (t.front.halves[0].pane.trail[last].box.x + 50.0, foot.1))
+        assert d.place == .List(0, .Trail(last)) && d.folder == t.root && !d.takes
+        t.hold(mut d, t.spot(.Trail(last), 1))
+        assert d.place == .Item(0, .Trail(last), 1) && d.folder == "${t.root}/b" && d.takes
+        t.hold(mut d, (1190.0, foot.1))
+        assert d.place == .Nowhere && !d.takes
+
+        // What was under the files is gone when others are shown. Nobody has to move them for that.
+        t.hold(mut d, foot)
+        assert d.takes
+        t.go("${t.root}/b")
+        assert d.look(t.front, t.desk, t.words, t.home())
+        d.show(mut t.front)
+        assert d.folder == "${t.root}/b" && t.said() == "Move to b"
+        assert !d.look(t.front, t.desk, t.words, t.home())
+        t.gone()
+    }
+}
+
+test "a folder springs open under files that stay" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = stage("spring")
+        t.front.halves[0].pane.set_mode(mut t.desk, .List)
+        t.draw()
+        let d = Drag { window: 1, files: ["${t.root}/file.txt"] }
+        t.desk.now = 5000
+        t.hold(mut d, t.spot(.Here, 0))
+        assert d.since == 5000 && d.lit && d.due(5000) == 5700
+        assert d.tick(5699) == .Nothing && d.tick(5700) == .Blinks && !d.lit && d.due(5700) == 5775
+        d.show(mut t.front)
+        assert t.front.halves[0].pane.here.drop == -1 && t.said() == "Move to a"
+        assert d.tick(5774) == .Nothing && d.tick(5775) == .Blinks && d.lit && d.due(5775) == 5850
+        assert d.tick(5850) == .Blinks && !d.lit && d.tick(5925) == .Blinks && d.lit && d.due(5930) == 6000
+        // Moved within the row, it goes on.
+        let (x, y) = t.spot(.Here, 0)
+        t.desk.now = 5940
+        t.hold(mut d, (x + 5.0, y + 3.0))
+        assert d.since == 5000 && d.tick(6000) == .Opens && d.lit && d.due(6000) == 0 && d.tick(9000) == .Nothing
+        // Opened, what it shows takes the files, and springs nowhere.
+        t.front.halves[0].pane.open(mut t.desk, d.folder)
+        t.draw()
+        t.hold(mut d, t.spot(.Here, 1))
+        assert d.place == .List(0, .Here) && d.folder == "${t.root}/a" && d.takes && d.due(6000) == 0
+
+        // Left before that, it stays closed; the next one begins anew.
+        t.go(t.root)
+        t.desk.now = 7000
+        t.hold(mut d, t.spot(.Here, 0))
+        t.desk.now = 7690
+        t.hold(mut d, t.spot(.Here, 1))
+        assert d.since == 7690 && d.tick(7700) == .Nothing
+        t.hold(mut d, t.spot(.Here, 3))
+        assert d.since == 0
+        t.gone()
+    }
+}
+
+test "a pointer takes files up when it moves, and a finger when it has rested" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = stage("hand")
+        let h = folio.hand.Hand.new()
+        let (x, y) = t.spot(.Here, 2)
+        folio.hand.press(mut t.front, mut h, mut t.kit, mut t.desk, x, y)
+        folio.hand.motion(mut t.front, mut h, mut t.kit, mut t.desk, x + 5.0, y + 4.0)
+        assert h.taken().is_none()
+        folio.hand.motion(mut t.front, mut h, mut t.kit, mut t.desk, x + 6.0, y + 4.0)
+        assert h.taken() == .Some((0u64, folio.front.Which.Here, 2i64)) && folio.hand.carried(t.front, 0, .Here, 2) == ["${t.root}/file.txt"]
+        folio.hand.cancel(mut t.front, mut h)
+        assert h.taken().is_none()
+        // What is selected goes along, unless something else is dragged.
+        t.front.halves[0].pane.select(2, false)
+        t.front.halves[0].pane.here.folder.extend(3)
+        assert folio.hand.carried(t.front, 0, .Here, 3) == ["${t.root}/file.txt", "${t.root}/other.txt"] && folio.hand.carried(t.front, 0, .Here, 0) == ["${t.root}/a"]
+
+        // A finger that moves at once scrolls. After a while there is the menu, and then the file
+        // comes along instead.
+        t.desk.now = 1000
+        folio.hand.press(mut t.front, mut h, mut t.kit, mut t.desk, x, y, 1)
+        folio.hand.touch_move(mut t.front, mut h, mut t.kit, mut t.desk, 1, x, y + 30.0, 10)
+        assert h.taken().is_none() && !h.rests()
+        folio.hand.touch_up(mut t.front, mut h, mut t.kit, mut t.desk, 1, 20, 0.0)
+        folio.hand.press(mut t.front, mut h, mut t.kit, mut t.desk, x, y, 1)
+        t.desk.now = 1500
+        let _ = folio.hand.tick(mut t.front, mut h, mut t.desk, 0.0)
+        assert h.rests()
+        folio.hand.touch_move(mut t.front, mut h, mut t.kit, mut t.desk, 1, x + 3.0, y, 30)
+        assert h.taken().is_none()
+        folio.hand.touch_move(mut t.front, mut h, mut t.kit, mut t.desk, 1, x + 12.0, y, 40)
+        assert h.taken().is_some() && !t.front.pop.is_open()
+        t.gone()
+    }
+}
+
+test "the keys choose, and the files' program hears what it allows" {
+    let d = Drag { unkeyed: .Moves }
+    assert d.action() == .Moves
+    d.ctrl = true
+    assert d.action() == .Copies && d.mode() == .Copy
+    d.end()
+    assert d.ctrl && d.action() == .Copies
+    d.shift = true
+    d.ctrl = false
+    assert d.action() == .Moves && d.mode() == .Move
+    let (copy, move_) = (folio.wayland.COPY, folio.wayland.MOVE)
+    assert told(false, copy | move_) == copy && told(true, copy | move_) == move_
+    // One that only gives copies isn't told that its files will be gone.
+    assert told(true, copy) == copy && told(false, copy) == copy && told(false, move_) == move_ && told(false, 0) == copy
+}
+
+test "what hangs at the pointer lets through what is under it" {
+    // Opaque white, nothing, and half of a red.
+    assert between(0xffffffff, 0xffffffff) == 0xffffffff && between(0xff000000, 0xffffffff) == 0
+    assert between(0xff800000, 0xffff7f7f) == 0x80800000 && between(0xff000000, 0xff000000) == 0xff000000
+}

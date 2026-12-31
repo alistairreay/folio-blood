@@ -18,9 +18,11 @@ pub struct Win {
     pub dirty: bool = true,
     held: Option<Held> = .None,
     title: str = "",
+    /// The half that had the keyboard when the title was made.
+    half: u64 = 0,
     /// What each half showed when it was last looked at.
     places: Vec<str> = ["", ""],
-    closing: bool = false,
+    pub closing: bool = false,
     /// Tells it from other windows, and whether it has the keyboard.
     pub id: u32 = 0,
     pub active: bool = false,
@@ -89,6 +91,11 @@ pub struct App {
     pub mounter: folio.mounter.Mounter = folio.mounter.Mounter.new(),
     pub notes: folio.notify.Desktop = folio.notify.Desktop.new(),
     pub plugins: Option<folio.plugins.Plugins> = .None,
+    /// Files that are dragged over one of the windows.
+    pub drag: folio.drag.Drag = folio.drag.Drag.new(),
+    pub service: Service = .None,
+    /// The file dialogs others wait for.
+    pub portal: folio.chooser.Portal = folio.chooser.Portal.new(),
 }
 
 pub fn App.new(session: folio.wayland.Session, move looks: folio.looks.Looks, move places: folio.places.Places) -> App needs { folio.sys.Sys, std.sys.Env } {
@@ -115,24 +122,46 @@ pub fn App.clock(mut a: App) needs { folio.sys.Sys } {
 
 /// Opens a window that shows a folder, with a file in it selected if one is given. False without a
 /// compositor.
-pub fn App.open(mut a: App, path: str, token: str) -> bool needs { folio.sys.Sys } {
+pub fn App.open(mut a: App, path: str, token: str) -> bool needs { folio.sys.Sys } { a.open_as(Opening { path: path.clone(), token: token.clone() }) }
+/// What a window is opened for.
+struct Opening {
+    path: str = "",
+    /// Shows it in its folder, even if it is a folder itself.
+    within: bool = false,
+    token: str = "",
+    /// The window of another program that this one belongs to, and the request it answers if it is a
+    /// file dialog.
+    parent: str = "",
+    ask: folio.foot.Foot = folio.foot.none(),
+}
+fn App.open_as(mut a: App, move o: Opening) -> bool needs { folio.sys.Sys } {
     a.numbers += 1
-    let text = a.kit.theme.text
-    let wish = folio.wayland.Wish { number: a.numbers, title: "Files", app: "folio", least: ((720.0 * text).to_i32(), (460.0 * text).to_i32()), token: token.clone(), parent: "" }
+    let Opening { path, within, token, parent, ask } = move o
+    // A dialog has the size it has elsewhere, however large text is.
+    let dialog = ask.number != 0
+    let text = if dialog { 1.0 } else { a.kit.theme.text }
+    let wish = folio.wayland.Wish {
+        number: a.numbers, title: if ask.request.title.is_empty() { "Files" } else { ask.request.title.clone() }, app: if dialog { "folio-chooser" } else { "folio" },
+        least: ((720.0 * text).to_i32(), (460.0 * text).to_i32()), token, parent,
+    }
     let .Some(window) = folio.wayland.Window.open(a.session, wish) else { return false }
     let front = folio.front.Front.new(mut a.desk)
     front.halves[0].pane.mode = folio.pane.mode_named(a.desk.settings.get("General", "viewMode"))
     let zoom = std.num.parse_f64_bytes(a.desk.settings.get("General", "zoom", "1")) catch { _ => 1.0 }
     front.halves[0].pane.zoom = std.num.clamp(zoom, 0.75, 2.0)
-    a.show_in(mut front, path)
-    let (w, h): (i32, i32) = (1280, 800)
+    if dialog { a.dress(mut front, move ask) }
+    a.show_in(mut front, path, within)
+    let (w, h): (i32, i32) = if dialog { (875, 600) } else { (1280, 800) }
     a.wins.push(Win { window, front, wide: w, high: h, own: (w, h), id: a.numbers })
     a.rows = true
     true
 }
-priv fn App.show_in(mut a: App, mut f: folio.front.Front, path: str) needs { folio.sys.Sys } {
-    if path.is_empty() || folio.folder.is_view(path) || folio.sys.is_dir(path) {
-        let to = if path.is_empty() { a.desk.home.clone() } else { path.clone() }
+fn App.show_in(mut a: App, mut f: folio.front.Front, path: str, within: bool) needs { folio.sys.Sys } {
+    let view = folio.folder.is_view(path)
+    // A window has to show something, so it is home when what it was opened for isn't there.
+    let there = view || folio.sys.exists(if within { folio.text.parent_of(path) } else { path.clone() })
+    if !there || view || !within && folio.sys.is_dir(path) {
+        let to = if there { path.clone() } else { a.desk.home.clone() }
         f.halves[0].pane.begin_at(to)
         f.halves[0].pane.navigate(mut a.desk, to)
         return
@@ -179,7 +208,15 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
             if !m.icon.is_empty() { rows[i].icon = m.icon.clone() }
         } } }
     }
-    for i in 0..a.wins.len() { a.wins[i].front.side.rows = rows.clone(); a.wins[i].front.touch(); a.wins[i].dirty = true }
+    for i in 0..a.wins.len() {
+        a.wins[i].front.side.rows = rows.clone()
+        // Rows that went from under the keyboard leave it on the last one.
+        a.wins[i].front.side.cursor = std.num.clamp(a.wins[i].front.side.cursor, 0, std.num.max(rows.len().to_i64() - 1, 0))
+        a.wins[i].front.touch()
+        a.wins[i].dirty = true
+        // Drives and languages have names that are in the title.
+        a.entitle(i)
+    }
 }
 
 // ---- drawing
@@ -187,7 +224,10 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
 /// Whether a window is about to draw.
 pub fn Win.draws(w: Win) -> bool { w.shown && w.dirty && w.window.room() }
 
-priv fn Win.show(mut w: Win, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } { w.window.present(w.front.scene, mut ink, mut gpu, w.wide, w.high) }
+priv fn Win.show(mut w: Win, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+    w.window.present(w.front.scene, mut ink, mut gpu, w.wide, w.high, w.dirty)
+    if w.window.is_late(gpu) { w.dirty = true }
+}
 
 pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     let seen = a.wins[i].window.seen_at()
@@ -196,6 +236,9 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     a.wins[i].dirty = moves
     a.wins[i].front.arrange(mut a.kit, mut a.desk, a.wins[i].wide.to_f64(), a.wins[i].high.to_f64(), a.wins[i].scale)
     a.wins[i].front.draw(mut a.kit, mut a.desk)
+    // What the pointer or files are held over may have moved, or be something else.
+    if folio.hand.look_again(mut a.wins[i].front, a.wins[i].hand) { a.wins[i].dirty = true }
+    if a.drag.window == a.wins[i].id { a.aim(i) }
     a.wins[i].show(mut a.kit.ink, mut a.gpu)
     let typing: Option<(i32, i32, i32, i32)> = if a.wins[i].front.caret() is .Some(b) { .Some((b.x.to_i32(), b.y.to_i32(), b.w.to_i32(), b.h.to_i32())) } else { .None }
     if typing != a.wins[i].typing || typing.is_some() && !a.wins[i].window.takes_input() {
@@ -203,13 +246,19 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
         a.wins[i].typing = typing
     }
     if !a.kit.missing.is_empty() { let more = std.mem.replace(mut a.kit.missing, []); for m in move more { a.pictures.push(move m) } }
+    if a.kit.is_full() {
+        let held: Map<u32, bool> = Map.new()
+        for w in a.wins { w.front.scene.hold(mut held) }
+        a.kit.make_room(held)
+    }
 }
 
 // ---- what happens to a window
 
-pub fn App.receive(mut a: App, i: u64) needs { folio.sys.Sys } {
+pub fn App.receive(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     a.wins[i].window.receive()
-    for e in std.mem.replace(mut a.wins[i].window.events, []) { a.event(i, e) }
+    for e in std.mem.replace(mut a.wins[i].window.events, []) { if !a.dragged(i, e) { a.event(i, e) } }
+    a.carry(i)
 }
 
 priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.Sys } {
@@ -229,7 +278,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .Active { on } => { a.wins[i].active = on; if on { a.last = a.wins[i].id; a.wins[i].front.touch(); a.desk.settings.refresh(); a.same_order() } else { a.wins[i].held = .None } },
         .Motion { x, y } => { folio.hand.motion(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y); a.wins[i].window.point(folio.hand.shape(a.wins[i].front, a.wins[i].hand)) },
         .Leave => folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand),
-        .Button { button, down, .. } => a.button(i, button, down),
+        .Button { button, down, x, y } => a.button(i, button, down, x, y),
         .Scroll { x, y, clicks_x, clicks_y, stop, at } => { let seen = a.wins[i].window.seen_at(); folio.hand.scroll(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, clicks_x, clicks_y, stop, at, seen) },
         .TouchDown { id, x, y, .. } => folio.hand.press(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y, id),
         .TouchMove { id, x, y, at } => folio.hand.touch_move(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, id, x, y, at),
@@ -255,23 +304,29 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
 /// What lies on top of a window takes what happens to it. Answers whether it did.
 priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { folio.sys.Sys } {
     if !a.wins[i].front.pop.is_open() { return false }
+    if a.wins[i].hand.rests() && (e is .TouchMove { .. } || e is .TouchUp { .. } || e is .TouchCancel) { return false }
     let whole = a.whole(i)
-    let (x, y) = a.wins[i].window.mouse
     match e {
         .Motion { x, y } => {
             folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand)
             a.wins[i].front.top_motion(mut a.kit, x, y, whole)
             a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
         },
-        .Button { button, down, .. } => {
+        .Button { button, down, x, y } => {
             if button != folio.wayland.LEFT && button != folio.wayland.RIGHT { return true }
             if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
             a.wins[i].front.top_release(x, y)
         },
-        .Scroll { y, clicks_y, at, .. } => { let seen = a.wins[i].window.seen_at(); a.wins[i].front.pop.wheel(y, clicks_y, at, seen) },
-        .TouchDown { id, x, y, .. } => {
+        .Scroll { y, clicks_y, stop, at, .. } => {
+            let seen = a.wins[i].window.seen_at()
+            if y != 0.0 || clicks_y != 0 { a.wins[i].front.pop.wheel(y, clicks_y, at, seen) }
+            if stop { a.wins[i].front.pop.let_go(at, seen) }
+        },
+        .TouchDown { id, x, y, at } => {
             if a.wins[i].finger >= 0 { return true }
             a.wins[i].touched = y
+            // It stops what moves, and speeds count from here.
+            if a.wins[i].front.pop.menu.is_none() { a.wins[i].front.pop.wheel(0.0, 0, at, 0.0) }
             if !a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) { return false }
             a.wins[i].finger = id
         },
@@ -282,7 +337,12 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             a.wins[i].touched = y
             a.wins[i].front.top_motion(mut a.kit, x, y, whole)
         },
-        .TouchUp { id, .. } => if id == a.wins[i].finger { a.wins[i].finger = -1; a.wins[i].front.top_release(a.wins[i].front.pop_x, a.wins[i].touched) },
+        .TouchUp { id, at } => if id == a.wins[i].finger {
+            a.wins[i].finger = -1
+            let seen = a.wins[i].window.seen_at()
+            a.wins[i].front.pop.let_go(at, seen)
+            a.wins[i].front.top_release(a.wins[i].front.pop_x, a.wins[i].touched)
+        },
         .TouchCancel => a.wins[i].finger = -1,
         .Key { code, stroke } => {
             a.top_key(i, stroke)
@@ -296,18 +356,18 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
     true
 }
 priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { folio.sys.Sys } {
+    if folio.keys.is_modifier(stroke.sym) { return }
     let whole = a.whole(i)
     a.wins[i].front.keyboard = true
     a.wins[i].front.pop.key(mut a.kit, mut a.desk, stroke, whole, a.wins[i].window.mouse)
 }
 
-priv fn App.button(mut a: App, i: u64, button: u32, down: bool) needs { folio.sys.Sys } {
-    let (x, y) = a.wins[i].window.mouse
+priv fn App.button(mut a: App, i: u64, button: u32, down: bool, x: f64, y: f64) needs { folio.sys.Sys } {
     match button {
         folio.wayland.LEFT => if down { folio.hand.press(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y) } else { folio.hand.release(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk) },
         folio.wayland.RIGHT => if down { folio.hand.menu(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y) },
-        folio.wayland.BACK => if down { let n = a.wins[i].front.active; a.wins[i].front.halves[n].pane.back(mut a.desk) },
-        folio.wayland.FORWARD => if down { let n = a.wins[i].front.active; a.wins[i].front.halves[n].pane.forward(mut a.desk) },
+        folio.wayland.BACK => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, true) },
+        folio.wayland.FORWARD => if down { folio.hand.thumb(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, false) },
         _ => {},
     }
 }
@@ -339,6 +399,7 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
             }
         }
         a.settle(mut j)
+        a.settle_dialogs()
         if a.desk.wants.is_empty() { break }
         let wants = std.mem.replace(mut a.desk.wants, [])
         for w in move wants { a.grant(mut j, move w) }
@@ -349,12 +410,11 @@ pub fn App.serve(mut a: App, mut j: folio.jobs.Jobs) needs { folio.sys.Sys, std.
 }
 priv fn collect(mut d: folio.desk.Desk, mut c: folio.pane.Column) { if c.folder.wanted.is_empty() { return }; let all = std.mem.replace(mut c.folder.wanted, []); for w in move all { d.wants.push(.Work(c.number, move w)) } }
 
-/// Folders come first in all panes or in none. Another Folio, such as a file chooser, may have
-/// changed that.
+/// A folder has one order in all panes, and folders come first in all or in none. Another Folio,
+/// such as a file chooser, may have changed that.
 pub fn App.same_order(mut a: App) needs { folio.sys.Sys } {
-    let on = a.desk.settings.folders_first()
     for i in 0..a.wins.len() { for h in 0..a.wins[i].front.halves.len() {
-        if a.wins[i].front.halves[h].pane.here.folder.folders_first != on { a.wins[i].front.halves[h].pane.resort(mut a.desk); a.wins[i].dirty = true }
+        if a.wins[i].front.halves[h].pane.resort(mut a.desk) { a.wins[i].front.touch(); a.wins[i].dirty = true }
     } }
 }
 /// Takes note of what a pane's folders say, and of where it went.
@@ -367,6 +427,7 @@ priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
             .Closed(said) => a.wins[i].front.halves[h].pane.say(said),
         }
     }
+    if h == a.wins[i].front.active && h != a.wins[i].half { a.entitle(i) }
     let path = a.wins[i].front.halves[h].pane.path()
     if path == a.wins[i].places[h] { return }
     a.wins[i].places[h] = path.clone()
@@ -374,10 +435,18 @@ priv fn App.follow(mut a: App, i: u64, h: u64) needs { folio.sys.Sys } {
     a.same_order()
     folio.hand.moved_on(mut a.wins[i].front, h)
     a.wins[i].front.touch()
-    if h == a.wins[i].front.active {
-        let title = a.desk.title(a.kit.words, path)
-        if title != a.wins[i].title { a.wins[i].title = title.clone(); a.wins[i].window.title(title) }
-    }
+    // A new folder was to be made in the one that was left.
+    let asks = if a.wins[i].front.pop.dialog is .Some(d) { d.subject is .NewFolder(_) && d.half == h.to_i64() } else { false }
+    if asks { a.wins[i].front.pop.close() }
+    if h == a.wins[i].front.active { a.entitle(i) }
+}
+/// A window is named after the folder in it, that of the half used last, or as the program asked that wants files.
+priv fn App.entitle(mut a: App, i: u64) {
+    let h = a.wins[i].front.active
+    a.wins[i].half = h
+    let asked = a.wins[i].front.ask.request.title
+    let title = if asked.is_empty() { a.desk.title(a.kit.words, a.wins[i].front.halves[h].pane.path()) } else { asked.clone() }
+    if title != a.wins[i].title { a.wins[i].title = title.clone(); a.wins[i].window.title(title) }
 }
 
 priv fn App.grant(mut a: App, mut j: folio.jobs.Jobs, move w: folio.desk.Want) needs { folio.sys.Sys, std.sys.Env, std.sys.Threads } {
@@ -386,7 +455,7 @@ priv fn App.grant(mut a: App, mut j: folio.jobs.Jobs, move w: folio.desk.Want) n
             .Ask(tag, ask) => { let ticket = j.ask(move ask); a.sent.push(Sent { ticket, column, tag }) },
             .Stop(tag) => for s in a.sent { if s.column == column && s.tag == tag { j.stop(s.ticket) } },
         },
-        .Window(path) => { let _ = a.open(path, "") },
+        .Window(path) => if a.service != .Chooser { let _ = a.open(path, "") },
         .Open(pane, path) => a.open_path(pane, path),
         .Do(pane, deed) => a.act(pane, move deed),
         // Only the window with the keyboard asks for these.
@@ -478,6 +547,7 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
     if a.fresh != 0 {
         if now >= a.fresh { a.fresh = 0; a.kit.fresh += 1; for i in 0..a.wins.len() { a.wins[i].dirty = true } } else { due = folio.front.soon(due, a.fresh) }
     }
+    due = folio.front.soon(due, a.tend_drag())
     for i in 0..a.wins.len() {
         if a.wins[i].held is .Some(h) {
             let at = h.at
@@ -501,6 +571,9 @@ pub fn App.tend(mut a: App) -> i64 needs { folio.sys.Sys, std.sys.Env } {
             due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.inside, now))
             for t in 0..a.wins[i].front.halves[h].pane.trail.len() { due = folio.front.soon(due, tend_column(mut a.wins[i].front.halves[h].pane.trail[t], now)) }
         }
+        let (tip, changed) = folio.tips.tend(mut a.wins[i].front, a.kit.words, now)
+        if changed { a.wins[i].dirty = true }
+        due = folio.front.soon(due, tip)
         let own = a.wins[i].due(now)
         if own != 0 && own <= now { a.wins[i].dirty = true; own = now + 16 }
         due = folio.front.soon(due, own)
@@ -575,6 +648,8 @@ pub fn App.sweep(mut a: App) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
         if !a.wins[i].window.error.is_empty() { let _ = folio.sys.write_all(2, "folio: the compositor refused: ${a.wins[i].window.error}\n") }
         if a.wins.len() > 1 { if a.wins[i].window.keep_clipboard() is .Some(p) { a.legacy = .Some(p) } }
         a.wins[i].window.close(mut a.gpu)
+        // One that was closed without an answer takes its request back.
+        a.portal.cancel(mut a.bus, a.wins[i].front.ask.number, a.desk.now)
         for h in 0..a.wins[i].front.halves.len() { a.leave(a.wins[i].front.halves[h].pane.id); a.wins[i].front.halves[h].pane.close(mut a.desk) }
         let _ = a.wins.try_remove(i)
     }

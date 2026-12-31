@@ -54,11 +54,12 @@ pub fn Scroll.drag(mut s: Scroll, by: f64, at: u32) {
 pub fn Scroll.let_go(mut s: Scroll, at: u32, now: f64) {
     if s.moving != .Held { return }
     s.moving = .Still
+    while !s.samples.is_empty() && since(at, s.samples[0].at) > WINDOW { let _ = s.samples.try_remove(0) }
     let n = s.samples.len()
-    if n > 0 && since(at, s.samples[n - 1].at) <= WINDOW {
-        let sum = 0.0
-        for k in s.samples { sum += k.by }
-        // The first one says how far it came until then, not how fast.
+    if n > 0 {
+        // How far the first one came says nothing about how fast, unless there is no other.
+        let sum = if n == 1 { s.samples[0].by } else { 0.0 }
+        for i in 1..n { sum += s.samples[i].by }
         let span = std.num.max(since(at, s.samples[0].at), 16).to_f64() / 1000.0
         s.speed = std.num.clamp(sum / span, 0.0 - FASTEST, FASTEST)
         if s.speed.abs() >= LEAST && (s.speed > 0.0 && s.at < s.most || s.speed < 0.0 && s.at > 0.0) {
@@ -126,15 +127,38 @@ test "a flick goes on as fast as the fingers were" {
     for i in 0..10u32 { s.drag(10.0, 1000 + i * 10) }
     assert s.at == 100.0
     s.let_go(1095, 5000.0)
-    assert s.is_moving() && s.speed > 900.0 && s.speed < 1200.0
+    assert s.is_moving() && s.speed > 930.0 && s.speed <= 1000.0
     assert s.tick(5100.0) && s.at > 180.0 && s.at < 215.0
     let _ = s.tick(9000.0)
-    assert !s.is_moving() && s.at > 350.0 && s.at < 500.0
+    assert !s.is_moving() && s.at > 340.0 && s.at < 360.0
     // Fingers that rested before they let go throw nothing.
     s.drag(10.0, 2000)
     s.let_go(2200, 6000.0)
     assert !s.is_moving()
 }
+test "speeds come from the last moments, across the end of the device's clock too" {
+    let s = Scroll.new()
+    s.fit(100000.0, 500.0)
+    // Slow at first, then 2000 pixels a second; the clock starts over on the way.
+    let at: u32 = 0xffff_ff00
+    for i in 0..40u32 {
+        s.drag(if i < 20 { 1.0 } else { 20.0 }, at)
+        at = later(at, 10)
+    }
+    s.let_go(at, 0.0)
+    assert s.speed > 1700.0 && s.speed <= 2000.0
+    // One event alone has to do; and what goes nowhere is no throw.
+    s.stop()
+    s.drag(16.0, 5)
+    s.let_go(6, 0.0)
+    assert s.is_moving() && s.speed == 1000.0
+    s.jump(0.0)
+    for i in 0..5u32 { s.drag(0.0 - 20.0, i * 10) }
+    s.let_go(45, 0.0)
+    assert !s.is_moving()
+}
+@overflow(wrap)
+priv fn later(at: u32, by: u32) -> u32 { at + by }
 test "a wheel glides, and notches add up" {
     let s = Scroll.new()
     s.fit(1000.0, 500.0)

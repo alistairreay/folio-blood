@@ -73,15 +73,20 @@ pub struct Tm { pub sec: i32 = 0, pub min: i32 = 0, pub hour: i32 = 0, pub mday:
 @repr(C)
 pub struct Opaque { words: [u64; 64] = [0; 64] }
 
+/// 64 bits for C, which 32-bit processors pass in two registers; the compiler wants that said.
+@derive(Copy)
+@repr(transparent)
+struct Wide { bits: i64 }
+
 pub shareable extern service Sys {
-    priv fn openat_c(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat"
+    priv fn openat_c(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat64"
     fn close(fd: i32) -> i32 = "close"
     priv fn read_c(fd: i32, mut buf: [u8]) -> std.ffi.CSsize fails { std.os.Errno } = "read"
     priv fn write_c(fd: i32, buf: [u8]) -> std.ffi.CSsize fails { std.os.Errno } = "write"
-    priv fn pread_c(fd: i32, @ptr mut buf: [u8], n: std.ffi.CSize, at: i64) -> std.ffi.CSsize fails { std.os.Errno } = "pread64"
+    priv fn pread_c(fd: i32, @ptr mut buf: [u8], n: std.ffi.CSize, at: Wide) -> std.ffi.CSsize fails { std.os.Errno } = "pread64"
     priv fn send_c(fd: i32, buf: [u8], flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "send"
     priv fn send_words_c(fd: i32, @ptr words: [u32], bytes: std.ffi.CSize, flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "send"
-    priv fn pwrite_c(fd: i32, @ptr words: [u32], bytes: std.ffi.CSize, at: std.ffi.COff) -> std.ffi.CSsize fails { std.os.Errno } = "pwrite"
+    priv fn pwrite_c(fd: i32, @ptr words: [u32], bytes: std.ffi.CSize, at: Wide) -> std.ffi.CSsize fails { std.os.Errno } = "pwrite64"
     priv fn poll_c(mut fds: [PollFd], timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
     priv fn mmap_c(hint: std.ffi.CSize, bytes: std.ffi.CSize, prot: i32, flags: i32, fd: i32, off: std.ffi.CSize) -> std.ffi.CSize = "mmap"
     priv fn munmap_c(addr: std.ffi.CSize, bytes: std.ffi.CSize) -> i32 = "munmap"
@@ -92,7 +97,7 @@ pub shareable extern service Sys {
     priv fn move_c(dst: std.ffi.CSize, src: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSize = "memmove"
     priv fn strnlen_c(p: std.ffi.CSize, max: std.ffi.CSize) -> std.ffi.CSize = "strnlen"
     priv fn memfd_create_c(@ptr name: [u8], flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
-    priv fn ftruncate_c(fd: i32, len: std.ffi.COff) -> i32 fails { std.os.Errno } = "ftruncate"
+    priv fn ftruncate_c(fd: i32, len: Wide) -> i32 fails { std.os.Errno } = "ftruncate64"
     priv fn sendmsg_c(fd: i32, msg: std.ffi.CSize, flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "sendmsg"
     priv fn recvmsg_c(fd: i32, msg: std.ffi.CSize, flags: i32) -> std.ffi.CSsize fails { std.os.Errno } = "recvmsg"
     priv fn socket_c(domain: i32, ty: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
@@ -133,7 +138,8 @@ pub shareable extern service Sys {
     priv fn setxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], n: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
     priv fn getenv_c(@ptr name: [u8]) -> std.ffi.CSize = "getenv"
     priv fn linkat_c(from: i32, @ptr a: [u8], to: i32, @ptr b: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
-    priv fn lseek_c(fd: i32, at: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek64"
+    priv fn lseek_c(fd: i32, at: std.ffi.CLong, whence: i32) -> std.ffi.CLong fails { std.os.Errno } = "lseek"
+    priv fn llseek_c(number: std.ffi.CLong, ...fd: std.ffi.CLong, high: std.ffi.CLong, low: std.ffi.CLong, @ptr mut to: [u8], whence: std.ffi.CLong) -> std.ffi.CLong fails { std.os.Errno } = "syscall"
     priv fn strerror_c(code: i32) -> std.ffi.CSize = "strerror"
     priv fn realpath_c(@ptr path: [u8], out: std.ffi.CSize) -> std.ffi.CSize = "realpath"
     priv fn free_c(at: std.ffi.CSize) = "free"
@@ -154,6 +160,7 @@ pub shareable extern service Sys {
     priv fn getpwuid_c(uid: u32) -> std.ffi.CSize = "getpwuid"
     priv fn gethostname_c(@ptr mut out: [u8], n: std.ffi.CSize) -> i32 = "gethostname"
     fn umask(mode: u32) -> u32 = "umask"
+    priv fn setenv_c(@ptr name: [u8], @ptr value: [u8], over: i32) -> i32 = "setenv"
     /// Ends the program at once, whatever its threads are doing.
     fn exit(code: i32) = "_exit"
     // HarfBuzz and FreeType.
@@ -165,10 +172,13 @@ pub shareable extern service Sys {
     @indirect priv fn open_c(fp: u64, @ptr path: [u8]) -> std.ffi.CSize
     @indirect priv fn new_library_c(fp: u64, @ptr mut out: [u64]) -> i32
     @indirect priv fn new_face_c(fp: u64, lib: std.ffi.CSize, @ptr path: [u8], index: std.ffi.CLong, @ptr mut out: [u64]) -> i32
+    @indirect priv fn time_from_c(fp: u64, which: i32, @ptr mut out: [u8]) -> i32
+    @indirect priv fn local_time_c(fp: u64, at: std.ffi.CSize, mut out: Tm) -> std.ffi.CSize
+    @indirect priv fn set_times_c(fp: u64, dir: i32, @ptr path: [u8], @ptr times: [u8], flags: i32) -> i32 fails { std.os.Errno }
     @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize, f: std.ffi.CSize, g: std.ffi.CSize, h: std.ffi.CSize) -> std.ffi.CSize
     priv fn read_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "read"
     priv fn write_page_c(fd: i32, at: std.ffi.CSize, n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "write"
-    priv fn fadvise_c(fd: i32, from: i64, n: i64, advice: i32) -> i32 = "posix_fadvise64"
+    priv fn fadvise_c(fd: i32, from: Wide, n: Wide, advice: i32) -> i32 = "posix_fadvise64"
     priv fn chdir_c(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
 }
 
@@ -182,13 +192,13 @@ pub fn Sys.openat(dir: i32, path: str, flags: i32, mode: u32 = 0o666) -> i32 nee
     Sys.openat_c(dir, "$path\0", flags | O_CLOEXEC, mode) catch { std.os.Errno { code } => 0 - code }
 }
 pub fn Sys.read(fd: i32, mut buf: [u8]) -> i64 needs { Sys } { Sys.read_c(fd, mut buf).to_i64() catch { std.os.Errno { code } => bad(code) } }
-pub fn Sys.pread(fd: i32, mut buf: [u8], at: i64) -> i64 needs { Sys } { Sys.pread_c(fd, mut buf, size(buf.len()), at).to_i64() catch { std.os.Errno { code } => bad(code) } }
+pub fn Sys.pread(fd: i32, mut buf: [u8], at: i64) -> i64 needs { Sys } { Sys.pread_c(fd, mut buf, size(buf.len()), Wide { bits: at }).to_i64() catch { std.os.Errno { code } => bad(code) } }
 pub fn Sys.write(fd: i32, buf: [u8]) -> i64 needs { Sys } { Sys.write_c(fd, buf).to_i64() catch { std.os.Errno { code } => bad(code) } }
 pub fn Sys.send(fd: i32, buf: [u8]) -> i64 needs { Sys } { Sys.send_c(fd, buf, MSG_NOSIGNAL).to_i64() catch { std.os.Errno { code } => bad(code) } }
 pub fn Sys.sendmsg(fd: i32, msg: u64) -> i64 needs { Sys } { Sys.sendmsg_c(fd, size(msg), MSG_NOSIGNAL).to_i64() catch { std.os.Errno { code } => bad(code) } }
 /// Descriptors that come along are closed in children.
 pub fn Sys.recvmsg(fd: i32, msg: u64) -> i64 needs { Sys } { Sys.recvmsg_c(fd, size(msg), 0x4000_0000).to_i64() catch { std.os.Errno { code } => bad(code) } }
-pub fn Sys.pwrite(fd: i32, words: [u32], at: u64) needs { Sys } { let _ = Sys.pwrite_c(fd, words, size(words.len() * 4), std.ffi.COff.from_i64(at.to_i64())).to_i64() catch { std.os.Errno { .. } => 0i64 } }
+pub fn Sys.pwrite(fd: i32, words: [u32], at: u64) needs { Sys } { let _ = Sys.pwrite_c(fd, words, size(words.len() * 4), Wide { bits: at.to_i64() }).to_i64() catch { std.os.Errno { .. } => 0i64 } }
 pub fn Sys.poll(mut fds: [PollFd], ms: i32) -> i64 needs { Sys } { Sys.poll_c(mut fds, ms).to_i64() catch { std.os.Errno { code } => bad(code) } }
 pub fn Sys.copy_to(dst: u64, src: [u8]) needs { Sys } { if src.len() > 0 { let _ = Sys.copy_to_c(size(dst), src, size(src.len())) } }
 pub fn Sys.copy_words(dst: u64, src: [u32]) needs { Sys } { if src.len() > 0 { let _ = Sys.copy_words_c(size(dst), src, size(src.len() * 4)) } }
@@ -460,14 +470,20 @@ pub fn chown(path: str, uid: u32, gid: u32) -> i64 needs { Sys } { Sys.fchownat_
 pub fn access(path: str, mode: i32) -> bool needs { Sys } { (Sys.faccessat_c(AT_FDCWD, "$path\0", mode, 0x200) catch { std.os.Errno { .. } => -1i32 }) == 0 }
 pub fn fsync(fd: i32) -> i64 needs { Sys } { Sys.fsync_c(fd).to_i64() catch { std.os.Errno { code } => bad(code) } }
 
+/// 32-bit programs get times from C that end in 2038, unless they ask for these functions by name.
+/// Theirs look as they do on 64 bits. Answers 0 where there is no need, or no such function.
+priv fn lasting(name: str) -> u64 needs { Sys } { if narrow() { Sys.function(0, name) } else { 0 } }
+
 /// Sets when a file, or a link itself, was read and changed.
 pub fn set_times(path: str, accessed: i64, modified: i64) -> i64 needs { Sys } {
     let b = std.bytes.Bytes.new()
+    let f = lasting("__utimensat64")
     for t in [accessed, modified] {
         let secs = t.div_floor(1_000_000_000)
         let rest = t.rem_floor(1_000_000_000).to_u64()
-        if narrow() { b.push_u32_le(low(secs.cast_unsigned())); b.push_u32_le(low(rest)) } else { b.push_u64_le(secs.cast_unsigned()); b.push_u64_le(rest) }
+        if narrow() && f == 0 { b.push_u32_le(low(secs.cast_unsigned())); b.push_u32_le(low(rest)) } else { b.push_u64_le(secs.cast_unsigned()); b.push_u64_le(rest) }
     }
+    if f != 0 { return Sys.set_times_c(f, AT_FDCWD, "$path\0", b.view_of(), AT_SYMLINK_NOFOLLOW).to_i64() catch { std.os.Errno { code } => bad(code) } }
     Sys.utimensat_c(AT_FDCWD, "$path\0", b.view_of(), AT_SYMLINK_NOFOLLOW).to_i64() catch { std.os.Errno { code } => bad(code) }
 }
 
@@ -532,12 +548,12 @@ pub fn set_direct(fd: i32, on: bool) -> bool needs { Sys } {
     (Sys.fcntl_c(fd, 4, if on { flags | bit } else { flags & ~bit }) catch { std.os.Errno { .. } => -1i32 }) == 0
 }
 /// How a file is going to be read: 2 is from front to back, 4 lets go of what was read.
-pub fn advise(fd: i32, from: i64, n: i64, advice: i32) needs { Sys } { let _ = Sys.fadvise_c(fd, from, n, advice) }
+pub fn advise(fd: i32, from: i64, n: i64, advice: i32) needs { Sys } { let _ = Sys.fadvise_c(fd, Wide { bits: from }, Wide { bits: n }, advice) }
 /// The directory this program is in, which keeps its drive busy.
 pub fn here() -> str needs { Sys } { read_link("/proc/self/cwd") }
 pub fn go(path: str) needs { Sys } { let _ = Sys.chdir_c("$path\0") catch { std.os.Errno { .. } => 0i32 } }
 
-/// A variable of the environment that isn't empty. For threads too: nothing here changes any.
+/// A variable of the environment that isn't empty. For threads too: none changes once they run.
 pub fn env(name: str) -> Option<str> needs { Sys } {
     let at = Sys.getenv_c("$name\0").to_u64()
     if at == 0 { return .None }
@@ -548,9 +564,18 @@ pub fn env(name: str) -> Option<str> needs { Sys } {
 pub fn link(from: str, to: str) -> i64 needs { Sys } { Sys.linkat_c(AT_FDCWD, "$from\0", AT_FDCWD, "$to\0", 0).to_i64() catch { std.os.Errno { code } => bad(code) } }
 /// Moves to a place in an open file: 0 counts from its start and 2 from its end, 3 finds the next
 /// data and 4 the next hole. Answers where that is.
-pub fn seek(fd: i32, at: i64, how: i32) -> i64 needs { Sys } { Sys.lseek_c(fd, at, how) catch { std.os.Errno { code } => bad(code) } }
+pub fn seek(fd: i32, at: i64, how: i32) -> i64 needs { Sys } {
+    if !narrow() { return Sys.lseek_c(fd, std.ffi.CLong.from_i64(at), how).to_i64() catch { std.os.Errno { code } => bad(code) } }
+    // C's own function answers in two registers, which can't be said here. The system call writes to memory.
+    let to: [u8; 8] = [0; 8]
+    let _ = Sys.llseek_c(std.ffi.CLong.from_i64(LLSEEK), std.ffi.CLong.from_i64(fd.to_i64()), std.ffi.CLong.from_i64(at >> 32), std.ffi.CLong.from_i64(signed(low(at.cast_unsigned())).to_i64()), mut to, std.ffi.CLong.from_i64(how.to_i64())) catch { std.os.Errno { code } => return bad(code) }
+    u64_at(to, 0).cast_signed()
+}
+/// `_llseek` on 32-bit ARM.
+priv const LLSEEK: i64 = 140
+
 /// Cuts an open file to a size, or lets it end in a hole.
-pub fn resize(fd: i32, bytes: i64) -> i64 needs { Sys } { Sys.ftruncate_c(fd, std.ffi.COff.from_i64(bytes)).to_i64() catch { std.os.Errno { code } => bad(code) } }
+pub fn resize(fd: i32, bytes: i64) -> i64 needs { Sys } { Sys.ftruncate_c(fd, Wide { bits: bytes }).to_i64() catch { std.os.Errno { code } => bad(code) } }
 /// What the C library calls an errno, which may be negative.
 pub fn reason(code: i64) -> str needs { Sys } { text_at(Sys.strerror_c((if code < 0 { 0 - code } else { code }).to_i32()).to_u64()) }
 
@@ -571,9 +596,12 @@ priv fn map(bytes: u64, access: i32, how: i32, fd: i32) -> u64 needs { Sys } {
 /// Shared memory of that many bytes, or a negative number.
 pub fn shared(bytes: u64) -> i32 needs { Sys } {
     let fd = Sys.memfd_create_c("folio\0", 1) catch { std.os.Errno { .. } => return -1 }
-    let _ = Sys.ftruncate_c(fd, std.ffi.COff.from_i64(bytes.to_i64())) catch { std.os.Errno { .. } => { let _ = Sys.close(fd); return -1 } }
+    let _ = Sys.ftruncate_c(fd, Wide { bits: bytes.to_i64() }) catch { std.os.Errno { .. } => { let _ = Sys.close(fd); return -1 } }
     fd
 }
+
+/// Says something to libraries, and to programs started later. Only before there are threads.
+pub fn set_env(name: str, value: str) needs { Sys } { let _ = Sys.setenv_c("$name\0", "$value\0", 1) }
 
 /// The C string at `at`.
 pub fn text_at(at: u64) -> str needs { Sys } {
@@ -699,16 +727,26 @@ pub fn now_ms() -> i64 { (std.perf.now_ns() / 1_000_000).to_i64() }
 /// Nanoseconds since 1970.
 pub fn clock() -> i64 needs { Sys } {
     let b: [u8; 16] = [0; 16]
-    let _ = Sys.time_c(0, mut b)
-    if narrow() { u32_at(b, 0).to_i64() * 1_000_000_000 + u32_at(b, 4).to_i64() } else { u64_at(b, 0).to_i64() * 1_000_000_000 + u64_at(b, 8).to_i64() }
+    let f = lasting("__clock_gettime64")
+    let _ = if f == 0 { Sys.time_c(0, mut b) } else { Sys.time_from_c(f, 0, mut b) }
+    if narrow() && f == 0 { u32_at(b, 0).to_i64() * 1_000_000_000 + u32_at(b, 4).to_i64() } else { u64_at(b, 0).to_i64() * 1_000_000_000 + u32_at(b, 8).to_i64() }
+}
+/// Microseconds that the processor worked for this thread, or for the whole program.
+pub fn spent(all: bool) -> u64 needs { Sys } {
+    let b: [u8; 16] = [0; 16]
+    let _ = Sys.time_c(if all { 2 } else { 3 }, mut b)
+    native_at(b, 0) * 1_000_000 + native_at(b, WORD) / 1000
 }
 /// A moment in the user's time zone; `at` is in seconds since 1970.
 pub fn local_time(at: i64) -> Tm needs { Sys } {
     let out = Tm {}
     let page = pages(4096)
     if page == 0 { return out }
-    Sys.copy_to(page, native([at.cast_unsigned()]).view_of())
-    let _ = Sys.localtime_c(size(page), mut out)
+    let f = lasting("__localtime64_r")
+    let word = std.bytes.Bytes.new()
+    word.push_u64_le(at.cast_unsigned())
+    Sys.copy_to(page, word.view_of())
+    let _ = if f == 0 { Sys.localtime_c(size(page), mut out) } else { Sys.local_time_c(f, size(page), mut out) }
     Sys.munmap(page, 4096)
     out
 }
