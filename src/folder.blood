@@ -80,7 +80,10 @@ pub fn Cache.get(c: Cache, key: str) -> Option<folio.listing.Listing> {
 pub fn Cache.put(mut c: Cache, key: str, l: folio.listing.Listing) {
     c.drop(key)
     if l.names.len() > KEPT_BYTES / 2 { return }
-    c.kept.push((key.clone(), l.clone()))
+    let kept = l.clone()
+    // What was selected belongs to the view, not to the list.
+    for i in 0..kept.rows.len() { kept.rows[i].selected = false }
+    c.kept.push((key.clone(), move kept))
     let bytes: u64 = 0
     for (_, l) in c.kept { bytes += l.names.len() }
     while c.kept.len() > KEPT || bytes > KEPT_BYTES { if c.kept.try_remove(0) is .Some((_, l)) { bytes -= l.names.len() } }
@@ -341,11 +344,13 @@ priv fn Folder.remember(f: Folder, mut cache: Cache) {
     if f.query.is_empty() && f.path != RECENT && !f.path.is_empty() { cache.put(f.key(), f.parts[0].listing) }
 }
 
-/// Puts a newer list in a part's place. What was selected and counted stays with its path.
+/// Puts a newer list in a part's place. What was selected and counted stays with its path, so a
+/// list of another folder takes over nothing.
 priv fn Folder.replace(mut f: Folder, part: u64, move l: folio.listing.Listing) {
     let here = f.current()
     let start = f.anchor_path()
     let old = std.mem.replace(mut f.parts[part].listing, move l)
+    if old.folder != f.parts[part].listing.folder { f.arrange_at(here, start); return }
     // Both are in the same order as a rule, so a name is found close to where the last one was.
     let next: u64 = 0
     for r in old.rows {
@@ -682,6 +687,14 @@ test "a folder keeps its place while files come and go" {
         assert f.count() == 1 && f.name(0) == "d/e/y" && f.path_of(0) == "$at/d/e/y"
         f.set_query("", 3100, mut cache)
         assert f.count() == 4
+
+        // Another look at the folder doesn't begin with what was selected in the first.
+        f.select(0, false)
+        f.count_folders(true)
+        settle(mut f, 3200, mut cache)
+        let g = Folder.new()
+        g.go(at, .Name, false, 3300, mut cache)
+        assert f.selected == 1 && g.count() == 4 && g.selected == 0
 
         for n in ["a", "b", "c", "d/x", "d/e/y"] { let _ = folio.sys.unlink("$at/$n") }
         for d in ["d/e", "d", ""] { let _ = folio.sys.rmdir("$at/$d") }

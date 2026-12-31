@@ -598,9 +598,9 @@ priv fn Front.draw_note(mut f: Front, mut k: folio.kit.Kit, d: folio.desk.Desk, 
             else { let _ = k.ink.paragraph(mut f.scene.layers[n], own.x, own.y, own.w, s, st) }
         } else {
             let line = k.ink.line_height(st.size)
-            let y = b.y + ((b.h - k.ink.paragraph_height(b.w, s, st, true)) / 2.0).floor()
+            let y = b.y + ((b.h - k.ink.paragraph_height(b.w, s, st)) / 2.0).floor()
             if k.ink.width(s, st) <= b.w { let _ = k.ink.label(mut f.scene.layers[n], folio.scene.box(b.x, y, b.w, line), s, st, .Center) }
-            else { let _ = k.ink.paragraph(mut f.scene.layers[n], b.x, y, b.w, s, st, true) }
+            else { let _ = k.ink.paragraph(mut f.scene.layers[n], b.x, y, b.w, s, st) }
         }
     }
     f.scene.layers[n].end()
