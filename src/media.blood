@@ -1,0 +1,771 @@
+/// Films and sound, through FFmpeg and ALSA. Both are opened when something plays; FFmpeg's own
+/// threads decode, and one thread of the window's reads, times and hands the pictures over.
+namespace folio.media
+
+// ---- what the window and the thread that plays tell each other
+
+/// How it goes.
+pub struct Now {
+    /// In milliseconds. The duration is 0 while it isn't known; without one there is no seeking.
+    pub position: i64 = 0,
+    pub duration: i64 = 0,
+    pub playing: bool = true,
+    /// Played to its end; playing on begins anew.
+    pub ended: bool = false,
+    /// The shape its pictures are shown in, which can be another than theirs. 0 without pictures.
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+    pub title: str = "",
+    pub artist: str = "",
+    /// Why it doesn't play.
+    pub problem: folio.words.Said = folio.words.nothing(),
+}
+
+struct Told {
+    now: Now = Now {},
+    stop: bool = false,
+    /// Where to go on, in milliseconds, or -1.
+    seek: i64 = -1,
+    volume: i64 = 100,
+    /// The room the pictures have.
+    w: i32 = 0,
+    h: i32 = 0,
+    picture: folio.thumbs.Image = folio.thumbs.Image {},
+    fresh: bool = false,
+}
+
+/// One end of a player: the window has one, the thread that plays another.
+pub linear struct Player { priv told: std.sync.Shared<std.sync.Mutex<Told>>, priv wake: i32, priv bell: i32 }
+
+/// `bell` rings when there is a picture, or something else to show, that wasn't there before.
+/// Pictures come no larger than `w` by `h` pixels.
+pub fn Player.new(bell: i32, w: i32, h: i32) -> Player needs { folio.sys.Sys } {
+    Player { told: std.sync.Shared.new_mutex(Told { w, h }), wake: folio.sys.bell(), bell }
+}
+pub fn Player.share(p: Player) -> Player needs { folio.sys.Sys } { Player { told: p.told.share(), wake: folio.sys.duplicate(p.wake), bell: p.bell } }
+pub fn Player.release(move p: Player) needs { folio.sys.Sys } {
+    let Player { told, wake, .. } = move p
+    let _ = folio.sys.Sys.close(wake)
+    std.sync.Shared.release_mutex(move told)
+}
+pub fn Player.now(p: Player) -> Now { std.sync.Shared.with_mutex(p.told, { mut t => t.now.clone() }) }
+/// Puts the newest picture into `into`, whose memory is used for one to come. False when there is
+/// none since the last time.
+pub fn Player.take(p: Player, mut into: folio.thumbs.Image) -> bool {
+    std.sync.Shared.with_mutex(p.told, { mut t =>
+        let fresh = t.fresh
+        if fresh { std.mem.swap(mut t.picture, mut into); t.fresh = false }
+        fresh
+    })
+}
+pub fn Player.stop(p: Player) needs { folio.sys.Sys } { std.sync.Shared.with_mutex(p.told, { mut t => t.stop = true }); folio.sys.ring(p.wake) }
+/// Pauses, or goes on: from the beginning when it had ended.
+pub fn Player.toggle(p: Player) needs { folio.sys.Sys } {
+    std.sync.Shared.with_mutex(p.told, { mut t =>
+        if t.now.ended { t.seek = 0 }
+        t.now.playing = !t.now.playing
+    })
+    folio.sys.ring(p.wake)
+}
+/// Goes to a place in milliseconds.
+pub fn Player.seek(p: Player, to: i64) needs { folio.sys.Sys } {
+    std.sync.Shared.with_mutex(p.told, { mut t => if t.now.duration > 0 { t.seek = std.num.clamp(to, 0, t.now.duration); t.now.position = t.seek } })
+    folio.sys.ring(p.wake)
+}
+/// From 0 to 100.
+pub fn Player.set_volume(p: Player, to: i64) needs { folio.sys.Sys } { std.sync.Shared.with_mutex(p.told, { mut t => t.volume = std.num.clamp(to, 0, 100) }); folio.sys.ring(p.wake) }
+pub fn Player.fit(p: Player, w: i32, h: i32) { std.sync.Shared.with_mutex(p.told, { mut t => t.w = w; t.h = h }) }
+
+/// Hands a picture over and takes an old one back; `w` and `h` are the shape it is shown in. For
+/// what plays.
+pub fn Player.show(p: Player, mut picture: folio.thumbs.Image, w: i32, h: i32) needs { folio.sys.Sys } {
+    std.sync.Shared.with_mutex(p.told, { mut t =>
+        std.mem.swap(mut t.picture, mut picture)
+        t.fresh = true
+        t.now.w = w
+        t.now.h = h
+    })
+    folio.sys.ring(p.bell)
+}
+/// Waits for so many milliseconds, or until the window wants something. Answers whether to go on.
+pub fn Player.rest(p: Player, ms: i64) -> bool needs { folio.sys.Sys } {
+    if ms > 0 { let _ = folio.sys.wait(p.wake, ms) }
+    folio.sys.quiet(p.wake)
+    std.sync.Shared.with_mutex(p.told, { mut t => !t.stop })
+}
+/// Tells the window that it can't be played, and why.
+pub fn Player.fail(p: Player, why: str) needs { folio.sys.Sys } {
+    std.sync.Shared.with_mutex(p.told, { mut t => t.now.playing = false; t.now.problem = folio.words.said("Couldn't play this file: %1", [why.clone()]) })
+    folio.sys.ring(p.bell)
+}
+
+// ---- FFmpeg
+
+/// Where FFmpeg's structures have what no function tells, by its major version. Within one this
+/// doesn't change; versions that aren't here are refused.
+priv struct Layout {
+    streams: u64, start: u64, tags: u64,
+    codec: u64, base: u64, disposition: u64, stream_tags: u64, aspect: u64,
+    size: u64, stream: u64,
+    strides: u64, planes: u64, width: u64, time: u64, range: u64, space: u64,
+}
+priv fn layout(major: u64) -> Option<Layout> {
+    let wide = !folio.sys.narrow()
+    let (start, tags, time, range, space) = match major {
+        60 => if wide { (64u64, 176u64, 344u64, 320u64, 332u64) } else { (40u64, 140u64, 256u64, 236u64, 248u64) },
+        61 => if wide { (96u64, 192u64, 320u64, 296u64, 308u64) } else { (56u64, 144u64, 232u64, 208u64, 220u64) },
+        62 | 63 => if wide { (96u64, 192u64, 304u64, 280u64, 292u64) } else { (56u64, 144u64, 208u64, 188u64, 200u64) },
+        _ => return .None,
+    }
+    .Some(if wide { Layout { streams: 48, start, tags, codec: 16, base: 32, disposition: 64, stream_tags: 80, aspect: 72, size: 32, stream: 36, strides: 64, planes: 96, width: 104, time, range, space } }
+    else { Layout { streams: 28, start, tags, codec: 12, base: 20, disposition: 56, stream_tags: 72, aspect: 64, size: 28, stream: 32, strides: 32, planes: 64, width: 68, time, range, space } })
+}
+
+priv const AGAIN: i32 = -11
+/// What FFmpeg calls a time that isn't known.
+priv const NO_TIME: i64 = -9223372036854775808
+/// Packets that wait take up to this many bytes.
+priv const HELD: i64 = 67108864
+
+/// One of the film's streams, and what decodes it.
+priv struct Stream {
+    index: i32 = -1,
+    decoder: u64 = 0,
+    /// What was decoded last.
+    frame: u64 = 0,
+    /// Microseconds to a unit of its times.
+    tick: f64 = 0.0,
+    /// Read, and not yet decoded.
+    packets: Vec<u64> = [],
+    ended: bool = false,
+}
+
+priv struct Reel {
+    format: u64,
+    codec: u64,
+    util: u64,
+    scale: u64,
+    resample: u64,
+    at: Layout,
+    input: u64 = 0,
+    film: Stream = Stream {},
+    sound: Stream = Stream {},
+    /// Memory to hand pointers and small numbers over in: `ROOM` bytes.
+    room: u64 = 0,
+    held: i64 = 0,
+    /// Everything was read.
+    empty: bool = false,
+    /// When the first picture or sound is, in microseconds.
+    start: i64 = 0,
+    /// The shape its pictures are shown in.
+    w: i32 = 0,
+    h: i32 = 0,
+    /// How wide a pixel is to its height.
+    aspect: f64 = 1.0,
+    scaler: u64 = 0,
+    /// What the scaler was made for.
+    shape: [i32; 7] = [0; 7],
+    canvas: u64 = 0,
+    canvas_size: u64 = 0,
+    mixer: u64 = 0,
+    /// What the mixer was made for.
+    voice: str = "",
+}
+priv const ROOM: u64 = 4096
+
+priv fn libraries() -> Option<Reel> needs { folio.sys.Sys } {
+    for (major, util, scale, resample) in [(63u64, 61u64, 10u64, 7u64), (62u64, 60u64, 9u64, 6u64), (61u64, 59u64, 8u64, 5u64), (60u64, 58u64, 7u64, 4u64)] {
+        let open: Vec<u64> = [folio.sys.Sys.library("libavformat.so.$major"), folio.sys.Sys.library("libavcodec.so.$major"), folio.sys.Sys.library("libavutil.so.$util"), folio.sys.Sys.library("libswscale.so.$scale"), folio.sys.Sys.library("libswresample.so.$resample")]
+        if open.contains(0) { continue }
+        let .Some(at) = layout(major) else { continue }
+        return .Some(Reel { format: open[0], codec: open[1], util: open[2], scale: open[3], resample: open[4], at })
+    }
+    .None
+}
+/// Calls one of the libraries' functions.
+priv fn c(lib: u64, name: str, a: u64 = 0, b: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0, h: u64 = 0, i: u64 = 0) -> u64 needs { folio.sys.Sys } {
+    folio.sys.Sys.call(folio.sys.Sys.function(lib, name), a, b, d, e, f, g, h, i)
+}
+priv fn int(v: u64) -> i32 { folio.sys.signed(folio.sys.low(v)) }
+priv fn long_at(at: u64) -> i64 needs { folio.sys.Sys } {
+    let b: [u8; 8] = [0; 8]
+    folio.sys.Sys.copy_from(mut b, at)
+    std.bytes.load_u64_le(b, 0).cast_signed()
+}
+
+/// Puts words where C can read them, `at` bytes into the room.
+priv fn Reel.lay(r: Reel, at: u64, words: [u64]) -> u64 needs { folio.sys.Sys } { folio.sys.Sys.copy_to(r.room + at, folio.sys.native(words).view_of()); r.room + at }
+priv fn Reel.text(r: Reel, at: u64, s: str) -> u64 needs { folio.sys.Sys } { folio.sys.Sys.copy_to(r.room + at, "$s\0"); r.room + at }
+
+/// Sets one of an object's options, all of which can be written as text.
+priv fn Reel.set(r: Reel, object: u64, name: str, value: str) needs { folio.sys.Sys } {
+    let _ = c(r.util, "av_opt_set", object, r.text(1024, name), r.text(1280, value), 0)
+}
+priv fn Reel.option(r: Reel, object: u64, name: str) -> str needs { folio.sys.Sys } {
+    let out = r.lay(1536, [0])
+    if int(c(r.util, "av_opt_get", object, r.text(1024, name), 0, out)) < 0 { return "" }
+    let at = folio.sys.pointer_at(out)
+    let text = folio.sys.text_at(at)
+    let _ = c(r.util, "av_free", at)
+    text
+}
+priv fn Reel.reason(r: Reel, error: i32) -> str needs { folio.sys.Sys } {
+    let _ = c(r.util, "av_strerror", error.to_i64().cast_unsigned(), r.room, 256)
+    folio.sys.text_at(r.room)
+}
+priv fn Reel.tag(r: Reel, tags: u64, name: str) -> str needs { folio.sys.Sys } {
+    let entry = c(r.util, "av_dict_get", folio.sys.pointer_at(tags), r.text(1024, name), 0, 0)
+    if entry == 0 { "" } else { folio.sys.text_at(folio.sys.pointer_at(entry + folio.sys.WORD)) }
+}
+
+/// Opens a file. Answers what is wrong with it, or nothing.
+priv fn Reel.open(mut r: Reel, path: str, film: bool) -> str needs { folio.sys.Sys } {
+    // It would write to the terminal.
+    let _ = c(r.util, "av_log_set_level", 0xffff_fff8)
+    r.room = folio.sys.pages(ROOM)
+    let d: [u8] = path
+    if r.room == 0 || d.len() > ROOM - 1200 { return folio.sys.reason(folio.sys.EINVAL) }
+    let error = int(c(r.format, "avformat_open_input", r.lay(0, [0]), r.text(1024, "file:$path"), 0, 0))
+    if error < 0 { return r.reason(error) }
+    r.input = folio.sys.pointer_at(r.room)
+    let _ = c(r.format, "avformat_find_stream_info", r.input, 0)
+    let first = long_at(r.input + r.at.start)
+    if first != NO_TIME { r.start = first }
+    let wrong = -1381258232i32
+    if film { r.film = r.stream(0, mut wrong) }
+    r.sound = r.stream(1, mut wrong)
+    if r.film.index < 0 && r.sound.index < 0 { r.reason(wrong) } else { "" }
+}
+
+priv fn Reel.at_stream(r: Reel, index: i32) -> u64 needs { folio.sys.Sys } { folio.sys.pointer_at(folio.sys.pointer_at(r.input + r.at.streams) + index.to_u64() * folio.sys.WORD) }
+
+/// Finds the best stream of a kind (0 for pictures, 1 for sound) and opens what decodes it.
+priv fn Reel.stream(mut r: Reel, kind: u64, mut wrong: i32) -> Stream needs { folio.sys.Sys } {
+    let found = r.lay(0, [0])
+    let index = int(c(r.format, "av_find_best_stream", r.input, kind, 0xffff_ffff, 0xffff_ffff, found, 0))
+    if index < 0 { if wrong != 0 { wrong = index }; return Stream {} }
+    let s = r.at_stream(index)
+    // The cover of an album is a stream of pictures too.
+    if folio.sys.int_at(s + r.at.disposition) & 0x400 != 0 { return Stream {} }
+    let decoder = folio.sys.pointer_at(found)
+    let context = c(r.codec, "avcodec_alloc_context3", decoder)
+    if context == 0 { return Stream {} }
+    let (num, den) = (folio.sys.int_at(s + r.at.base), folio.sys.int_at(s + r.at.base + 4))
+    let _ = c(r.codec, "avcodec_parameters_to_context", context, folio.sys.pointer_at(s + r.at.codec))
+    r.set(context, "pkt_timebase", "$num/$den")
+    if kind == 0 {
+        r.set(context, "threads", "auto")
+        let (w, h) = (folio.sys.int_at(s + r.at.aspect), folio.sys.int_at(s + r.at.aspect + 4))
+        if w > 0 && h > 0 { r.aspect = w.to_f64() / h.to_f64() }
+    }
+    let error = int(c(r.codec, "avcodec_open2", context, decoder, 0))
+    if error < 0 {
+        wrong = error
+        let _ = c(r.codec, "avcodec_free_context", r.lay(0, [context]))
+        return Stream {}
+    }
+    Stream { index, decoder: context, frame: c(r.util, "av_frame_alloc"), tick: num.to_f64() * 1000000.0 / std.num.max(den, 1).to_f64() }
+}
+
+priv fn Reel.close(mut r: Reel) needs { folio.sys.Sys } {
+    if r.room == 0 { return }
+    r.drop_packets()
+    for s in [r.film.decoder, r.sound.decoder] { if s != 0 { let _ = c(r.codec, "avcodec_free_context", r.lay(0, [s])) } }
+    for f in [r.film.frame, r.sound.frame] { if f != 0 { let _ = c(r.util, "av_frame_free", r.lay(0, [f])) } }
+    if r.input != 0 { let _ = c(r.format, "avformat_close_input", r.lay(0, [r.input])) }
+    if r.scaler != 0 { let _ = c(r.scale, "sws_freeContext", r.scaler) }
+    if r.mixer != 0 { let _ = c(r.resample, "swr_free", r.lay(0, [r.mixer])) }
+    if r.canvas != 0 { folio.sys.Sys.munmap(r.canvas, r.canvas_size) }
+    folio.sys.Sys.munmap(r.room, ROOM)
+    r.room = 0
+}
+priv fn Reel.free(mut r: Reel, packet: u64) needs { folio.sys.Sys } {
+    r.held -= folio.sys.int_at(packet + r.at.size).to_i64()
+    let _ = c(r.codec, "av_packet_free", r.lay(0, [packet]))
+}
+priv fn Reel.drop_packets(mut r: Reel) needs { folio.sys.Sys } {
+    for p in std.mem.replace(mut r.film.packets, []) { r.free(p) }
+    for p in std.mem.replace(mut r.sound.packets, []) { r.free(p) }
+}
+
+/// Reads one packet and keeps it for its stream. False at the end.
+priv fn Reel.read(mut r: Reel) -> bool needs { folio.sys.Sys } {
+    if r.empty || r.held > HELD { return false }
+    let packet = c(r.codec, "av_packet_alloc")
+    if packet == 0 || int(c(r.format, "av_read_frame", r.input, packet)) < 0 {
+        r.empty = true
+        if packet != 0 { r.free(packet) }
+        return false
+    }
+    r.held += folio.sys.int_at(packet + r.at.size).to_i64()
+    let index = folio.sys.int_at(packet + r.at.stream)
+    if index == r.film.index { r.film.packets.push(packet) } else if index == r.sound.index { r.sound.packets.push(packet) } else { r.free(packet) }
+    true
+}
+
+/// Decodes the next picture or sound into its stream's frame. False when there are no more.
+priv fn Reel.next(mut r: Reel, film: bool) -> bool needs { folio.sys.Sys } {
+    let (decoder, frame) = if film { (r.film.decoder, r.film.frame) } else { (r.sound.decoder, r.sound.frame) }
+    if if film { r.film.ended } else { r.sound.ended } { return false }
+    while decoder != 0 {
+        let got = int(c(r.codec, "avcodec_receive_frame", decoder, frame))
+        if got == 0 { return true }
+        if got != AGAIN { break }
+        while (if film { r.film.packets.is_empty() } else { r.sound.packets.is_empty() }) && r.read() {}
+        // Broken packets are passed over; none at all asks for what the decoder still has.
+        let packet = (if film { r.film.packets.try_remove(0) } else { r.sound.packets.try_remove(0) }) ?? 0
+        let _ = c(r.codec, "avcodec_send_packet", decoder, packet)
+        if packet != 0 { r.free(packet) }
+    }
+    if film { r.film.ended = true } else { r.sound.ended = true }
+    false
+}
+/// When what was decoded is to be seen or heard, in microseconds from the start, or `NO_TIME`.
+priv fn Reel.time(r: Reel, film: bool) -> i64 needs { folio.sys.Sys } {
+    let (frame, tick) = if film { (r.film.frame, r.film.tick) } else { (r.sound.frame, r.sound.tick) }
+    let t = long_at(frame + r.at.time)
+    if t == NO_TIME { t } else { (t.to_f64() * tick).to_i64() - r.start }
+}
+
+/// Goes to the last place at or before `to`, in microseconds, that can be decoded by itself.
+priv fn Reel.seek(mut r: Reel, to: i64) needs { folio.sys.Sys } {
+    r.drop_packets()
+    let t = (to + r.start).cast_unsigned()
+    // A number of 64 bits is two of 32, where those are what registers hold.
+    if folio.sys.narrow() { let _ = c(r.format, "av_seek_frame", r.input, 0xffff_ffff, t & 0xffff_ffff, t >> 32, 1) }
+    else { let _ = c(r.format, "av_seek_frame", r.input, 0xffff_ffff, t, 1) }
+    for s in [r.film.decoder, r.sound.decoder] { if s != 0 { let _ = c(r.codec, "avcodec_flush_buffers", s) } }
+    r.film.ended = false
+    r.sound.ended = false
+    r.empty = false
+}
+
+/// The decoded picture as pixels, no larger than fits into `most`.
+priv fn Reel.picture(mut r: Reel, most: (i32, i32), mut into: folio.thumbs.Image) needs { folio.sys.Sys } {
+    let at = r.film.frame + r.at.width
+    let (w, h, format) = (folio.sys.int_at(at), folio.sys.int_at(at + 4), folio.sys.int_at(at + 12))
+    if w <= 0 || h <= 0 { return }
+    let how = r.turn()
+    let shown = (w.to_f64() * r.aspect).to_i32()
+    r.w = if how > 4 { h } else { shown }
+    r.h = if how > 4 { shown } else { h }
+    let (wide, high) = if how > 4 { (most.1, most.0) } else { most }
+    let by = std.num.min(std.num.min(wide.to_f64() / w.to_f64(), high.to_f64() / h.to_f64()), 1.0)
+    let small = by > 0.0 && by < 1.0
+    let (to_w, to_h) = if small { (std.num.max((w.to_f64() * by).to_i32(), 1), std.num.max((h.to_f64() * by).to_i32(), 1)) } else { (w, h) }
+    let shape: [i32; 7] = [w, h, format, to_w, to_h, folio.sys.int_at(r.film.frame + r.at.space), folio.sys.int_at(r.film.frame + r.at.range)]
+    // Rows end where the next begins at a multiple of 64 bytes, which the fast ways ask for.
+    let stride = ((to_w + 15) / 16 * 64).to_u64()
+    if shape != r.shape && !r.shaped(shape, stride * to_h.to_u64()) { return }
+    let _ = c(r.scale, "sws_scale", r.scaler, r.film.frame, r.film.frame + r.at.strides, 0, h.to_u64(), r.lay(0, [r.canvas, 0, 0, 0]), r.lay(64, [stride, 0, 0, 0]))
+    let row = to_w.to_u64()
+    if into.pixels.len() != row * to_h.to_u64() { into.pixels = Vec.filled(row * to_h.to_u64(), 0) }
+    into.w = to_w
+    into.h = to_h
+    let d = into.pixels.view_of_mut()
+    if stride == row * 4 { folio.sys.Sys.words_from(mut d, r.canvas) }
+    else { for y in 0..to_h.to_u64() { folio.sys.Sys.words_from(mut d[y * row..(y + 1) * row], r.canvas + y * stride) } }
+    if how > 1 { into = folio.thumbs.turned(std.mem.replace(mut into, folio.thumbs.Image {}), how) }
+}
+
+/// Makes the scaler for pictures of a shape.
+priv fn Reel.shaped(mut r: Reel, shape: [i32; 7], bytes: u64) -> bool needs { folio.sys.Sys } {
+    if r.scaler != 0 { let _ = c(r.scale, "sws_freeContext", r.scaler) }
+    r.scaler = c(r.scale, "sws_alloc_context")
+    r.shape = [0; 7]
+    if r.scaler == 0 { return false }
+    for (name, i) in [("srcw", 0u64), ("srch", 1), ("src_format", 2), ("dstw", 3), ("dsth", 4)] { r.set(r.scaler, name, "${shape[i]}") }
+    r.set(r.scaler, "dst_format", "bgra")
+    r.set(r.scaler, "sws_flags", "bilinear")
+    if int(c(r.scale, "sws_init_context", r.scaler, 0, 0)) < 0 { return false }
+    // Films that don't say how their colours are meant are taken for what their size had in its time.
+    let space = if shape[5] is 0 | 2 { if shape[1] > 576 { 1 } else { 5 } } else { shape[5] }
+    let colours = c(r.scale, "sws_getCoefficients", space.to_u64())
+    let _ = c(r.scale, "sws_setColorspaceDetails", r.scaler, colours, if shape[6] == 2 { 1 } else { 0 }, colours, 1, 0, 65536, 65536)
+    if bytes > r.canvas_size {
+        if r.canvas != 0 { folio.sys.Sys.munmap(r.canvas, r.canvas_size) }
+        r.canvas = folio.sys.pages(bytes)
+        r.canvas_size = if r.canvas == 0 { 0 } else { bytes }
+    }
+    if r.canvas == 0 { return false }
+    r.shape = shape
+    true
+}
+
+/// How a phone was held, as `folio.thumbs.turned` takes it: from the matrix that comes with the
+/// frame.
+priv fn Reel.turn(r: Reel) -> u8 needs { folio.sys.Sys } {
+    let side = c(r.util, "av_frame_get_side_data", r.film.frame, 6)
+    if side == 0 { return 1 }
+    let m = folio.sys.pointer_at(side + folio.sys.WORD)
+    let (a, b, d, e) = (folio.sys.int_at(m), folio.sys.int_at(m + 4), folio.sys.int_at(m + 12), folio.sys.int_at(m + 16))
+    if b.to_i64().abs() > a.to_i64().abs() { if b > 0 { if d < 0 { 6 } else { 5 } } else if d > 0 { 8 } else { 7 } }
+    else if a < 0 { if e < 0 { 3 } else { 2 } } else if e < 0 { 4 } else { 1 }
+}
+
+/// Turns the decoded sound into stereo of the usual rate, at `to`. Answers how many samples.
+priv fn Reel.sounds(mut r: Reel, to: u64, most: u64) -> u64 needs { folio.sys.Sys } {
+    let at = r.sound.frame + r.at.width
+    let (count, format) = (folio.sys.int_at(at + 8), folio.sys.int_at(at + 12))
+    let (places, rate) = (r.option(r.sound.decoder, "ch_layout"), r.option(r.sound.decoder, "ar"))
+    let voice = "$places, $rate, $format"
+    if voice != r.voice {
+        if r.mixer != 0 { let _ = c(r.resample, "swr_free", r.lay(0, [r.mixer])) }
+        r.mixer = c(r.resample, "swr_alloc")
+        for (name, value) in [("in_chlayout", places), ("in_sample_rate", rate), ("in_sample_fmt", "$format"), ("out_chlayout", "stereo"), ("out_sample_rate", "$RATE"), ("out_sample_fmt", "s16")] { r.set(r.mixer, name, value) }
+        if int(c(r.resample, "swr_init", r.mixer)) < 0 { let _ = c(r.resample, "swr_free", r.lay(0, [r.mixer])); r.mixer = 0 }
+        r.voice = move voice
+    }
+    if r.mixer == 0 { return 0 }
+    std.num.max(int(c(r.resample, "swr_convert", r.mixer, r.lay(0, [to, 0]), most, folio.sys.pointer_at(r.sound.frame + r.at.planes), count.to_u64())), 0).to_u64()
+}
+
+// ---- ALSA
+
+priv const RATE: u64 = 48000
+/// How many samples are kept: four seconds. One is two channels of two bytes.
+priv const KEPT: u64 = 192000
+
+/// The sound card, and what it is to play: decoded sound from `first` on, of which `sent` samples
+/// went to the card. What it has not played yet stays, to be sent again after a pause.
+priv struct Speaker {
+    lib: u64 = 0,
+    pcm: u64 = 0,
+    room: u64 = 0,
+    first: i64 = 0,
+    held: u64 = 0,
+    sent: u64 = 0,
+}
+priv fn Speaker.open(mut s: Speaker) needs { folio.sys.Sys } {
+    s.lib = folio.sys.Sys.library("libasound.so.2")
+    let room = folio.sys.pages(KEPT * 4)
+    if s.lib == 0 || room == 0 { return }
+    folio.sys.Sys.copy_to(room, "default\0")
+    if int(c(s.lib, "snd_pcm_open", room + 16, room, 0, 1)) == 0 {
+        s.pcm = folio.sys.pointer_at(room + 16)
+        // Signed 16 bits, both channels in turn, a third of a second ahead.
+        if int(c(s.lib, "snd_pcm_set_params", s.pcm, 2, 3, 2, RATE, 1, 300000)) < 0 { let _ = c(s.lib, "snd_pcm_close", s.pcm); s.pcm = 0 }
+    }
+    if s.pcm == 0 { folio.sys.Sys.munmap(room, KEPT * 4) } else { s.room = room }
+}
+priv fn Speaker.close(mut s: Speaker) needs { folio.sys.Sys } {
+    if s.pcm == 0 { return }
+    let _ = c(s.lib, "snd_pcm_drop", s.pcm)
+    let _ = c(s.lib, "snd_pcm_close", s.pcm)
+    folio.sys.Sys.munmap(s.room, KEPT * 4)
+    s.pcm = 0
+}
+/// How many of the samples were heard.
+priv fn Speaker.heard(s: Speaker) -> u64 needs { folio.sys.Sys } {
+    // Run dry, which some cards then give an old number for.
+    if int(c(s.lib, "snd_pcm_state", s.pcm)) == 4 { return s.sent }
+    // The last word of the room is never sound: a second is left free there.
+    let at = s.room + KEPT * 4 - 8
+    if int(c(s.lib, "snd_pcm_delay", s.pcm, at)) < 0 { return s.sent }
+    let waiting = if folio.sys.narrow() { folio.sys.int_at(at).to_i64() } else { long_at(at) }
+    s.sent - std.num.min(std.num.max(waiting, 0).to_u64(), s.sent)
+}
+/// Forgets what was heard once that is worth it. Answers how many samples there is room for.
+priv fn Speaker.space(mut s: Speaker, heard: u64) -> u64 needs { folio.sys.Sys } {
+    if heard > KEPT / 4 {
+        folio.sys.Sys.shift(s.room, s.room + heard * 4, (s.held - heard) * 4)
+        s.first += (heard * 1000 / 48).to_i64()
+        s.held -= heard
+        s.sent -= heard
+    }
+    KEPT * 3 / 4 - std.num.min(s.held, KEPT * 3 / 4)
+}
+/// Sends what the card takes.
+priv fn Speaker.send(mut s: Speaker, volume: i64) needs { folio.sys.Sys } {
+    while s.sent < s.held {
+        let n = std.num.min(s.held - s.sent, 4096)
+        let from = s.room + s.sent * 4
+        if volume < 100 { from = s.quieter(from, n, volume) }
+        let done = int(c(s.lib, "snd_pcm_writei", s.pcm, from, n))
+        if done == AGAIN || done == 0 { return }
+        if done > 0 { s.sent += done.to_u64() }
+        // It ran dry: it goes on with what comes next.
+        else if int(c(s.lib, "snd_pcm_recover", s.pcm, done.to_i64().cast_unsigned(), 1)) < 0 { return }
+    }
+    // Less than its room holds doesn't start by itself.
+    if s.held > 0 && int(c(s.lib, "snd_pcm_state", s.pcm)) == 2 { let _ = c(s.lib, "snd_pcm_start", s.pcm) }
+}
+/// A copy of some samples at a lower volume, in the part of the room that is left free.
+priv fn Speaker.quieter(s: Speaker, from: u64, n: u64, volume: i64) -> u64 needs { folio.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    b.resize(n * 4, 0)
+    folio.sys.Sys.copy_from(mut b.slice_mut(0, n * 4), from)
+    let out = std.bytes.Bytes.with_capacity(n * 4)
+    for i in 0..n * 2 {
+        let v = std.bytes.load_u16_le(b.view_of(), i * 2).to_i64()
+        let v = (if v > 32767 { v - 65536 } else { v }) * volume / 100
+        out.push_byte((v & 255).to_u8())
+        out.push_byte((v >> 8 & 255).to_u8())
+    }
+    folio.sys.Sys.copy_to(s.room + KEPT * 3, out.view_of())
+    s.room + KEPT * 3
+}
+priv fn Speaker.pause(mut s: Speaker) needs { folio.sys.Sys } {
+    s.sent = s.heard()
+    s.silence()
+}
+/// Forgets all of it.
+priv fn Speaker.empty(mut s: Speaker) needs { folio.sys.Sys } {
+    if s.pcm != 0 { s.silence() }
+    s.held = 0
+    s.sent = 0
+}
+priv fn Speaker.silence(s: Speaker) needs { folio.sys.Sys } {
+    let _ = c(s.lib, "snd_pcm_drop", s.pcm)
+    let _ = c(s.lib, "snd_pcm_prepare", s.pcm)
+}
+
+// ---- playing
+
+/// Plays a file until `Player.stop`: for a thread that has nothing else to do. Without `film` only
+/// its sound is played. It waits at the end, and while it is paused, for what the window wants next.
+pub fn play(p: Player, path: str, film: bool) needs { folio.sys.Sys } {
+    let .Some(r) = libraries() else { p.fail("FFmpeg 6 – 9"); return }
+    let s = Speaker {}
+    let wrong = r.open(path, film)
+    if wrong.is_empty() {
+        if r.sound.decoder != 0 { s.open() }
+        // Nobody hears it, so the sound of a film is not even read.
+        if s.pcm == 0 && r.film.decoder != 0 { r.sound.index = -1 }
+        run(p, mut r, mut s)
+    } else { p.fail(wrong) }
+    s.close()
+    r.close()
+}
+
+/// Where it is: sound leads when there is some, since a gap in it is heard, and the time that goes
+/// by when there isn't.
+priv struct Pace {
+    /// All in microseconds. `at` is the place in the film, and `wall` when that was so.
+    at: i64 = 0,
+    wall: i64 = 0,
+    /// Nothing before it is shown or heard: the place that was asked for.
+    from: i64 = 0,
+    playing: bool = true,
+    volume: i64 = 100,
+    /// A frame of sound is decoded and waits for its time.
+    early: bool = false,
+}
+
+priv fn run(p: Player, mut r: Reel, mut s: Speaker) needs { folio.sys.Sys } {
+    let duration = std.num.max(long_at(r.input + r.at.start + 8), 0) / 1000
+    let title = r.about("title")
+    let artist = r.about("artist")
+    if artist.is_empty() { artist = r.about("album_artist") }
+    std.sync.Shared.with_mutex(p.told, { mut t => t.now.duration = duration; t.now.title = title.clone(); t.now.artist = artist.clone() })
+    let c = Pace { wall: now() }
+    let picture = folio.thumbs.Image {}
+    // The picture is ready, and when it is due. The first after a start or a jump is shown at once.
+    let ready = false
+    let due: i64 = 0
+    let first = r.film.decoder != 0
+    let dropped: u32 = 0
+    let told: i64 = -1000
+    let rest: i64 = 0
+    while p.rest(rest) {
+        let (seek, playing, volume, most) = std.sync.Shared.with_mutex(p.told, { mut t =>
+            let seek = t.seek
+            t.seek = -1
+            if seek >= 0 { t.now.ended = false }
+            (seek, t.now.playing, t.volume, (t.w, t.h))
+        })
+        c.volume = volume
+        if seek >= 0 {
+            r.seek(seek * 1000)
+            s.empty()
+            c = Pace { at: seek * 1000, wall: now(), from: seek * 1000, playing: c.playing, volume }
+            ready = false
+            first = r.film.decoder != 0
+        }
+        if playing != c.playing {
+            if !playing && s.pcm != 0 { s.pause() }
+            c.playing = playing
+            c.wall = now()
+        }
+        let quiet = c.go(mut r, mut s)
+        if first && r.film.ended { first = false }
+        if !ready && r.film.decoder != 0 && r.next(true) {
+            let t = r.time(true)
+            due = if t == NO_TIME { due + 40000 } else { t }
+            let late = c.playing && !first && due < c.at - 40000
+            // Late ones are passed over, but not so many that the film stands still.
+            if due + 1000 < c.from {} else if late && dropped < 8 { dropped += 1 } else {
+                r.picture(most, mut picture)
+                ready = true
+                dropped = 0
+            }
+        }
+        let show = ready && !picture.is_empty() && (first || c.playing && c.at >= due)
+        let ended = c.playing && quiet && !ready && (r.film.decoder == 0 || r.film.ended) && (s.pcm != 0 || r.film.decoder != 0 || c.at >= duration * 1000)
+        let position = if ended && duration > 0 { duration } else { c.at / 1000 }
+        std.sync.Shared.with_mutex(p.told, { mut t =>
+            if ended { t.now.ended = true; t.now.playing = false }
+            if t.seek < 0 { t.now.position = if duration > 0 { std.num.min(position, duration) } else { position } }
+        })
+        if show { p.show(mut picture, r.w, r.h); ready = false; first = false }
+        if ended { c.playing = false }
+        if ended || (position - told).abs() >= 200 { told = position; folio.sys.ring(p.bell) }
+        // Until the next picture is due, or the sound needs more; for long when it is paused.
+        rest = if first || c.playing && r.film.decoder != 0 && !ready && !r.film.ended { 0 } else if !c.playing { 60000 } else if ready { std.num.clamp((due - c.at + 999) / 1000, 0, 100) } else { 100 }
+    }
+}
+priv fn now() -> i64 { (std.perf.now_ns() / 1000).to_i64() }
+priv fn Reel.about(r: Reel, name: str) -> str needs { folio.sys.Sys } {
+    let of_file = r.tag(r.input + r.at.tags, name)
+    if !of_file.is_empty() || r.sound.index < 0 { of_file } else { r.tag(r.at_stream(r.sound.index) + r.at.stream_tags, name) }
+}
+
+/// Keeps the card supplied, and tells the time. Answers whether there is nothing more to hear.
+priv fn Pace.go(mut c: Pace, mut r: Reel, mut s: Speaker) -> bool needs { folio.sys.Sys } {
+    let heard: u64 = 0
+    if c.playing && s.pcm != 0 {
+        heard = s.heard()
+        let space = s.space(heard)
+        heard = s.heard()
+        while space > RATE / 4 && s.held - s.sent < RATE / 2 && (c.early || r.next(false)) {
+            let n = c.hear(mut r, mut s)
+            space -= std.num.min(n, space)
+        }
+        s.send(c.volume)
+    }
+    let t = now()
+    if c.playing { c.at = if s.pcm != 0 && heard < s.held { s.first + (heard * 1000 / 48).to_i64() } else { c.at + t - c.wall } }
+    c.wall = t
+    s.pcm == 0 || r.sound.ended && !c.early && heard >= s.held
+}
+/// Takes the decoded sound over, with silence before it when it comes later than what is there, and
+/// without its beginning when that is too early. Answers how many samples came.
+priv fn Pace.hear(mut c: Pace, mut r: Reel, mut s: Speaker) -> u64 needs { folio.sys.Sys } {
+    let begins = s.held == 0
+    if begins { s.first = c.at }
+    let t = r.time(false)
+    let off = if t == NO_TIME { 0 } else { t - s.first - (s.held * 1000 / 48).to_i64() }
+    // Times are often a little out.
+    if !begins && off.abs() < 50000 { off = 0 }
+    let to = s.room + s.held * 4
+    c.early = off > 0
+    if off > 0 {
+        let n = std.num.clamp(off * 48 / 1000, 1, 4800).to_u64()
+        c.early = off * 48 / 1000 > 4800
+        let nothing: Vec<u8> = Vec.filled(n * 4, 0)
+        folio.sys.Sys.copy_to(to, nothing.view_of())
+        s.held += n
+        if c.early { return n }
+        to += n * 4
+    }
+    let n = r.sounds(to, KEPT * 3 / 4 - s.held)
+    let cut = if off < 0 { std.num.min((0 - off).to_u64() * 48 / 1000, n) } else { 0 }
+    if cut > 0 { folio.sys.Sys.shift(to, to + cut * 4, (n - cut) * 4) }
+    s.held += n - cut
+    n
+}
+
+// ---- tests
+
+linear struct Hired { p: Player, path: str, film: bool }
+priv fn hired(move h: Hired) needs { folio.sys.Sys } {
+    let Hired { p, path, film } = move h
+    if path.ends_with(".gif") { let _ = folio.animation.play(p, path) } else { play(p, path, film) }
+    p.release()
+}
+/// Plays a file on a thread, as the window does, while `look` is shown what there is until it says
+/// that it has seen enough. False when that never came.
+priv fn watch(path: str, film: bool, look: (Player, Now, folio.thumbs.Image, bool) -> bool) -> bool needs { folio.sys.Sys, std.sys.Threads } {
+    let bell = folio.sys.bell()
+    let p = Player.new(bell, 640, 480)
+    let picture = folio.thumbs.Image {}
+    let seen = false
+    match std.sys.Thread.spawn(Hired { p: p.share(), path: path.clone(), film }, std.sys.Thread.Options {}, { move h => hired(move h) }) {
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Hired { p, .. } = move arg; p.release() },
+        .Ok(thread) => {
+            let until = folio.sys.now_ms() + 10000
+            while !seen && folio.sys.now_ms() < until {
+                let _ = folio.sys.wait(bell, 20)
+                folio.sys.quiet(bell)
+                let fresh = p.take(mut picture)
+                seen = look(p, p.now(), picture, fresh)
+            }
+            p.stop()
+            thread.join()
+        },
+    }
+    p.release()
+    let _ = folio.sys.Sys.close(bell)
+    seen
+}
+
+test "films and sound play, pause, jump and end" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host, std.sys.Threads.Live } {
+        if libraries().is_none() { return }
+        let dir = std.test.TempDir.new_in("/tmp", "folio-media")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        // Four gray pictures of a tenth of a second, each lighter than the one before, whose pixels
+        // are twice as wide as high.
+        let film = std.bytes.Bytes.new()
+        film.push_str("YUV4MPEG2 W32 H16 F10:1 Ip A2:1 C420jpeg\n")
+        for i in 0..4 {
+            film.push_str("FRAME\n")
+            for _ in 0..512 { film.push_byte((16 + i * 50).to_u8()) }
+            for _ in 0..256 { film.push_byte(128) }
+        }
+        let _ = folio.sys.replace_file("$d/film.y4m", film.view_of())
+        // A quarter of a second of silence.
+        let sound = std.bytes.Bytes.new()
+        sound.push_str("RIFF")
+        sound.push_u32_le(4036)
+        sound.push_str("WAVEfmt ")
+        for v in [16u32, 1 | 1 << 16, 8000, 16000, 2 | 16 << 16] { sound.push_u32_le(v) }
+        sound.push_str("data")
+        sound.push_u32_le(4000)
+        sound.resize(4044, 0)
+        let _ = folio.sys.replace_file("$d/sound.wav", sound.view_of())
+        let _ = folio.sys.replace_file("$d/none.mp4", "none")
+
+        let grays: Vec<u32> = []
+        let stage = 0u32
+        assert watch("$d/film.y4m", true) { p, n, i, fresh =>
+            if fresh { grays.push(i.pixels[100] & 255) }
+            if stage == 0 && n.ended {
+                // Played once: paused at its end, from where it begins anew.
+                stage = 1
+                p.toggle()
+            } else if stage == 1 && !n.ended && grays.len() > 5 {
+                stage = 2
+                p.toggle()
+                p.seek(300)
+            } else if stage == 2 && fresh && n.position == 300 {
+                return n.w == 64 && n.h == 16 && i.w == 32 && i.h == 16 && n.duration == 400 && !n.playing && i.pixels[0] >> 24 == 255
+            }
+            false
+        }
+        assert grays[0] < 20 && grays[1] > 50 && grays[1] < 80 && grays[3] > 160 && grays[grays.len() - 1] > 160 && grays[4] < 20
+        assert watch("$d/sound.wav", false) { _, n, _, fresh => n.ended && !fresh && n.position == 250 && n.duration == 250 && n.problem.is_empty() }
+        assert watch("$d/none.mp4", true) { _, n, _, _ => !n.playing && n.problem.key == "Couldn't play this file: %1" && !n.problem.args[0].is_empty() }
+    } }
+}
+
+test "pictures move" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host, std.sys.Threads.Live } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-media")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        // One pixel, red and then blue, for ever.
+        let gif = std.bytes.Bytes.new()
+        gif.push_str("GIF89a")
+        gif.push_bytes([1u8, 0, 1, 0, 0x80, 0, 0, 255, 0, 0, 0, 0, 255, 0x21, 0xff, 11])
+        gif.push_str("NETSCAPE2.0")
+        gif.push_bytes([3u8, 1, 0, 0, 0])
+        for code in [0x44u8, 0x4c] { gif.push_bytes([0x21u8, 0xf9, 4, 0, 2, 0, 0, 0, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, code, 1, 0]) }
+        gif.push_byte(0x3b)
+        let _ = folio.sys.replace_file("$d/a.gif", gif.view_of())
+        let seen: Vec<u32> = []
+        assert watch("$d/a.gif", true) { _, n, i, fresh => if fresh { seen.push(i.pixels[0]) }; seen.len() == 5 && n.w == 1 }
+        for i in 0..4 { assert seen[i] != seen[i + 1] && seen[i] is 0xffff0000 | 0xff0000ff }
+    } }
+}

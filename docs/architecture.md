@@ -18,6 +18,8 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `markdown` | Markdown as blocks and runs of styled text |
 | `cairo` | cairo and librsvg, opened when needed: pictures C libraries draw into |
 | `pdf` | PDFs through Poppler: pages as pictures, their text to select |
+| `media` | Films and sound through FFmpeg and ALSA: a player with one end in the window and one on a thread |
+| `animation` | GIFs and WebPs that move, through the same player |
 | `bus` | D-Bus over its socket |
 | `scene` | A window as retained layers, and what changed in them |
 | `ink`, `raster`, `shaping`, `ligatures`, `pictures` | Text, icons and pictures, as masks and pixels all windows share |

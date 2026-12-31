@@ -258,7 +258,7 @@ priv fn orientation(d: [u8]) -> u8 {
 }
 priv fn short(d: [u8], at: u64, little: bool) -> u64 { if at + 2 > d.len() { 0 } else if little { std.bytes.load_u16_le(d, at).to_u64() } else { std.bytes.load_u16_be(d, at).to_u64() } }
 /// A picture turned and mirrored as its camera noted.
-priv fn turned(move i: Image, how: u8) -> Image {
+pub fn turned(move i: Image, how: u8) -> Image {
     if how < 2 { return i }
     let across = how > 4
     let mirrored = how == 2 || how == 3 || how >= 7
