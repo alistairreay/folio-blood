@@ -378,6 +378,8 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
     } else { p.grid = Grid { high: folio.rows.row_height(k, p.zoom), wide: view.w, zoom: p.zoom } }
     if p.mode != .Columns {
         p.here.box = view
+        p.inside.box = folio.scene.box(0.0, 0.0, 0.0, 0.0)
+        p.details = p.inside.box
         fit(mut p.here, p.grid)
         if old.high != p.grid.high || old.columns != p.grid.columns || resized { p.reveal_cursor() }
         return
