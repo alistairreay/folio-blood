@@ -706,6 +706,37 @@ test "thumbnailers are asked, stopped and remembered when they fail" {
     } }
 }
 
+test "files go by what they hold, and types by any of their names" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-thumbs")?
+        let d = std.test.TempDir.path(dir).clone()
+        defer std.test.TempDir.close_quiet(move dir)
+        let t = empty(d)
+        let _ = folio.sys.make_dirs("$d/tmp")
+        t.places = ["$d/tools", "$d/system"]
+        put("$d/page.png", sample(40, 20, 0xff0000ff))
+        let page = "/bin/cp \"$d/page.png\" %o"
+        // Like Evince, whose file names comic books only by an alias.
+        for (name, exec, mimes) in [("tools/comics", page.clone(), "application/x-cbz;image/x-icon;application/x-nothing-here;application/x-cbr;"), ("tools/rar", "/bin/true %i", "application/vnd.comicbook-rar;"), ("system/icons", "/bin/false %i", "image/vnd.microsoft.icon;")] {
+            put("$d/$name.thumbnailer", "[Thumbnailer Entry]\nExec=$exec\nMimeType=$mimes\n")
+        }
+        // The first folder wins, even by an alias; in one folder the type's own name does.
+        assert t.command_for("image/vnd.microsoft.icon") == page && t.command_for("application/vnd.comicbook-rar") == "/bin/true %i" && t.command_for("application/x-nothing-here") == page && t.command_for("") == ""
+        put("$d/issue.cbz", "not really one")
+        assert load(mut t, "$d/issue.cbz", "application/vnd.comicbook+zip", 128).w == 40
+        // A name that says nothing is looked into, and one that does is believed.
+        for name in ["holiday", "holiday.oxQCuj", "holiday.zip"] { put("$d/$name", sample(64, 32, 0xff00ff00)) }
+        assert load(mut t, "$d/holiday", folio.mime.UNKNOWN, 128).w == 64 && load(mut t, "$d/holiday.oxQCuj", folio.mime.UNKNOWN, 128).w == 64 && load(mut t, "$d/holiday.zip", "application/zip", 128).is_empty()
+        put("$d/blob", "\0\u{1}\u{2}\u{3}")
+        assert load(mut t, "$d/blob", folio.mime.UNKNOWN, 128).is_empty() && !folio.sys.exists(t.failed_at(key("$d/blob")))
+        // Without a thumbnailer for PDFs Poppler draws the first page, whatever it has to say about it.
+        if folio.child.find("pdftoppm").is_empty() { return }
+        put("$d/report.download", "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj 2 0 obj<</Type/Pages/Count 1/Kids[3 0 R]>>endobj 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]>>endobj trailer<</Root 1 0 R>>")
+        let first = load(mut t, "$d/report.download", folio.mime.UNKNOWN, 128)
+        assert first.h == 128 && first.w == 64 && first.pixels[0] == 0xffffffff
+    } }
+}
+
 test "pictures are turned as the camera noted, and icons and text have pages" {
     provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
         // A 2 by 3 picture whose pixels are numbered; the first of each turned one, and its shape.
