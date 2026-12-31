@@ -212,8 +212,9 @@ None of this was done on a real GPU, a real touch screen, Hyprland or an ARM dev
 
 Until someone tries it there, this is not known to work:
 
-- a third iPad, or any ARM device. The program for ARMv7 passed the tests in an emulated Cortex-A9, but for four
-  that the emulator can't run, and drew the same picture there, pixel by pixel, as on x86-64;
+- a third iPad, or any ARM device. The program for ARMv7, compiled for speed, passed the tests in an emulated
+  Cortex-A9, but for four that the emulator can't run. It drew the same picture there, pixel by pixel, as on x86-64;
+  only pictures shown at half their size are shrunk in another way, since the usual one crashes on 32 bits;
 - aarch64: only built and tested once GitHub does it;
 - a real GPU. OpenGL ES was Mesa's imitation, and its pictures were only compared off the screen with those drawn in
   software (no colour differs by more than 2 of 255). No compositor has shown one;
