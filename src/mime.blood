@@ -1,0 +1,570 @@
+/// File types, as the shared MIME database knows them: from a name, from the first bytes, or both,
+/// with the outcome of Qt's QMimeDatabase; and which kind of thing a type is.
+///
+/// The database is `mime.cache`, which update-mime-database keeps beside its lists: sorted tables
+/// and a tree of name endings, big-endian. It is read once and searched as it lies, so that nothing
+/// is parsed when Folio starts and a name costs a walk of a few steps.
+namespace folio.mime
+
+/// What files are that no rule knows.
+pub const UNKNOWN: str = "application/octet-stream"
+pub const FOLDER: str = "inode/directory"
+priv const TEXT: str = "text/plain"
+/// How much of a file its type is told from.
+pub const HEAD: u64 = 16384
+
+/// One directory of the database. `hidden` are types whose name rules a directory before this one
+/// has done away with.
+priv struct Source { dir: str, data: std.bytes.Bytes, hidden: Vec<str> = [] }
+/// The database: the user's directory first, then the system's.
+pub struct Types { priv sources: Vec<Source> }
+
+/// Where XDG has data files: the user's directory first.
+pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let dirs: Vec<str> = [std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"]
+    let shared = std.sys.Env.var_non_empty("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+    for d in std.text.split(shared, ":") { if d.starts_with("/") && !dirs.contains(folio.text.trim_slash(d)) { dirs.push(folio.text.trim_slash(d)) } }
+    dirs
+}
+
+pub fn Types.load(dirs: [str]) -> Types needs { folio.sys.Sys } {
+    let t = Types { sources: [] }
+    let hidden: Vec<str> = []
+    for d in dirs {
+        let data = folio.sys.read_file("$d/mime/mime.cache", 67108864)
+        if data.len() < 40 || word(data.view_of(), 0) >> 16 != 1 { continue }
+        t.sources.push(Source { dir: "$d/mime", data: move data, hidden: hidden.clone() })
+        if d != dirs[dirs.len() - 1] { deleted(folio.sys.read_text("$d/mime/globs2"), mut hidden) }
+    }
+    t
+}
+/// The types a directory's list says `__NOGLOBS__` of; the cache doesn't tell.
+priv fn deleted(list: str, mut into: Vec<str>) {
+    if !list.contains("__NOGLOBS__") { return }
+    for line in std.text.split(list, "\n") {
+        if line.ends_with(":__NOGLOBS__") { into.push(folio.text.before(folio.text.after(line, ":"), ":")) }
+    }
+}
+
+// ---- the cache
+
+/// Reading past the end answers 0: a damaged cache finds nothing.
+priv fn word(d: [u8], at: u64) -> u32 {
+    if at + 4 > d.len() { return 0 }
+    d[at].to_u32() << 24 | d[at + 1].to_u32() << 16 | d[at + 2].to_u32() << 8 | d[at + 3].to_u32()
+}
+priv fn place(d: [u8], at: u64) -> u64 { word(d, at).to_u64() }
+/// The text that begins at `at`.
+priv fn chars(d: [u8], at: u64) -> [u8] {
+    let from = std.num.min(at, d.len())
+    d[from..std.bytes.find_byte(d, from, d.len(), 0)]
+}
+priv fn owned(d: [u8], at: u64) -> str { std.text.from_utf8_lossy(chars(d, at)) }
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Where the entry of `key` lies in a list sorted by name, or 0.
+priv fn entry(d: [u8], list: u64, key: str) -> u64 {
+    let low: u64 = 0
+    let high = place(d, list)
+    let key: [u8] = key
+    while low < high {
+        let mid = (low + high) / 2
+        let at = list + 4 + 8 * mid
+        match chars(d, place(d, at)).cmp(key) { .Less => { low = mid + 1 }, .Greater => { high = mid }, .Equal => return at }
+    }
+    0
+}
+
+/// The name a type goes by now, if `mime` is an older one.
+pub fn Types.unaliased(t: Types, mime: str) -> str {
+    for s in t.sources {
+        let d = s.data.view_of()
+        let at = entry(d, place(d, 4), mime)
+        if at > 0 { return owned(d, place(d, at + 4)) }
+    }
+    mime.clone()
+}
+
+/// The types the database says a type is a kind of, nearest first.
+pub fn Types.listed_parents(t: Types, mime: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in t.sources {
+        let d = s.data.view_of()
+        let at = entry(d, place(d, 8), mime)
+        if at == 0 { continue }
+        let list = place(d, at + 4)
+        for i in 0..place(d, list) {
+            let p = owned(d, place(d, list + 4 + 4 * i))
+            if !out.contains(p) { out.push(move p) }
+        }
+    }
+    out
+}
+/// The same with what goes without saying: every text is plain text, and every file is bytes.
+priv fn Types.parents(t: Types, mime: str) -> Vec<str> {
+    let out = t.listed_parents(mime)
+    if !out.is_empty() { return out }
+    match folio.text.before(mime, "/") {
+        "text" if mime != TEXT => [TEXT],
+        "inode" | "all" | "fonts" | "print" | "uri" => [],
+        _ if mime == UNKNOWN => [],
+        _ => [UNKNOWN],
+    }
+}
+/// A type and everything it is a kind of.
+pub fn Types.ancestry(t: Types, mime: str) -> Vec<str> {
+    let out: Vec<str> = [t.unaliased(mime)]
+    let i: u64 = 0
+    while i < out.len() {
+        for p in t.parents(out[i]) {
+            let p = t.unaliased(p)
+            if !out.contains(p) { out.push(move p) }
+        }
+        i += 1
+    }
+    out
+}
+pub fn Types.inherits(t: Types, mime: str, parent: str) -> bool {
+    if mime == parent { return true }
+    t.ancestry(mime).contains(t.unaliased(parent))
+}
+
+// ---- by name
+
+/// A type's name, as the place in a source where it is written.
+@derive(Copy)
+priv struct Name { source: u64, at: u64 }
+/// The rules a name fits: `best` those of the highest weight and longest pattern, `all`
+/// every one, the best first.
+priv struct Found { best: Vec<Name> = [], all: Vec<Name> = [], weight: u32 = 0, length: u64 = 0 }
+
+priv fn Types.spelled(t: Types, n: Name) -> [u8] { chars(t.sources[n.source].data.view_of(), n.at) }
+priv fn Types.written(t: Types, n: Name) -> str { std.text.from_utf8_lossy(t.spelled(n)) }
+
+/// Takes a rule in that fits; `length` is how long its pattern is.
+priv fn Types.add(t: Types, mut f: Found, n: Name, weight: u32, length: u64) {
+    for o in f.all { if o.source == n.source && o.at == n.at || t.spelled(o) == t.spelled(n) { return } }
+    if t.sources[n.source].hidden.contains(t.written(n)) { return }
+    if weight == f.weight && length < f.length { return }
+    if weight < f.weight { f.all.push(n); return }
+    if weight > f.weight || length > f.length {
+        f.best.clear()
+        f.weight = weight
+        f.length = length
+        f.all.insert(0, n) ?? ()
+    } else { f.all.push(n) }
+    f.best.push(n)
+}
+
+/// Follows a name from its end through the tree of endings. `left` characters are not looked at yet;
+/// `exact` is the second look, which minds capitals: *.C is C++ and *.c is C.
+priv fn Types.walk(t: Types, mut f: Found, source: u64, first: u64, count: u64, name: [u8], left: u64, exact: bool) -> bool {
+    let d = t.sources[source].data.view_of()
+    let c = if exact { name[left - 1] } else { lower(name[left - 1]) }
+    let low: u64 = 0
+    let high = count
+    while low < high {
+        let mid = (low + high) / 2
+        let node = first + 12 * mid
+        let here = word(d, node)
+        if here < c { low = mid + 1; continue }
+        if here > c { high = mid; continue }
+        let children = place(d, node + 8)
+        let n = place(d, node + 4)
+        if left > 2 && t.walk(mut f, source, children, n, name, left - 1, exact) { return true }
+        // The first children of a node with the character 0 are the types that end here.
+        let any = false
+        for i in 0..n {
+            let leaf = children + 12 * i
+            if word(d, leaf) != 0 { break }
+            let flags = word(d, leaf + 8)
+            if !exact && flags & 256 != 0 { continue }
+            t.add(mut f, Name { source, at: place(d, leaf + 4) }, flags & 255, name.len() - left + 2)
+            any = true
+        }
+        return any
+    }
+    false
+}
+
+/// Tries the patterns of a list one by one: there are few that aren't plain endings.
+priv fn Types.patterns(t: Types, mut f: Found, source: u64, list: u64, name: [u8]) -> bool {
+    let d = t.sources[source].data.view_of()
+    let any = false
+    for i in 0..place(d, list) {
+        let at = list + 4 + 12 * i
+        let pattern = chars(d, place(d, at))
+        let flags = word(d, at + 8)
+        if !matches(pattern, name, flags & 256 == 0) { continue }
+        t.add(mut f, Name { source, at: place(d, at + 4) }, flags & 255, pattern.len())
+        any = true
+    }
+    any
+}
+
+priv fn Types.find(t: Types, name: str) -> Found {
+    let f = Found {}
+    let name: [u8] = name
+    if name.is_empty() { return f }
+    for source in 0..t.sources.len() {
+        let d = t.sources[source].data.view_of()
+        if t.patterns(mut f, source, place(d, 12), name) { continue }
+        let tree = place(d, 16)
+        let roots = place(d, tree)
+        let first = place(d, tree + 4)
+        if t.walk(mut f, source, first, roots, name, name.len(), false) { continue }
+        if t.walk(mut f, source, first, roots, name, name.len(), true) { continue }
+        let _ = t.patterns(mut f, source, place(d, 20), name)
+    }
+    f
+}
+/// The best rule; of several the first by the alphabet, so that the outcome never changes.
+priv fn Types.pick(t: Types, f: Found) -> str {
+    let best = f.best.get(0) catch { std.NotFound { .. } => return UNKNOWN }
+    for n in f.best { if t.spelled(n).cmp(t.spelled(best)) is .Less { best = n } }
+    t.written(best)
+}
+/// The type of a file by its name alone, which can come without its folder.
+pub fn Types.by_name(t: Types, name: str) -> str { t.pick(t.find(name)) }
+
+/// Whether a name fits a pattern with `*`, `?` and `[a-z]`; `fold` takes capitals and small letters
+/// for the same.
+pub fn matches(pattern: [u8], name: [u8], fold: bool = true) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' { p += 1; star = .Some((p, n)); continue }
+        let width = if p < pattern.len() { one(pattern, p, name[n], fold) } else { 0 }
+        if width > 0 { p += width; n += 1; continue }
+        let .Some((after, from)) = star else { return false }
+        p = after
+        n = from + 1
+        star = .Some((p, n))
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+/// How much of the pattern at `p` stands for the character `c`; 0 when it is another.
+priv fn one(pattern: [u8], p: u64, c: u8, fold: bool) -> u64 {
+    let c = if fold { lower(c) } else { c }
+    let here = if fold { lower(pattern[p]) } else { pattern[p] }
+    if here == '?' && c != '/' { return 1 }
+    let end = if here == '[' { std.bytes.find_byte(pattern, std.num.min(p + 2, pattern.len()), pattern.len(), ']') } else { pattern.len() }
+    if end == pattern.len() { return if here == c { 1 } else { 0 } }
+    let not = pattern[p + 1] == '!'
+    let i = if not { p + 2 } else { p + 1 }
+    let within = false
+    while i < end {
+        let range = i + 2 < end && pattern[i + 1] == '-'
+        let from = if fold { lower(pattern[i]) } else { pattern[i] }
+        let to = if range { if fold { lower(pattern[i + 2]) } else { pattern[i + 2] } } else { from }
+        if c >= from && c <= to { within = true }
+        i += if range { 3 } else { 1 }
+    }
+    if within != not { end + 1 - p } else { 0 }
+}
+
+// ---- by content
+
+/// Whether one of a list of tests holds: bytes to be found somewhere in a range, and then one of
+/// the tests below it, if there are any.
+priv fn holds(d: [u8], first: u64, count: u64, data: [u8], depth: u32 = 0) -> bool {
+    for i in 0..count {
+        let at = first + 32 * i
+        if at + 32 > d.len() || depth > 16 { return false }
+        let wanted = std.num.min(place(d, at + 16), d.len())
+        let length = place(d, at + 12)
+        let mask = place(d, at + 20)
+        if wanted + length > d.len() || mask + length > d.len() { continue }
+        if !turns_up(data, place(d, at), place(d, at + 4), d[wanted..wanted + length], if mask > 0 { d[mask..mask + length] } else { d[0..0] }) { continue }
+        let children = place(d, at + 24)
+        if children == 0 || holds(d, place(d, at + 28), children, data, depth + 1) { return true }
+    }
+    false
+}
+priv fn turns_up(data: [u8], from: u64, range: u64, wanted: [u8], mask: [u8]) -> bool {
+    let i = from
+    while i < from + range && i + wanted.len() <= data.len() {
+        let same: u64 = 0
+        if mask.is_empty() { while same < wanted.len() && data[i + same] == wanted[same] { same += 1 } }
+        else { while same < wanted.len() && data[i + same] & mask[same] == wanted[same] & mask[same] { same += 1 } }
+        if same == wanted.len() { return true }
+        i += 1
+    }
+    false
+}
+
+/// What the first bytes say, and how sure that is; 0 when nothing knows them.
+priv fn Types.sniff(t: Types, data: [u8]) -> (str, u32) {
+    if data.is_empty() { return ("application/x-zerosize", 100) }
+    let sure: u32 = 0
+    let best = UNKNOWN
+    for s in t.sources {
+        let d = s.data.view_of()
+        let list = place(d, 24)
+        let first = place(d, list + 8)
+        // Sorted by priority: the first that holds is a source's answer.
+        for i in 0..place(d, list) {
+            let at = first + 16 * i
+            if word(d, at) <= sure { break }
+            if !holds(d, place(d, at + 12), place(d, at + 8), data) { continue }
+            sure = word(d, at)
+            best = owned(d, place(d, at + 4))
+            break
+        }
+    }
+    if sure == 0 && is_text(data) { (TEXT, 5) } else { (best, sure) }
+}
+/// A mark of UTF-16, or no control characters in the first bytes.
+priv fn is_text(data: [u8]) -> bool {
+    if data.len() > 1 && (data[0] == 254 && data[1] == 255 || data[0] == 255 && data[1] == 254) { return true }
+    for i in 0..std.num.min(data.len(), 128) { let c = data[i]; if c < 32 && c != 9 && c != 10 && c != 13 { return false } }
+    true
+}
+pub fn Types.by_content(t: Types, data: [u8]) -> str { t.sniff(data).0 }
+
+/// The type of a file by both: its name if that leaves no doubt, and else by what is in it too.
+/// Links are followed; what isn't a file is told from its sort and never opened.
+pub fn Types.of_file(t: Types, path: str) -> str needs { folio.sys.Sys } {
+    let mode = match folio.sys.stat(path) { .Some(s) => s.mode & 0o170000, .None => 0 }
+    match mode {
+        0o040000 => return FOLDER,
+        0o020000 => return "inode/chardevice",
+        0o060000 => return "inode/blockdevice",
+        0o010000 => return "inode/fifo",
+        0o140000 => return "inode/socket",
+        _ => {},
+    }
+    let f = t.find(folio.text.name_of(path))
+    if f.all.len() == 1 || mode == 0 { return t.pick(f) }
+    let (sniffed, sure) = t.sniff(folio.sys.read_file(path, HEAD).view_of())
+    if sure > 0 {
+        for n in f.best { if t.written(n) == sniffed { return sniffed } }
+        for n in f.all { let mime = t.written(n); if t.inherits(mime, sniffed) { return mime } }
+        if f.all.is_empty() { return sniffed }
+    }
+    t.pick(f)
+}
+/// The type of a file whose name told `mime`: what is in it is looked at only when the name said nothing.
+pub fn Types.sniffed(t: Types, path: str, mime: str) -> str needs { folio.sys.Sys } {
+    let file = match folio.sys.stat(path) { .Some(s) => s.is_file(), .None => false }
+    if mime != UNKNOWN || !file { return mime.clone() }
+    t.by_content(folio.sys.read_file(path, HEAD).view_of())
+}
+
+// ---- what a type is called
+
+/// What a type is called in a language ("pt-BR"): "PDF document". It reads a small file, so keep
+/// the answer.
+pub fn Types.title(t: Types, mime: str, language: str) -> str needs { folio.sys.Sys } {
+    // The database has Norwegian under the name of its common written form.
+    let exact = if language == "no" { "nb" } else { std.text.replace(language, "-", "_") }
+    let base = folio.text.before(exact, "_")
+    let mime = t.unaliased(mime)
+    for s in t.sources {
+        let text = folio.sys.read_text("${s.dir}/${std.text.ascii_lower_str(mime.clone())}.xml")
+        let plain = ""
+        let near = ""
+        for part in std.text.split(text, "<comment") {
+            let head = folio.text.before(part, ">")
+            let said = unescaped(folio.text.before(folio.text.after(part, ">"), "</comment>"))
+            let lang = std.text.replace(folio.text.before(folio.text.after(head, "xml:lang=\""), "\""), "-", "_")
+            if head.starts_with("?xml") || head.starts_with("<") { continue }
+            if lang == exact { return said }
+            if lang == base { near = said } else if lang.is_empty() { plain = said }
+        }
+        if !near.is_empty() { return near }
+        if !plain.is_empty() { return plain }
+    }
+    mime
+}
+/// What the five entities of XML stand for.
+pub fn unescaped(s: str) -> str {
+    let s = s.clone()
+    if !s.contains("&") { return s }
+    for (entity, c) in [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")] { s = std.text.replace(s, entity, c) }
+    s
+}
+
+/// Whether a file fits what a file chooser asks for: patterns for names, types, or groups of types
+/// such as `image/*`. An empty list asks for nothing.
+pub fn Types.accepts(t: Types, filter: [str], name: str, mime: str) -> bool {
+    if filter.is_empty() { return true }
+    for f in filter {
+        if f == "*/*" || !f.contains("/") && matches(f, name) { return true }
+        if f.ends_with("/*") {
+            let group: view str = f[..f.len() - 1]
+            for a in t.ancestry(mime) { if a.starts_with(group) { return true } }
+        } else if f.contains("/") && t.inherits(mime, f) { return true }
+    }
+    false
+}
+
+// ---- kinds
+
+/// What Folio takes a file for: it picks the icon, groups a folder and says how a preview is made.
+/// The last three are links that lead nowhere.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Folder, Image, Video, Audio, Pdf, Font, Text, Code, Spreadsheet, Presentation, Document,
+    Database, Package, Disc, Archive, Executable, Other, Broken, Loop, Unreadable,
+}
+/// Its name in small letters, as icons and settings have it: "folder".
+pub fn Kind.name(k: Kind) -> str { std.text.ascii_lower_str(folio.text.after("$k", ".")) }
+/// Whether it is a link that can't be followed.
+pub fn Kind.is_dead(k: Kind) -> bool { k is .Broken | .Loop | .Unreadable }
+/// The kind of a link that can't be followed, from the error's number.
+pub fn dead_link(error: i64) -> Kind {
+    match if error < 0 { 0 - error } else { error } { 40 => .Loop, 13 | 1 => .Unreadable, _ => .Broken }
+}
+
+/// Endings the database has no type for.
+priv fn kind_of_ending(extension: str) -> Kind {
+    match std.text.ascii_lower_str(extension) {
+        "zig" | "jsx" | "vue" | "svelte" | "swift" | "bash" | "zsh" | "ini" | "conf" | "cfg" | "env" => .Code,
+        "sqlite" | "db" | "accdb" => .Database,
+        "otf" | "pcf" => .Font,
+        "vhd" => .Disc,
+        _ => .Other,
+    }
+}
+
+/// The kind of a type; `extension` is asked for what the database doesn't know.
+pub fn Types.kind_of(t: Types, mime: str, extension: str = "") -> Kind {
+    let at = std.text.find(mime, "/") catch { std.NotFound { .. } => return .Other }
+    let rest: view str = mime[at + 1..]
+    let known: Option<Kind> = match mime[..at] {
+        "image" => return .Image,
+        "video" => return .Video,
+        "audio" => return .Audio,
+        "font" => return .Font,
+        "text" => kind_of_text(rest),
+        "application" => kind_of_application(rest),
+        "inode" if rest == "directory" => return .Folder,
+        _ => .None,
+    }
+    if known is .Some(k) { return k }
+    if mime == UNKNOWN || mime == "application/x-zerosize" { return kind_of_ending(extension) }
+    if rest.starts_with("font-") || rest.starts_with("x-font-") { return .Font }
+    if rest.ends_with("-compressed-tar") { return .Archive }
+    let marked = mime.starts_with("text/x-")
+    if !t.inherits(mime, TEXT) { return if mime.starts_with("text/") && !marked { .Text } else { .Other } }
+    if marked || mime.ends_with("+json") || mime.ends_with("+xml") || mime.ends_with("+yaml") { .Code } else { .Text }
+}
+priv fn kind_of_text(rest: str) -> Option<Kind> {
+    match rest {
+        "csv" | "tab-separated-values" => .Some(.Spreadsheet),
+        "rtf" => .Some(.Document),
+        // Binary, whatever their names say.
+        "x-devicetree-binary" | "x-gcode-gx" => .Some(.Other),
+        // Prose among the text/x- types, which are code else.
+        "plain" | "markdown" | "x-log" | "x-readme" | "x-rst" | "x-authors" | "x-changelog" | "x-copying" | "x-credits"
+        | "x-install" | "x-todo-txt" | "x-nfo" | "x-setext" | "x-txt2tags" | "x-uri" | "x-lrc" | "x-microdvd" | "x-mpl2"
+        | "x-mpsub" | "x-ssa" | "x-subviewer" => .Some(.Text),
+        // Some of these the database calls programs rather than texts.
+        "css" | "html" | "javascript" | "jscript" | "julia" | "rust" | "sgml" | "slint" | "tcl" | "vbscript"
+        | "vnd.trolltech.linguist" | "xml" | "yaml" | "x-shellscript" | "x-sh" | "x-csh" | "x-awk" | "x-gawk" | "x-nawk"
+        | "x-sed" | "x-gradle" => .Some(.Code),
+        _ => .None,
+    }
+}
+priv fn kind_of_application(rest: str) -> Option<Kind> {
+    match rest {
+        "pdf" => .Some(.Pdf),
+        "vnd.oasis.opendocument.spreadsheet" | "vnd.oasis.opendocument.spreadsheet-flat-xml"
+        | "vnd.openxmlformats-officedocument.spreadsheetml.sheet" | "vnd.ms-excel" | "vnd.ms-excel.sheet.macroEnabled.12"
+        | "vnd.apple.numbers" | "x-gnumeric" => .Some(.Spreadsheet),
+        "vnd.oasis.opendocument.presentation" | "vnd.oasis.opendocument.presentation-flat-xml"
+        | "vnd.openxmlformats-officedocument.presentationml.presentation" | "vnd.ms-powerpoint"
+        | "vnd.ms-powerpoint.presentation.macroEnabled.12" | "vnd.apple.keynote" => .Some(.Presentation),
+        "vnd.oasis.opendocument.text" | "vnd.oasis.opendocument.text-flat-xml"
+        | "vnd.openxmlformats-officedocument.wordprocessingml.document" | "msword" | "vnd.ms-word" | "rtf" | "epub+zip"
+        | "vnd.apple.pages" | "x-abiword" | "x-fictionbook+xml" => .Some(.Document),
+        "vnd.ms-fontobject" => .Some(.Font),
+        "vnd.sqlite3" | "x-sqlite3" | "x-sqlite2" | "vnd.ms-access" | "x-msaccess" | "x-dbf" | "x-lmdb" => .Some(.Database),
+        "vnd.debian.binary-package" | "x-rpm" | "vnd.appimage" | "x-iso9660-appimage" | "vnd.flatpak" | "vnd.flatpak.ref"
+        | "vnd.flatpak.repo" | "vnd.android.package-archive" | "x-alpine-package-keeper-package" | "x-msi" | "vnd.snap" => .Some(.Package),
+        "x-iso9660-image" | "x-cd-image" | "x-raw-disk-image" | "vnd.efi.img" | "vnd.efi.iso" | "x-apple-diskimage"
+        | "x-qemu-disk" | "x-vmdk-disk" | "x-vhdx-disk" | "x-vhd-disk" | "x-nrg" | "x-cue" => .Some(.Disc),
+        "zip" | "x-tar" | "gzip" | "x-xz" | "x-bzip2" | "zstd" | "x-lz4" | "x-lzip" | "x-lzma" | "x-7z-compressed" | "vnd.rar"
+        | "x-rar" | "vnd.ms-cab-compressed" | "x-cpio" => .Some(.Archive),
+        "x-executable" | "x-pie-executable" | "x-sharedlib" | "x-ms-dos-executable" | "vnd.microsoft.portable-executable"
+        | "x-msdownload" | "x-dosexec" | "x-mach-binary" | "x-object" => .Some(.Executable),
+        "json" | "json5" | "toml" | "yaml" | "x-yaml" | "xml" | "javascript" | "x-javascript" | "ecmascript" | "typescript"
+        | "x-shellscript" | "x-ruby" | "x-perl" | "x-php" | "sql" | "x-bat" | "x-powershell" | "x-fishscript" | "x-nuscript"
+        | "x-gdscript" | "x-godot-shader" | "vnd.dart" | "vnd.coffeescript" | "x-desktop" | "x-m4" | "x-asp" | "xsd" => .Some(.Code),
+        _ => .None,
+    }
+}
+/// The kind once a file was looked into: what is in it wins if it tells more than the name did.
+pub fn Types.refined(t: Types, kind: Kind, sniffed: str, extension: str) -> Kind {
+    let told = t.kind_of(sniffed, extension)
+    if kind is .Other | .Text || !(told is .Other | .Text) { told } else { kind }
+}
+
+test "a pattern fits a name" {
+    assert matches("*.tar.gz", "a.TAR.gz") && !matches("*.C", "a.c", false) && matches("*", "") && !matches("a", "")
+    assert matches("*.so.[0-9]*", "libx.so.1.2") && !matches("*.so.[0-9]*", "libx.so.a") && matches("[!a]?c", "xyc") && !matches("[!a]?c", "ayc")
+    assert matches("a*b*c", "aXbYbZc") && !matches("a*b*c", "aXbY") && matches("[", "[")
+}
+
+test "types by name, content and both, as Qt tells them" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let t = Types.load(["/usr/share"])
+        for (name, mime) in [("CMakeLists.txt", "text/x-cmake"), ("Makefile", "text/x-makefile"), ("README.md", "text/markdown"), ("archive.tar.gz", "application/x-compressed-tar"),
+            ("icon.svg.gz", "image/svg+xml-compressed"), ("main.C", "text/x-c++src"), ("main.c", "text/x-csrc"), ("PHOTO.JPG", "image/jpeg"), ("notes.txt~", "application/x-trash"),
+            ("001.vdr", "video/mpeg"), ("x.unheard", UNKNOWN), ("", UNKNOWN), (".txt", UNKNOWN), ("ä.png", "image/png")] { assert t.by_name(name) == mime }
+        assert t.by_content(b"%PDF-1.4\n") == "application/pdf" && t.by_content(b"hello\n") == TEXT && t.by_content(b"a\x00b") == UNKNOWN && t.by_content([]) == "application/x-zerosize"
+        assert t.inherits("text/x-csrc", TEXT) && t.inherits("application/x-pdf", "application/pdf") && !t.inherits("image/png", TEXT) && t.inherits("image/svg+xml", "application/xml")
+        let dir = std.test.TempDir.new_in("/tmp", "folio-mime")?
+        let d = std.test.TempDir.path(dir).clone()
+        assert folio.sys.replace_file("$d/picture", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") == 0 && folio.sys.replace_file("$d/empty", []) == 0
+        assert t.of_file("$d/picture") == "image/png" && t.sniffed("$d/picture", UNKNOWN) == "image/png" && t.sniffed("$d/picture", TEXT) == TEXT
+        assert t.of_file("$d/empty") == "application/x-zerosize" && t.of_file(d) == FOLDER && t.of_file("/dev/null") == "inode/chardevice" && t.of_file("$d/gone.txt") == TEXT
+        std.test.TempDir.close(move dir)?
+    } }
+}
+
+test "a user's directory adds types, renames them and takes rules away" {
+    provide { std.Unsafe } { provide { folio.sys.Sys, std.sys.Host } {
+        let dir = std.test.TempDir.new_in("/tmp", "folio-mime")?
+        let d = std.test.TempDir.path(dir).clone()
+        assert folio.sys.make_dirs("$d/mime/packages") == 0
+        let xml = """
+            <?xml version="1.0"?><mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+            <mime-type type="application/x-folio"><comment>Folio &amp; more</comment><comment xml:lang="de">Folio-Datei</comment><comment xml:lang="pt_BR">Arquivo</comment><glob pattern="*.folio.png"/></mime-type>
+            <mime-type type="text/x-csrc"><comment>C</comment><glob-deleteall/><glob pattern="*.cee"/></mime-type></mime-info>
+            """
+        assert folio.sys.replace_file("$d/mime/packages/folio.xml", xml) == 0
+        assert folio.child.run(["update-mime-database", "$d/mime"]).code == 0
+        let t = Types.load([d.clone(), "/usr/share"])
+        assert t.by_name("a.folio.png") == "application/x-folio" && t.by_name("a.png") == "image/png"
+        assert t.by_name("a.cee") == "text/x-csrc" && t.by_name("a.c") != "text/x-csrc"
+        assert t.title("application/x-folio", "en") == "Folio & more" && t.title("application/x-folio", "de") == "Folio-Datei" && t.title("application/x-folio", "pt-BR") == "Arquivo"
+        assert t.title("application/pdf", "en") == "PDF document" && t.title("application/x-pdf", "de") == "PDF-Dokument" && t.title("no/such", "en") == "no/such"
+        // Bytes that are no cache, and none at all, know nothing and break nothing.
+        assert folio.sys.replace_file("$d/mime/mime.cache", b"\x00\x01\x00\x02\xff\xff\xff\xff\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10\x00\x00\x00\x10") == 0
+        assert Types.load([d.clone()]).by_name("a.png") == UNKNOWN && Types.load([]).by_content(b"text") == TEXT
+        std.test.TempDir.close(move dir)?
+    } }
+}
+
+test "kinds" {
+    provide { std.Unsafe } { provide { folio.sys.Sys } {
+        let t = Types.load(["/usr/share"])
+        for (name, kind) in [("bundle.zip", Kind.Archive), ("backup.tar.gz", .Archive), ("ubuntu.iso", .Disc), ("raspios.img", .Disc), ("script.py", .Code), ("main.cpp", .Code),
+            ("config.json", .Code), ("main.zig", .Code), ("table.csv", .Spreadsheet), ("budget.xlsx", .Spreadsheet), ("deck.pptx", .Presentation), ("essay.docx", .Document),
+            ("mono.ttf", .Font), ("app.sqlite3", .Database), ("pkg.deb", .Package), ("tool.AppImage", .Package), ("notes.txt", .Text), ("readme.md", .Text), ("a.PDF", .Pdf),
+            ("a.jpg", .Image), ("a.mkv", .Video), ("a.flac", .Audio), ("a.svg", .Image), ("x", .Other)] { assert t.kind_of(t.by_name(name), folio.text.extension(name)) == kind }
+        for (mime, kind) in [(FOLDER, Kind.Folder), ("application/x-bzip2-compressed-tar", .Archive), ("application/java-archive", .Other), ("text/x-devicetree-binary", .Other),
+            ("application/vnd.ms-visio.drawing.main+xml", .Other), ("application/x-font-pcf", .Font), ("text/x-log", .Text), ("text/x-nix", .Code), ("application/x-php", .Code),
+            ("application/x-sharedlib", .Executable), ("application/gpx+xml", .Code), ("inode/symlink", .Other), (UNKNOWN, .Other)] { assert t.kind_of(mime) == kind }
+        assert t.kind_of(UNKNOWN, "ZIG") == .Code && t.kind_of(UNKNOWN, "db") == .Database
+        assert t.refined(.Other, "image/png", "") == .Image && t.refined(.Code, TEXT, "zig") == .Code && t.refined(.Text, "application/zip", "txt") == .Archive
+        assert dead_link(-40) == .Loop && dead_link(13) == .Unreadable && dead_link(-2) == .Broken && Kind.Loop.is_dead() && Kind.Pdf.name() == "pdf"
+        assert t.accepts([], "a", TEXT) && t.accepts(["*.PNG"], "a.png", "image/png") && t.accepts(["image/*"], "a", "image/png") && t.accepts(["text/plain"], "a.c", "text/x-csrc")
+        assert !t.accepts(["*.png", "video/*"], "a.txt", TEXT) && t.accepts(["text/*"], "a.svg", "image/svg+xml") && t.accepts(["*/*"], "a", UNKNOWN)
+    } }
+}
