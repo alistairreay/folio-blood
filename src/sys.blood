@@ -128,6 +128,7 @@ pub shareable extern service Sys {
     priv fn listxattr_c(@ptr path: [u8], @ptr mut list: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "llistxattr"
     priv fn getxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr mut value: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "lgetxattr"
     priv fn setxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], n: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
+    priv fn strerror_c(code: i32) -> std.ffi.CSize = "strerror"
     priv fn realpath_c(@ptr path: [u8], out: std.ffi.CSize) -> std.ffi.CSize = "realpath"
     priv fn free_c(at: std.ffi.CSize) = "free"
     priv fn spawnp_c(mut pid: i32, @ptr program: [u8], actions: Opaque, attr: Opaque, @ptr argv: [u8], @ptr envp: [u8]) -> i32 = "posix_spawnp"
@@ -490,6 +491,9 @@ pub fn attribute(path: str, name: str) -> Option<std.bytes.Bytes> needs { Sys } 
     .Some(b)
 }
 pub fn set_attribute(path: str, name: str, v: [u8]) -> i64 needs { Sys } { Sys.setxattr_c("$path\0", "$name\0", v, size(v.len()), 0).to_i64() catch { std.os.Errno { code } => bad(code) } }
+
+/// What the C library calls an errno, which may be negative.
+pub fn reason(code: i64) -> str needs { Sys } { text_at(Sys.strerror_c((if code < 0 { 0 - code } else { code }).to_i32()).to_u64()) }
 
 // ---- memory
 
