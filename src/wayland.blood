@@ -28,10 +28,9 @@ pub enum Event {
     Active { on: bool },
     Motion { x: f64, y: f64 },
     Leave,
-    /// `at` is the time in milliseconds that the device gave, here and below.
-    Button { button: u32, down: bool, at: u32 },
+    Button { button: u32, down: bool, x: f64, y: f64 },
     /// By how much to scroll. `clicks` are those of a wheel, in 120ths. `stop` says that fingers
-    /// left the touchpad.
+    /// left the touchpad. `at` is the time in milliseconds that the device gave, here and below.
     Scroll { x: f64, y: f64, clicks_x: i32, clicks_y: i32, stop: bool, at: u32 },
     TouchDown { id: i32, x: f64, y: f64, at: u32 },
     TouchMove { id: i32, x: f64, y: f64, at: u32 },
@@ -676,7 +675,7 @@ priv fn Window.pointer_event(mut w: Window, op: u32, d: [u8]) needs { folio.sys.
             w.serial = get(d, 0)
             if get(d, 12) == 1 { w.pressed = w.serial }
             let button = match get(d, 8) { 0x110 => LEFT, 0x111 => RIGHT, 0x112 => MIDDLE, 0x113 | 0x116 => BACK, 0x114 | 0x115 => FORWARD, _ => return }
-            w.tell(.Button { button, down: get(d, 12) == 1, at: get(d, 4) })
+            w.tell(.Button { button, down: get(d, 12) == 1, x: w.mouse.0, y: w.mouse.1 })
         },
         // A frame holds all that happened at once.
         4 => {

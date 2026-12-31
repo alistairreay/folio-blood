@@ -229,7 +229,7 @@ priv fn App.event(mut a: App, i: u64, e: folio.wayland.Event) needs { folio.sys.
         .Active { on } => { a.wins[i].active = on; if on { a.last = a.wins[i].id; a.wins[i].front.touch(); a.desk.settings.refresh(); a.same_order() } else { a.wins[i].held = .None } },
         .Motion { x, y } => { folio.hand.motion(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y); a.wins[i].window.point(folio.hand.shape(a.wins[i].front, a.wins[i].hand)) },
         .Leave => folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand),
-        .Button { button, down, .. } => a.button(i, button, down),
+        .Button { button, down, x, y } => a.button(i, button, down, x, y),
         .Scroll { x, y, clicks_x, clicks_y, stop, at } => { let seen = a.wins[i].window.seen_at(); folio.hand.scroll(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y, clicks_x, clicks_y, stop, at, seen) },
         .TouchDown { id, x, y, .. } => folio.hand.press(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y, id),
         .TouchMove { id, x, y, at } => folio.hand.touch_move(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, id, x, y, at),
@@ -257,14 +257,13 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
     if !a.wins[i].front.pop.is_open() { return false }
     if a.wins[i].hand.rests() && (e is .TouchMove { .. } || e is .TouchUp { .. } || e is .TouchCancel) { return false }
     let whole = a.whole(i)
-    let (x, y) = a.wins[i].window.mouse
     match e {
         .Motion { x, y } => {
             folio.hand.leave(mut a.wins[i].front, mut a.wins[i].hand)
             a.wins[i].front.top_motion(mut a.kit, x, y, whole)
             a.wins[i].window.point(if a.wins[i].front.pop.is_text() { .Beam } else { .Arrow })
         },
-        .Button { button, down, .. } => {
+        .Button { button, down, x, y } => {
             if button != folio.wayland.LEFT && button != folio.wayland.RIGHT { return true }
             if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
             a.wins[i].front.top_release(x, y)
@@ -302,8 +301,7 @@ priv fn App.top_key(mut a: App, i: u64, stroke: folio.keyboard.Stroke) needs { f
     a.wins[i].front.pop.key(mut a.kit, mut a.desk, stroke, whole, a.wins[i].window.mouse)
 }
 
-priv fn App.button(mut a: App, i: u64, button: u32, down: bool) needs { folio.sys.Sys } {
-    let (x, y) = a.wins[i].window.mouse
+priv fn App.button(mut a: App, i: u64, button: u32, down: bool, x: f64, y: f64) needs { folio.sys.Sys } {
     match button {
         folio.wayland.LEFT => if down { folio.hand.press(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk, x, y) } else { folio.hand.release(mut a.wins[i].front, mut a.wins[i].hand, mut a.kit, mut a.desk) },
         folio.wayland.RIGHT => if down { folio.hand.menu(mut a.wins[i].front, mut a.wins[i].hand, mut a.desk, x, y) },
