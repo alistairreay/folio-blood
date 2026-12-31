@@ -634,7 +634,8 @@ priv fn Front.draw_details(mut f: Front, mut k: folio.kit.Kit, i: u64, scale: f6
     let n = layer(i, DETAILS)
     // They have one place to be drawn in, and that is the sheet while it shows.
     if folio.sheet.covers(f, i) { f.scene.layers[n].shown = false; return }
-    let (at, view) = (f.halves[i].pane.details, f.halves[i].pane.view)
+    // Beside the columns they scroll with those, and beside a grid or a list they have their own room.
+    let (at, view) = (f.halves[i].pane.details, if f.halves[i].pane.mode == .Columns { f.halves[i].pane.view } else { f.halves[i].box })
     let look = folio.details.Look { place: if f.halves[i].pane.mode == .Columns { .Column } else { .Side }, epoch: f.epoch, over, keyed, free: f.halves[i].free, chooser: f.chooser }
     f.halves[i].details.draw(mut f.scene.layers[n], mut k, at, view, look, scale)
 }
