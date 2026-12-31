@@ -27,7 +27,6 @@ pub struct Column {
     pub drawn: Drawn = Drawn {},
     /// Until when the scroll bar shows, whether it is held, and how it was drawn.
     pub bar_until: i64 = 0,
-    pub version: u64 = 1,
     pub held: bool = false,
     pub bar_drawn: i32 = 0,
     revealed: bool = false,

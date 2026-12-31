@@ -130,6 +130,7 @@ pub shareable extern service Sys {
     priv fn listxattr_c(@ptr path: [u8], @ptr mut list: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "llistxattr"
     priv fn getxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr mut value: [u8], n: std.ffi.CSize) -> std.ffi.CSsize fails { std.os.Errno } = "lgetxattr"
     priv fn setxattr_c(@ptr path: [u8], @ptr name: [u8], @ptr value: [u8], n: std.ffi.CSize, flags: i32) -> i32 fails { std.os.Errno } = "lsetxattr"
+    priv fn getenv_c(@ptr name: [u8]) -> std.ffi.CSize = "getenv"
     priv fn strerror_c(code: i32) -> std.ffi.CSize = "strerror"
     priv fn realpath_c(@ptr path: [u8], out: std.ffi.CSize) -> std.ffi.CSize = "realpath"
     priv fn free_c(at: std.ffi.CSize) = "free"
@@ -533,6 +534,13 @@ pub fn advise(fd: i32, from: i64, n: i64, advice: i32) needs { Sys } { let _ = S
 pub fn here() -> str needs { Sys } { read_link("/proc/self/cwd") }
 pub fn go(path: str) needs { Sys } { let _ = Sys.chdir_c("$path\0") catch { std.os.Errno { .. } => 0i32 } }
 
+/// A variable of the environment that isn't empty. For threads too: nothing here changes any.
+pub fn env(name: str) -> Option<str> needs { Sys } {
+    let at = Sys.getenv_c("$name\0").to_u64()
+    if at == 0 { return .None }
+    let v = text_at(at)
+    if v.is_empty() { .None } else { .Some(v) }
+}
 /// What the C library calls an errno, which may be negative.
 pub fn reason(code: i64) -> str needs { Sys } { text_at(Sys.strerror_c((if code < 0 { 0 - code } else { code }).to_i32()).to_u64()) }
 

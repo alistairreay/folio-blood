@@ -338,6 +338,10 @@ priv fn Common.of(c: Common, w: Which, over: Over, half: u64, next: str, keyboar
     folio.rows.Look { zoom: c.zoom, detailed: c.mode == .List, tree: false, chevron: c.mode == .Columns, trail: next.clone(), cursor: c.cursor && w == .Here, hover, hover_arrow: arrow, now: c.now, cut: c.cut.clone() }
 }
 
+/// The row a list's layer begins with. It stays the same for thousands of rows, so that those keep
+/// their places in the layer; but not for all, since the graphics processor counts to 32767.
+priv fn base(from: u64, high: f64, scale: f64) -> u64 { let n = (16384.0 / (high * scale)).floor().to_u64(); from / n * n }
+
 /// Draws a list if its layer does not hold what is to be seen, and moves it where it belongs.
 priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, mut c: folio.pane.Column, g: folio.pane.Grid, mode: folio.pane.Mode, view: folio.scene.Box, move look: folio.rows.Look, epoch: u64, fresh: bool, scale: f64) needs { folio.sys.Sys } {
     let high = g.high
@@ -350,7 +354,7 @@ priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, 
     look.drop = c.drop
     let state = folio.pane.Drawn {
         version: c.folder.version, from: c.drawn.from, end: c.drawn.end, hover: look.hover, arrow: look.hover_arrow, drop: c.drop,
-        look: stir(stir(stir(epoch, if look.cursor { 1 } else { 0 }), look.cut.len()), k.ink.masks.generation.to_u64()) | 1, wide: (wide * 8.0).to_i32(),
+        look: stir(stir(stir(epoch, if look.cursor { 1 } else { 0 }), look.cut.len()), k.fresh) | 1, wide: (wide * 8.0).to_i32(),
     }
     if fresh || state != c.drawn || first < c.drawn.from || last > c.drawn.end {
         // As many rows again as are seen lie ready above and below.
@@ -367,14 +371,14 @@ priv fn list(mut layers: Vec<folio.scene.Layer>, at: u64, mut k: folio.kit.Kit, 
             let x = layers[at].px(if k.words.mirrored { 0.0 - 1.0 } else { wide })
             layers[at].fill(folio.scene.Area { x0: x, y0: -8000, x1: x + layers[at].hair(), y1: 20000 }, folio.theme.over(k.theme.ground, k.theme.ink, 0.1))
         }
-        if mode == .Grid { folio.tiles.draw(mut layers[at], mut k, c.folder, look, g, wide, state.from, state.end) }
-        else { folio.rows.draw(mut layers[at], mut k, c.folder, look, wide, state.from, state.end) }
+        if mode == .Grid { folio.tiles.draw(mut layers[at], mut k, c.folder, look, g, wide, base(state.from, high, scale), state.from, state.end) }
+        else { folio.rows.draw(mut layers[at], mut k, c.folder, look, wide, base(state.from, high, scale), state.from, state.end) }
     }
     layers[at].shown = true
     let clip = folio.scene.box(c.box.x - (if line && k.words.mirrored { 1.0 } else { 0.0 }), c.box.y, wide + (if line { 1.0 } else { 0.0 }), c.box.h)
     let area = layers[at].area(clip).and(layers[at].area(view))
     layers[at].box = area
-    layers[at].at = folio.scene.Spot { x: layers[at].px(c.box.x), y: layers[at].px(c.box.y) + layers[at].px(c.drawn.from.to_f64() * high) - layers[at].px(c.scroll.at) }
+    layers[at].at = folio.scene.Spot { x: layers[at].px(c.box.x), y: layers[at].px(c.box.y) + layers[at].px(base(c.drawn.from, high, scale).to_f64() * high) - layers[at].px(c.scroll.at) }
 
     // The scroll bar is drawn once and then only moved.
     let tall = folio.rows.bar_height(c.box.h, c.scroll.most)

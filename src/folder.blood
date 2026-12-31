@@ -328,6 +328,7 @@ pub fn Folder.done(mut f: Folder, tag: u64, move answer: folio.jobs.Answer, last
             f.news.push(.Loaded)
             f.count_folders(std.mem.replace(mut f.recount, false))
         },
+        _ => {},
     }
 }
 priv fn Folder.remember(f: Folder, mut cache: Cache) {
@@ -613,6 +614,7 @@ priv fn settle(mut f: Folder, now: i64, mut cache: Cache) needs { folio.sys.Sys 
                     f.done(tag, .Counted(all), false, now, mut cache)
                     f.done(tag, .Done, true, now, mut cache)
                 },
+                _ => {},
             }
         }
     }

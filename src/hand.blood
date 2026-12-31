@@ -573,7 +573,7 @@ pub fn due(mut f: folio.front.Front, h: Hand, now: i64) -> i64 {
     }
     out
 }
-priv fn fade(mut c: folio.pane.Column, now: i64) -> i64 { if c.bar_until != 0 && !c.held && now >= c.bar_until { c.bar_until = 0; c.version += 1 }; if c.held { 0 } else { c.bar_until } }
+priv fn fade(mut c: folio.pane.Column, now: i64) -> i64 { if c.bar_until != 0 && !c.held && now >= c.bar_until { c.bar_until = 0 }; if c.held { 0 } else { c.bar_until } }
 
 // ---- the bar
 
