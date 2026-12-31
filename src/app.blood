@@ -167,7 +167,6 @@ fn App.show_in(mut a: App, mut f: folio.front.Front, path: str, within: bool) ne
     let there = view || folio.sys.exists(if within { folio.text.parent_of(path) } else { path.clone() })
     if !there || view || !within && folio.sys.is_dir(path) {
         let to = if there { path.clone() } else { a.desk.home.clone() }
-        f.halves[0].pane.begin_at(to)
         f.halves[0].pane.navigate(mut a.desk, to)
         return
     }

@@ -462,7 +462,7 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
 
     for i in 0..p.trail.len() {
         let x = i.to_f64() * p.step - from
-        p.trail[i].box = folio.scene.box(view.x + x, view.y, across, view.h)
+        p.trail[i].box = k.side(folio.scene.box(view.x + x, view.y, across, view.h), view)
         let near = x + across > 0.0 - across && x < view.w + across
         if near && !p.trail[i].asked {
             // It is read now for the first time.
@@ -477,13 +477,13 @@ pub fn Pane.arrange(mut p: Pane, mut d: folio.desk.Desk, k: folio.kit.Kit, view:
             p.trail[i].revealed = true
         }
     }
-    p.here.box = folio.scene.box(view.x + start - from, view.y, across, view.h)
+    p.here.box = k.side(folio.scene.box(view.x + start - from, view.y, across, view.h), view)
     fit(mut p.here, p.grid)
     if old.high != p.grid.high || resized { p.reveal_cursor() }
     let x = view.x + start + p.step - from
-    p.inside.box = if into.is_empty() { folio.scene.box(0.0, 0.0, 0.0, 0.0) } else { folio.scene.box(x, view.y, across, view.h) }
+    p.inside.box = if into.is_empty() { folio.scene.box(0.0, 0.0, 0.0, 0.0) } else { k.side(folio.scene.box(x, view.y, across, view.h), view) }
     fit(mut p.inside, p.grid)
-    p.details = if into.is_empty() && room { folio.scene.box(x, view.y, wide, view.h) } else { folio.scene.box(x, view.y, 0.0, 0.0) }
+    p.details = k.side(folio.scene.box(x, view.y, if into.is_empty() && room { wide } else { 0.0 }, if into.is_empty() && room { view.h } else { 0.0 }), view)
 }
 priv fn fit(mut c: Column, g: Grid) {
     let n = c.folder.count().to_i64()

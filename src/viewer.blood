@@ -576,7 +576,7 @@ pub fn View.motion(mut v: View, mut k: folio.kit.Kit, x: f64, y: f64) needs { fo
     let (dx, dy) = (x - v.hand.x, y - v.hand.y)
     v.hand.x = x
     v.hand.y = y
-    if v.pop.help { let whole = v.whole(); v.pop.motion(v.scene, TOP, mut k, x, y, whole); v.dirty = true; return }
+    if v.pop.help { v.pop.motion(v.scene, TOP, mut k, x, y, v.now); v.dirty = true; return }
     let far = (x - v.hand.x0).abs() + (y - v.hand.y0).abs()
     match v.hand.doing {
         .Nothing => { let over = v.under(x, y); v.point_at(over) },

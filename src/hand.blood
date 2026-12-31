@@ -541,6 +541,8 @@ pub fn scroll(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: 
     }
     let down = under_finger(f, over)
     let across: Rolls = match down { .List(i, _) if f.halves[i].pane.mode == .Columns => .Across(i), .Across(i) => .Across(i), _ => .Nothing }
+    // Columns that go on to the left scroll the other way.
+    let (x, clicks_x) = if f.is_mirrored() { (0.0 - x, 0 - clicks_x) } else { (x, clicks_x) }
     if down is .Across(_) { down = .Nothing }
     h.path = ""
     if clicks_x != 0 || clicks_y != 0 {
@@ -572,7 +574,7 @@ pub fn scroll(mut f: folio.front.Front, mut h: Hand, mut d: folio.desk.Desk, x: 
 pub fn touch_move(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d: folio.desk.Desk, id: i32, x: f64, y: f64, at: u32) needs { folio.sys.Sys } {
     if id != h.finger || h.doing == .Nothing { return }
     let (dx, dy) = (x - h.x, y - h.y)
-    if h.doing == .Rolling { h.x = x; h.y = y; roll(mut f, h.rolls, if h.rolls is .Across(_) { 0.0 - dx } else { 0.0 - dy }, at, d.now); return }
+    if h.doing == .Rolling { h.x = x; h.y = y; roll(mut f, h.rolls, if h.rolls is .Across(_) { if f.is_mirrored() { dx } else { 0.0 - dx } } else { 0.0 - dy }, at, d.now); return }
     if h.doing == .Resting {
         if (x - h.x0).abs() + (y - h.y0).abs() >= FAR && h.over is .File(_, _, _, _) { f.pop.close(); h.doing = .Carrying }
         return
