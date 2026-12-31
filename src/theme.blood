@@ -1,0 +1,173 @@
+/// Omarchy's current theme: its colours, and how large text is.
+namespace folio.theme
+
+/// Used without Omarchy: a neutral dark surface with Omarchy's own yellow.
+priv const DEFAULTS: [(str, u32); 13] = [
+    ("accent", 0xffFFD60A), ("background", 0xff16161a), ("dark_background", 0xff111114), ("lighter_background", 0xff232329),
+    ("foreground", 0xffc8c8d0), ("bright_foreground", 0xffececf1), ("red", 0xfff7768e), ("yellow", 0xffe0af68), ("green", 0xff9ece6a),
+    ("blue", 0xff7aa2f7), ("magenta", 0xffbb9af7), ("cyan", 0xff7dcfff), ("orange", 0xffff9e64),
+]
+
+pub struct Theme {
+    pub light: bool = false,
+    pub accent: u32 = 0,
+    pub accent_ink: u32 = 0,
+    pub ground: u32 = 0,
+    pub dark: u32 = 0,
+    pub lighter: u32 = 0,
+    pub ink: u32 = 0,
+    pub bright: u32 = 0,
+    /// Metadata and labels.
+    pub second: u32 = 0,
+    pub tip: u32 = 0,
+    pub tip_ink: u32 = 0,
+    /// A folder's card.
+    pub folder: u32 = 0,
+    pub red: u32 = 0,
+    pub green: u32 = 0,
+    pub yellow: u32 = 0,
+    /// How large text is, next to what Folio is drawn for.
+    pub text: f64 = 1.0,
+    /// How round corners are, as Hyprland's windows have them.
+    pub radius: f64 = 0.0,
+    priv named: Vec<(str, u32)> = [],
+}
+
+pub fn Theme.new() -> Theme {
+    let t = Theme {}
+    t.settle()
+    t
+}
+
+/// A colour by its name in the theme's file.
+pub fn Theme.color(t: Theme, name: str) -> u32 {
+    let base = if name.ends_with("background") { "background" } else if name.ends_with("foreground") { "foreground" } else { name.clone() }
+    for wanted in [name.clone(), base] { for (n, c) in t.named { if n == wanted { return c } } }
+    for (n, c) in DEFAULTS { if n == name { return c } }
+    0xff888888
+}
+
+/// Takes colours from the text of a colors.toml. Answers whether anything is different.
+pub fn Theme.read(mut t: Theme, text: str) -> bool {
+    let found: Vec<(str, u32)> = []
+    let light = false
+    for line in std.text.split(text, "\n") {
+        let .Some((name, value)) = assignment(line) else { continue }
+        if name == "mode" { if value == "light" { light = true }; continue }
+        if hex(value) is .Some(c) {
+            found.retain { old => old.0 != name }
+            found.push((name, c))
+        }
+    }
+    if found == t.named && light == t.light { return false }
+    t.named = move found
+    t.light = light
+    t.settle()
+    true
+}
+
+/// `name = "value"`, with either kind of quotes.
+priv fn assignment(line: str) -> Option<(str, str)> {
+    let .Some(at) = folio.text.first(line, "=") else { return .None }
+    let name = std.text.trim(line[0..at].clone())
+    let rest = std.text.trim(line[at + 1..].clone())
+    let d: [u8] = rest
+    if d.len() < 2 || d[0] != '"' && d[0] != '\'' { return .None }
+    let end = std.bytes.find_byte(d, 1, d.len(), d[0])
+    if end == d.len() { return .None }
+    .Some((name, rest[1..end].clone()))
+}
+
+/// `#rrggbb`.
+priv fn hex(s: str) -> Option<u32> {
+    let d: [u8] = s
+    if d.len() != 7 || d[0] != '#' { return .None }
+    let v: u32 = 0
+    for c in d[1..7] {
+        let k = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        v = v << 4 | k.to_u32()
+    }
+    .Some(0xff000000 | v)
+}
+
+/// The colours that follow from the theme's.
+priv fn Theme.settle(mut t: Theme) {
+    t.accent = t.color("accent")
+    t.ground = t.color("background")
+    t.dark = t.color("dark_background")
+    t.ink = t.color("foreground")
+    t.bright = t.color("bright_foreground")
+    t.red = t.color("red")
+    t.green = t.color("green")
+    t.yellow = t.color("yellow")
+    let lighter = t.color("lighter_background")
+    t.lighter = if (light_of(lighter) - light_of(t.ground)).abs() > 0.004 { lighter } else { mix(t.ground, t.ink, 0.08) }
+    t.accent_ink = if light_of(t.accent) > MIDDLE { 0xff000000 } else { 0xffffffff }
+    // Themes' own dim colours are often too faint for small text.
+    t.second = mix(t.ground, t.ink, 0.68)
+    // A tooltip is a small surface over the pane: darker in light themes, lighter in dark ones.
+    t.tip = readable(if t.light { t.dark } else { t.lighter }, t.ground, 1.4)
+    t.tip_ink = readable(t.ink, t.tip, 4.5)
+    t.folder = readable(t.lighter, t.ground, 1.4)
+}
+
+/// How bright a ground is on which black and white read equally well.
+priv const MIDDLE: f64 = 0.179
+
+priv fn part(c: u32, by: u32) -> f64 { (c >> by & 255).to_f64() / 255.0 }
+priv fn linear(v: f64) -> f64 { if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+priv fn light_of(c: u32) -> f64 { 0.2126 * linear(part(c, 16)) + 0.7152 * linear(part(c, 8)) + 0.0722 * linear(part(c, 0)) }
+priv fn ratio(a: u32, b: u32) -> f64 {
+    let x = light_of(a)
+    let y = light_of(b)
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+/// Between two colours, opaque.
+pub fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let out: u32 = 0xff000000
+    for by in [16u32, 8u32, 0u32] { out = out | ((part(a, by) * (1.0 - t) + part(b, by) * t) * 255.0 + 0.5).to_u32() << by }
+    out
+}
+/// A colour that lets the ground through, as it looks on that ground.
+pub fn over(ground: u32, color: u32, alpha: f64) -> u32 { mix(ground, color, alpha) }
+/// A colour that lets what is under it through.
+pub fn fade(color: u32, alpha: f64) -> u32 { color & 0xffffff | (alpha * 255.0 + 0.5).to_u32() << 24 }
+
+/// The ink if it reads well enough on the ground, else the least mix with black or white that does.
+priv fn readable(ink: u32, ground: u32, need: f64) -> u32 {
+    if ratio(ink, ground) >= need { return ink }
+    let toward: u32 = if light_of(ground) > MIDDLE { 0xff000000 } else { 0xffffffff }
+    for n in 1..256 {
+        let c = mix(ink, toward, n.to_f64() / 255.0)
+        if ratio(c, ground) >= need { return c }
+    }
+    toward
+}
+
+/// `base-size` below `[font]` in one of Omarchy's shell.toml, as a scale; 0 when it says nothing.
+pub fn shell_scale(text: str) -> f64 {
+    let inside = false
+    for line in std.text.split(text, "\n") {
+        let line = std.text.trim(folio.text.before(line, "#"))
+        if line.starts_with("[") { inside = line == "[font]"; continue }
+        if !inside || std.text.trim(folio.text.before(line, "=")) != "base-size" { continue }
+        let px = std.num.parse_f64_bytes(std.text.trim(folio.text.after(line, "="))) catch { _ => 0.0 }
+        return if px > 0.0 { std.num.clamp(px / 12.0, 0.75, 2.0) } else { 0.0 }
+    }
+    0.0
+}
+
+test "colours come from Omarchy's file" {
+    let t = Theme.new()
+    assert t.ground == 0xff16161a && t.accent_ink == 0xff000000
+    assert t.read("mode = 'light'\nbackground = \"#ffffff\"\n foreground=\"#101010\" # ink\naccent = \"#0000ff\"\nbad = \"#12\"\n")
+    assert t.light && t.ground == 0xffffffff && t.dark == 0xffffffff && t.accent_ink == 0xffffffff
+    assert ratio(t.tip, t.ground) >= 1.4 && ratio(t.tip_ink, t.tip) >= 4.5 && ratio(t.folder, t.ground) >= 1.4
+    assert !t.read("mode = 'light'\nbackground = \"#ffffff\"\nforeground=\"#101010\"\naccent = \"#0000ff\"")
+    assert mix(0xff000000, 0xffffffff, 0.5) == 0xff808080
+}
+test "the size of text comes from the shell's settings" {
+    assert shell_scale("[bar]\nbase-size = 40\n[font]\n# base-size = 9\nbase-size = 15 # large\n") == 1.25
+    assert shell_scale("[font]\nbase-size = 100") == 2.0 && shell_scale("base-size = 12") == 0.0 && shell_scale("[font]\nbase-size = x") == 0.0
+}

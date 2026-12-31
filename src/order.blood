@@ -1,0 +1,202 @@
+/// The order names are listed in, as a dictionary of the user's language has them: capitals and
+/// accents count last, and "9" comes before "10".
+///
+/// A name is turned into bytes that compare like the names do, once, and only those are compared.
+namespace folio.order
+
+pub struct Order {
+    /// The weight of each ASCII character; 0 for those that don't count.
+    priv ascii: Vec<u8> = [],
+    /// Letters this language has a place of its own for.
+    priv own: Vec<(u32, u8)> = [],
+    /// Two letters that count as one, such as "ch" in Czech.
+    priv pairs: Vec<(u8, u8, u8)> = [],
+}
+
+/// Everything that is no letter or digit, in the order of the Unicode collation.
+priv const MARKS: str = "\t\n\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+priv const SYMBOL: u8 = 0x3f
+priv const NUMBER: u8 = 0x40
+/// Letters are four apart, so that others fit between them.
+priv const A: u8 = 0x50
+priv const AFTER_Z: u8 = 0xb8
+priv const OTHER: u8 = 0xe0
+
+/// What each language puts in a place of its own: a letter, then those that follow it. Two letters
+/// that count as one are written with a dot after them.
+priv const PLACES: [(str, str); 22] = [
+    ("sv fi", "zåäö"), ("da nb nn no", "zæøå"), ("is", "aá dð eé ií oó uú yý zþæöå"), ("es gl", "nñ"),
+    ("pl", "aą cć eę lł nń oó sś zźż"), ("cs", "cč hch. rř sš zž"), ("sk", "aä cč hch. oô sš zž"),
+    ("hu", "ccs. ddz. ggy. lly. nny. oöő ssz. tty. uüű zzs."), ("tr", "cç gğ hı oö sş uü"), ("az", "cç eə gğ hxı kq oö sş uü"),
+    ("ro", "aăâ iî sș tț"), ("hr bs", "cčć dđ sš zž"), ("sl", "cč sš zž"), ("lt", "cč sš zž"), ("lv", "cč gģ kķ lļ nņ rŗ sš zž"),
+    ("et", "sšzž wõäöü"), ("vi", "aăâ dđ eê oôơ uư"), ("eo", "cĉ gĝ hĥ jĵ sŝ uŭ"), ("sq", "cç eë"), ("ca", "lŀ"), ("kk", ""), ("fo", "dð zæøå"),
+]
+
+/// Cyrillic letters that Unicode has at the end stand here, after which one and where among those.
+priv const CYRILLIC: [(u32, u32, u32); 15] = [
+    (0x491, 0x433, 1), (0x453, 0x433, 2), (0x452, 0x434, 1), (0x454, 0x435, 1), (0x455, 0x437, 1), (0x456, 0x438, 1), (0x457, 0x438, 2), (0x458, 0x438, 3),
+    (0x45c, 0x43a, 1), (0x459, 0x43b, 1), (0x45a, 0x43d, 1), (0x45b, 0x442, 1), (0x45e, 0x443, 1), (0x45f, 0x447, 1), (0x4d9, 0x430, 1),
+]
+
+priv fn letter(c: u8) -> u8 { A + (c - 'a') * 4 }
+
+pub fn Order.of(language: str) -> Order {
+    let ascii: Vec<u8> = Vec.filled(128, 0)
+    for i in 0..MARKS.len() { ascii[MARKS.byte(i).to_u64()] = (i + 2).to_u8() }
+    for i in 0u8..26u8 { ascii[('a' + i).to_u64()] = A + i * 4; ascii[('A' + i).to_u64()] = A + i * 4 }
+    let o = Order { ascii }
+    let code = folio.text.before(folio.text.before(language, "_"), "-")
+    for (codes, places) in PLACES {
+        if !" $codes ".contains(" $code ") { continue }
+        for group in places.split(" ") { o.place(group.clone()) }
+    }
+    o
+}
+
+/// Gives letters their places after the first of the group.
+priv fn Order.place(mut o: Order, group: str) {
+    if group.is_empty() { return }
+    let weight = letter(group.byte(0))
+    let next = if group.byte(0) == 'z' { AFTER_Z - 1 } else { weight }
+    if group.ends_with(".") { o.pairs.push((group.byte(1), group.byte(2), weight + 1)); return }
+    for c in std.text.chars(group[1..].clone()) {
+        next += 1
+        if c < 128 { o.ascii[c.to_u64()] = next; if c >= 'a' { o.ascii[c.to_u64() - 32] = next } }
+        else { let v: u32 = c; o.own.push((v, next)) }
+    }
+}
+
+/// Puts the bytes of a name after those already in `out`.
+pub fn Order.key(o: Order, mut out: std.bytes.Bytes, name: [u8]) {
+    let i: u64 = 0
+    // Each accent, by which letter it is on.
+    let accents: Vec<u8> = []
+    let count: u64 = 0
+    while i < name.len() {
+        let c = name[i]
+        if c >= '0' && c <= '9' { i = number(mut out, name, i); count += 1; continue }
+        if c < 128 {
+            i += 1
+            if !o.pairs.is_empty() && i < name.len() {
+                let pair = o.pair(low(c), low(name[i]))
+                if pair > 0 { out.push_byte(pair); i += 1; count += 1; continue }
+            }
+            let w = o.ascii[c.to_u64()]
+            if w > 0 { out.push_byte(w); count += 1 }
+            continue
+        }
+        let cp = folio.ink.next_char(name, mut i)
+        o.foreign(mut out, mut accents, mut count, cp)
+    }
+    out.push_byte(0)
+    out.push_bytes(accents)
+    out.push_byte(0)
+}
+
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn Order.pair(o: Order, a: u8, b: u8) -> u8 { for (x, y, w) in o.pairs { if x == a && y == b { return w } }; 0 }
+
+/// Digits count as one number, however long; zeros before it don't.
+priv fn number(mut out: std.bytes.Bytes, name: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1 < name.len() && name[i] == '0' && name[i + 1] >= '0' && name[i + 1] <= '9' { i += 1 }
+    let end = i
+    while end < name.len() && name[end] >= '0' && name[end] <= '9' && end - i < 250 { end += 1 }
+    out.push_byte(NUMBER)
+    out.push_byte((end - i + 1).to_u8())
+    out.push_bytes(name[i..end])
+    end
+}
+
+priv fn accent(mut accents: Vec<u8>, count: u64, mark: u8) {
+    while accents.len() + 1 < count { accents.push(1) }
+    accents.push(mark)
+}
+
+/// A character that isn't ASCII: its base letters and what is on them, or its place among the rest.
+priv fn Order.foreign(o: Order, mut out: std.bytes.Bytes, mut accents: Vec<u8>, mut count: u64, cp: u32) {
+    let lower = std.text.lower(std.text.from_scalar(cp))
+    let i: u64 = 0
+    while i < lower.len() {
+        let c = folio.ink.next_char(lower, mut i)
+        let own = o.own_place(c)
+        if own > 0 { out.push_byte(own); count += 1; continue }
+        let (base, mark) = apart(c)
+        if !base.is_empty() {
+            for b in std.bytes.of_str(base) { out.push_byte(letter(b)); count += 1 }
+            accent(mut accents, count, mark)
+            continue
+        }
+        if c >= 0x400 && c < 0x500 && c != 0x450 && c != 0x451 || c >= 0xac00 && c <= 0xd7a3 { other(mut out, c); count += 1; continue }
+        let parts: Vec<u32> = []
+        take_apart(c, mut parts)
+        for p in parts {
+            if p < 128 { let w = o.ascii[p.to_u64()]; if w > 0 { out.push_byte(w); count += 1 } }
+            else if p >= 0x300 && p < 0x370 || p == 0x3099 || p == 0x309a { accent(mut accents, count, (p & 0x7f).to_u8() | 0x80) }
+            else { other(mut out, p); count += 1 }
+        }
+    }
+}
+
+priv fn Order.own_place(o: Order, c: u32) -> u8 {
+    for (own, w) in o.own { if own == c { return w } }
+    // Swedish has the Danish letters where its own like them are, and the other way round.
+    let like: u32 = match c { 0xe6 => 0xe4, 0xe4 => 0xe6, 0xf8 => 0xf6, 0xf6 => 0xf8, 0x15f => 0x219, 0x163 => 0x21b, _ => return 0 }
+    for (own, w) in o.own { if own == like && w >= A { return w } }
+    0
+}
+
+/// A character as its base letter and the accents on it, all the way down.
+priv fn take_apart(c: u32, mut out: Vec<u32>) {
+    let .Some(known) = std.text.Char.check(c) else { return }
+    match std.text.decompose(known) {
+        .Some(.Pair(first, second)) => { take_apart(first, mut out); take_apart(second, mut out) },
+        .Some(.Single(one)) => take_apart(one, mut out),
+        .None => out.push(c),
+    }
+}
+
+/// Letters that Unicode doesn't take apart.
+priv fn apart(c: u32) -> (str, u8) {
+    match c {
+        0xdf => ("ss", 2), 0xe6 => ("ae", 2), 0x153 => ("oe", 2), 0xf8 => ("o", 3), 0x111 => ("d", 3), 0x142 => ("l", 3), 0x127 => ("h", 3), 0x167 => ("t", 3),
+        0x131 => ("i", 2), 0xf0 => ("d", 4), 0xfe => ("th", 4), 0x259 => ("e", 4), _ => ("", 0),
+    }
+}
+
+priv fn other(mut out: std.bytes.Bytes, cp: u32) {
+    let c = cp
+    let at: u32 = 0
+    for (own, after, n) in CYRILLIC { if own == cp { c = after; at = n } }
+    // Katakana goes with Hiragana, and the sigma at the end of a word with the others.
+    if c >= 0x30a1 && c <= 0x30f6 { c -= 0x60 }
+    if c == 0x3c2 { c = 0x3c3 }
+    let symbol = c < 0xc0 || c == 0xd7 || c == 0xf7 || c >= 0x2000 && c < 0x2c00 || c >= 0x3000 && c < 0x3040 || c >= 0x1f000 && c < 0x20000
+    out.push_byte(if symbol { SYMBOL } else { OTHER })
+    out.push_u24_be(c * 4 + at)
+}
+
+/// Compares two names; for a few, not for sorting.
+pub fn Order.compare(o: Order, a: str, b: str) -> Ordering {
+    let x = std.bytes.Bytes.new()
+    let y = std.bytes.Bytes.new()
+    o.key(mut x, a)
+    o.key(mut y, b)
+    std.slice.cmp(x.view_of(), y.view_of())
+}
+
+priv fn sorted(language: str, names: [str]) -> str {
+    let o = Order.of(language)
+    let list = std.slice.to_vec(names)
+    std.slice.sort_by(mut list.view_of_mut(), { a, b => o.compare(a, b) })
+    let out = ""
+    for n in list { out.push(n); out.push(" ") }
+    out
+}
+test "names sort as in a dictionary" {
+    assert sorted("en", ["b10", "B9", "a", "Ä", "_x", "az", "b09x", "1", "é", "e", "f", "z"]) == "_x 1 a Ä az B9 b09x b10 e é f z "
+    assert sorted("sv", ["ö", "z", "ä", "å", "a", "ø"]) == "a z å ä ö ø " && sorted("de", ["z", "ä", "b"]) == "ä b z "
+    assert sorted("cs", ["ci", "h", "chata", "č", "i"]) == "ci č h chata i " && sorted("es", ["o", "ñ", "nz"]) == "nz ñ o "
+    assert sorted("uk", ["й", "і", "и", "ї", "к"]) == "и і ї й к " && sorted("ja", ["い", "ア", "う"]) == "ア い う "
+    assert sorted("et", ["t", "z", "š", "s"]) == "s š z t " && sorted("tr", ["i", "ı", "h"]) == "h ı i "
+}

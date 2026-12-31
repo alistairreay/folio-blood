@@ -150,6 +150,7 @@ pub shareable extern service Sys {
     // HarfBuzz and FreeType.
     @indirect priv fn with_text_c(fp: u64, buffer: std.ffi.CSize, @ptr text: [u8], n: i32, from: u32, len: i32) -> std.ffi.CSize
     @indirect priv fn with_words_c(fp: u64, a: std.ffi.CSize, n: u32, @ptr words: [u8]) -> std.ffi.CSize
+    @indirect priv fn with_name_c(fp: u64, a: std.ffi.CSize, @ptr name: [u8], flags: i32) -> std.ffi.CSize
     @indirect priv fn with_floats_c(fp: u64, a: std.ffi.CSize, @ptr floats: [f32], n: u32) -> std.ffi.CSize
     @indirect priv fn with_count_c(fp: u64, a: std.ffi.CSize, mut n: u32) -> std.ffi.CSize
     @indirect priv fn open_c(fp: u64, @ptr path: [u8]) -> std.ffi.CSize
@@ -200,6 +201,8 @@ pub fn Sys.call(fp: u64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 
 pub fn Sys.with_text(fp: u64, buffer: u64, text: [u8], n: u64, from: u64, len: u64) -> u64 needs { Sys } { Sys.with_text_c(fp, size(buffer), text, n.to_i32(), from.to_u32(), len.to_i32()).to_u64() }
 /// `words` are `long`s.
 pub fn Sys.with_words(fp: u64, a: u64, words: [u64]) -> u64 needs { Sys } { Sys.with_words_c(fp, size(a), words.len().to_u32(), native(words).view_of()).to_u64() }
+/// A pointer, then a text.
+pub fn Sys.with_name(fp: u64, a: u64, name: str) -> u64 needs { Sys } { Sys.with_name_c(fp, size(a), "$name\0", 0).to_u64() }
 pub fn Sys.with_floats(fp: u64, a: u64, floats: [f32], n: u64) -> u64 needs { Sys } { Sys.with_floats_c(fp, size(a), floats, n.to_u32()).to_u64() }
 pub fn Sys.with_count(fp: u64, a: u64, mut n: u32) -> u64 needs { Sys } { Sys.with_count_c(fp, size(a), mut n).to_u64() }
 pub fn Sys.open(fp: u64, path: [u8]) -> u64 needs { Sys } { Sys.open_c(fp, path).to_u64() }
@@ -270,6 +273,18 @@ pub fn read_file(path: str, most: u64 = 4194304) -> std.bytes.Bytes needs { Sys 
 }
 
 pub fn read_text(path: str) -> str needs { Sys } { std.text.from_utf8_lossy(read_file(path).view_of()) }
+
+/// Sends all of it to a socket. Answers 0 or `-errno`.
+pub fn send_all(fd: i32, d: [u8]) -> i64 needs { Sys } {
+    let at: u64 = 0
+    while at < d.len() {
+        let n = Sys.send(fd, d[at..d.len()])
+        if n > 0 { at += n.to_u64() }
+        else if n == -EAGAIN { if !wait(fd, 5000, POLLOUT) { return n } }
+        else if n != -EINTR { return if n == 0 { -EIO } else { n } }
+    }
+    0
+}
 
 /// Writes all of it. Answers 0 or `-errno`.
 pub fn write_all(fd: i32, d: [u8]) -> i64 needs { Sys } {
