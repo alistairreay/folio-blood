@@ -145,7 +145,7 @@ priv const EDGE: f64 = 48.0
 /// whether it moved.
 priv fn roll(mut f: folio.front.Front, seen: f64) -> bool {
     let (x, y, at) = (f.lift.drag.x, f.lift.drag.y, f.lift.drag.place)
-    let b = match at { .Item(i, w, _) | .List(i, w) => f.column(i, w).box, _ => sidebar(f) }
+    let b = match at { .Item(i, w, _) | .List(i, w) => f.column(i, w).box, _ => f.side_area() }
     let deep = if !b.has(x, y) { 0.0 } else if y < b.y + EDGE { y - b.y - EDGE } else { std.num.max(y - b.bottom() + EDGE, 0.0) }
     if deep == 0.0 { f.lift.rolled = 0.0; return false }
     // So much in each frame of a screen that shows sixty in a second.
@@ -158,12 +158,6 @@ priv fn roll(mut f: folio.front.Front, seen: f64) -> bool {
         .Item(i, .Trail(t), _) | .List(i, .Trail(t)) => shift(mut f.halves[i].pane.trail[t].scroll, by),
         _ => shift(mut f.side.scroll, by),
     }
-}
-/// The part of the sidebar that scrolls.
-priv fn sidebar(f: folio.front.Front) -> folio.scene.Box {
-    let a = f.scene.layers[folio.front.SIDE].box
-    let s = f.scene.scale
-    folio.scene.box(a.x0.to_f64() / s, a.y0.to_f64() / s, a.wide().to_f64() / s, a.high().to_f64() / s)
 }
 priv fn shift(mut s: folio.scroll.Scroll, by: f64) -> bool { let was = s.at; s.jump(was + by); s.at != was }
 

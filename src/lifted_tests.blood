@@ -316,3 +316,50 @@ test "a menu is beside a tile and under a row, and off the window's edges" {
         w.gone()
     }
 }
+
+test "held over the buttons of a tablet and a phone, a file has the sidebar brought, and goes up" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let w = touches(["a/b/x.txt", "a/b/y.txt"], .List, "a/b")
+        w.wide = 768.0
+        w.high = 1024.0
+        w.settle()
+        assert w.front.form == .Medium
+        w.rest(w.spot("x.txt"))
+        w.slide(w.on(.Bar(0, folio.bar.UP, 0)))
+        assert w.front.lift.says == "Move to a" && w.shown(folio.front.RING)
+        let _ = w.frame(1000)
+        assert w.here() == "a"
+        // The button that brings the sidebar takes nothing.
+        w.slide(w.on(.Bar(0, folio.bar.SIDEBAR, 0)))
+        assert w.front.lift.says.is_empty() && !w.shown(folio.front.SAYS) && w.shown(folio.front.RING) && !w.front.drawer.open
+        // It comes by itself, though the finger is still.
+        assert w.frame(1000) && w.front.drawer.open
+        for _ in 0..60 { if !w.frame(16) { break } }
+        assert w.front.drawer.at == 1.0 && !w.frame(16)
+        w.lift_off()
+        assert w.dropped().is_empty()
+
+        // On a phone Back leads to the places, and is no more than that either.
+        w.wide = 400.0
+        w.high = 800.0
+        w.settle()
+        folio.drawer.show(mut w.front, false)
+        w.settle()
+        assert w.front.form == .Narrow && !w.front.places && w.here() == "a"
+        w.rest(w.spot("b"))
+        w.slide(w.on(.Bar(0, folio.bar.BACK, 0)))
+        assert w.front.lift.says.is_empty() && w.shown(folio.front.RING)
+        let _ = w.frame(1000)
+        assert w.here() == "a/b" && !w.front.places
+        // Once for each time the finger comes there.
+        let _ = w.frame(2000)
+        assert w.here() == "a/b" && !w.front.places && !w.shown(folio.front.RING)
+        w.slide((200.0, 700.0))
+        w.slide(w.on(.Bar(0, folio.bar.BACK, 0)))
+        let _ = w.frame(1000)
+        assert w.front.places
+        w.lift_off()
+        assert w.dropped().is_empty()
+        w.gone()
+    }
+}

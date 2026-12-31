@@ -706,10 +706,11 @@ pub fn touch_up(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut
 /// Moves what goes on by itself to where it is when the next frame is seen. Answers whether
 /// anything still moves.
 pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: folio.desk.Desk, seen: f64) -> bool needs { folio.sys.Sys } {
-    let on = f.side.scroll.tick(seen)
+    // Files that are held somewhere set the rest in motion, and so come first.
+    let on = folio.lifted.tick(mut f, mut d, seen)
+    on = f.side.scroll.tick(seen) || on
     on = f.drawer.tick(seen) || on
     on = f.sheet.tick(seen) || on
-    on = folio.lifted.tick(mut f, mut d, seen) || on
     for i in 0..f.halves.len() {
         on = f.halves[i].bar.list.tick(seen) || on
         on = f.halves[i].pane.across.tick(seen) || on

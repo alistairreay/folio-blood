@@ -180,6 +180,7 @@ pub fn spring(mut f: folio.front.Front, mut d: folio.desk.Desk, p: Place, folder
         .Crumb(i, _) => f.halves[i].pane.navigate(mut d, folder),
         .Up(i) => f.halves[i].pane.up(mut d),
         .Back(i) => folio.drawer.back(mut f, mut d, i),
+        .Sidebar => folio.drawer.show(mut f, true),
         _ => {},
     }
 }
