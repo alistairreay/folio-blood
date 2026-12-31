@@ -193,3 +193,16 @@ test "a finger throws a list as fast as it was, and each frame that is shown ask
         s.done()
     }
 }
+
+test "a window has something to show, whatever it was opened for" {
+    provide { std.Unsafe, folio.sys.Sys, folio.gpu.Gl, std.sys.Threads.Live, std.sys.SystemEnv } {
+        let s = stage()
+        let a = s.at.clone()
+        for (path, within, shown) in [("$a/none", false, a.clone()), ("$a/no/such.txt", true, a.clone()), ("", false, a.clone()), ("$a/many", false, "$a/many"), ("$a/many", true, a.clone()), ("$a/many/file 1.txt", false, "$a/many")] {
+            let f = folio.front.Front.new(mut s.app.desk)
+            s.app.show_in(mut f, path, within)
+            assert f.halves[0].pane.path() == shown
+        }
+        s.done()
+    }
+}

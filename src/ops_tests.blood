@@ -142,6 +142,27 @@ priv fn hear(mut o: Ops) -> Heard {
     out
 }
 
+test "what writes to another machine says so" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = temp()
+        let (far, near) = (t.folder("gvfs/nas"), t.folder("home"))
+        let photo = t.write("home/photo.jpg", "x")
+        let h = History.new(t.home())
+        let o = Ops {}
+        o.paste(mut h, [photo.clone()], false, far)
+        assert o.wanted[0].writes_in(t.path("gvfs")) && !o.wanted[0].writes_in(near)
+        settle(mut o, mut h)
+        // Back from there: only what is written counts.
+        o.paste(mut h, [t.path("gvfs/nas/photo.jpg")], false, t.folder("home/new"))
+        assert !o.wanted[0].writes_in(t.path("gvfs"))
+        settle(mut o, mut h)
+        o.compress(mut h, [t.path("gvfs/nas/photo.jpg")])
+        assert o.wanted[0].writes_in(t.path("gvfs"))
+        o.wanted.clear()
+        t.gone()
+    }
+}
+
 // ---- names
 
 test "a free name is never taken" {
