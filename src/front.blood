@@ -258,7 +258,7 @@ pub fn Front.arrange(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk,
         // The scroll bar is at the edge then, where the tiles leave room for it.
         if k.touch { r = 0.0; if form == .Narrow { l = 4.0 } }
         let aside: f64 = if k.touch && form == .Wide && n == 1.0 && f.detailed { f.halves[i].pane.aside(k, b.w) } else { 0.0 }
-        let own = k.side(folio.scene.box(b.x + l, head, std.num.max(b.w - aside - l - r, 0.0), std.num.max(b.h - head - folio.picking.bar_height(f, k, i, b.w - aside), 0.0)), b)
+        let own = k.side(folio.scene.box(b.x + l, head, std.num.max(b.w - aside - l - r, 0.0), std.num.max(b.h - head - folio.picking.bar_height(f, k, d.clip, i, b.w - aside), 0.0)), b)
         // They go from the bar down to the window's edge.
         let details = if aside > 0.0 { k.side(folio.scene.box(b.right() - aside, head - 16.0, aside, std.num.max(b.h - head + 16.0, 0.0)), b) } else { nowhere() }
         f.halves[i].pane.arrange(mut d, k, own, details)

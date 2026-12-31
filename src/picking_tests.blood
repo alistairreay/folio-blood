@@ -15,9 +15,9 @@ fn tablet(at: str, mode: folio.pane.Mode, wide: f64, high: f64, path: str = "") 
     w
 }
 /// A finger touches a place for a moment.
-fn Win.tap(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } { w.swipe([p]) }
+fn Win.tap(mut w: Win, p: (f64, f64)) needs { folio.sys.Sys } { w.glide([p]) }
 /// A finger goes along these places.
-fn Win.swipe(mut w: Win, way: [(f64, f64)]) needs { folio.sys.Sys } {
+fn Win.glide(mut w: Win, way: [(f64, f64)]) needs { folio.sys.Sys } {
     w.desk.now += 1000
     folio.hand.press(mut w.front, mut w.hand, mut w.kit, mut w.desk, way[0].0, way[0].1, 0)
     w.settle()
@@ -119,7 +119,7 @@ test "a tap opens a folder and selects a file, and beside them it lets go" {
         w.tap((x + 75.0, y + 70.0))
         assert w.seen() == "a b sub"
         // Neither does a finger draw a frame around files.
-        w.swipe([(x + w.pane().grid.wide / 2.0, y), (x + 200.0, y + 100.0), (x - 40.0, y + 180.0)])
+        w.glide([(x + w.pane().grid.wide / 2.0, y), (x + 200.0, y + 100.0), (x - 40.0, y + 180.0)])
         assert w.seen() == "a b sub" && w.front.halves[0].band.is_none()
         // The keyboard begins at the first one.
         w.keys("Down")
@@ -191,19 +191,19 @@ test "a finger that begins at a box goes over the others" {
     provide { std.Unsafe, folio.sys.Sys } {
         let w = tablet(made(["a", "b", "c", "d", "e", "f", "g"]), .List, 768.0, 1024.0)
         w.tap(w.at_row(.Here, 0))
-        w.swipe([w.at_row(.Here, 1, 25.0), w.at_row(.Here, 3, 25.0)])
+        w.glide([w.at_row(.Here, 1, 25.0), w.at_row(.Here, 3, 25.0)])
         assert w.folder().selected == 1
         folio.picking.pick(mut w.front, 0, true)
         w.settle()
         w.tap(w.at_row(.Here, 0))
         // As far as it is now, not as far as it once was, on top of what there was.
-        w.swipe([w.at_row(.Here, 2, 25.0), w.at_row(.Here, 5, 200.0), w.at_row(.Here, 3, 30.0)])
+        w.glide([w.at_row(.Here, 2, 25.0), w.at_row(.Here, 5, 200.0), w.at_row(.Here, 3, 30.0)])
         assert w.seen() == "a* b c* |d* e f g"
-        w.swipe([w.at_row(.Here, 6, 25.0), w.at_row(.Here, 5, 25.0), w.at_row(.Here, 9, 25.0)])
+        w.glide([w.at_row(.Here, 6, 25.0), w.at_row(.Here, 5, 25.0), w.at_row(.Here, 9, 25.0)])
         assert w.seen() == "a* b c* d* e |f* g*"
         // A tap on a box is a tap, and from elsewhere in the row the list is scrolled.
         w.tap(w.at_row(.Here, 1, 25.0))
-        w.swipe([w.at_row(.Here, 4, 300.0), w.at_row(.Here, 2, 300.0)])
+        w.glide([w.at_row(.Here, 4, 300.0), w.at_row(.Here, 2, 300.0)])
         assert w.seen() == "a* |b* c* d* e f* g*"
         w.front.halves[0].pane.set_mode(mut w.desk, .Grid)
         w.settle()
@@ -211,7 +211,7 @@ test "a finger that begins at a box goes over the others" {
         assert w.folder().selected == 0
         // The box is at the corner of the picture.
         let (x, y) = w.tile("b")
-        w.swipe([(x - 62.0, y - 44.0), w.tile("d")])
+        w.glide([(x - 62.0, y - 44.0), w.tile("d")])
         assert w.seen() == "a b* c* |d* e f g"
         w.gone()
     }
@@ -255,19 +255,19 @@ test "the buttons of select mode do their work and end it" {
 }
 test "what was copied can be pasted where files go" {
     provide { std.Unsafe, folio.sys.Sys } {
-        let w = tablet(made(["a", "sub/x"]), .List, 768.0, 1024.0)
+        let w = tablet(made(["in/a", "in/sub/x"]), .List, 768.0, 1024.0, "in")
         w.desk.clip = folio.desk.Clipped { count: 2, from: "~/Pictures", turn: 1 }
         w.front.halves[0].pasting = true
         w.settle()
         // On a tablet the buttons are beside the words, on a phone below them.
-        let high = w.bar_high()
-        assert high >= 68.0
+        assert w.bar_high() == 68.0 && w.act(folio.picking.CANCEL).1 == w.high - 34.0
         w.wide = 400.0
         w.settle()
-        assert w.bar_high() == high + 54.0 && w.act(folio.picking.CANCEL).0 < 200.0 && w.act(folio.picking.PASTE).0 > 200.0
+        let high = w.bar_high()
+        assert high > 90.0 && w.act(folio.picking.CANCEL).1 == w.high - 34.0 && w.act(folio.picking.CANCEL).0 < 200.0 && w.act(folio.picking.PASTE).0 > 200.0
         // It goes along into other folders, but not over the bar of select mode, nor into the trash.
         w.tap(w.at_row(.Here, 1))
-        assert w.here() == "sub" && w.bar_high() == high + 54.0
+        assert w.here() == "in/sub" && w.bar_high() == high
         folio.picking.pick(mut w.front, 0, true)
         w.settle()
         assert w.bar_high() == 64.0
@@ -278,7 +278,7 @@ test "what was copied can be pasted where files go" {
         w.front.halves[0].pane.trashed = false
         w.settle()
         w.tap(w.act(folio.picking.PASTE))
-        assert w.deeds.len() == 1 && w.deeds[0] is .Paste(to) && to == "${w.at}/sub" && w.bar_high() == 0.0
+        assert w.deeds.len() == 1 && w.deeds[0] is .Paste(to) && to == "${w.at}/in/sub" && w.bar_high() == 0.0
         w.front.halves[0].pasting = true
         w.settle()
         w.tap(w.act(folio.picking.CANCEL))

@@ -130,12 +130,12 @@ pub fn is_off(f: folio.front.Front, i: u64, what: u32) -> bool {
 }
 
 /// How high the bar at the foot of a pane is when it is `wide`, or 0 without one.
-pub fn bar_height(f: folio.front.Front, k: folio.kit.Kit, i: u64, wide: f64) -> f64 {
-    match bar(f, k, i) { .Nothing => 0.0, .Actions => k.at(64.0), .Paste => if wide >= SIDE_BY_SIDE { words_height(k) + 24.0 } else { words_height(k) + 10.0 + k.at(44.0) + 24.0 } }
+pub fn bar_height(f: folio.front.Front, k: folio.kit.Kit, c: folio.desk.Clipped, i: u64, wide: f64) -> f64 {
+    match bar(f, k, i) { .Nothing => 0.0, .Actions => k.at(64.0), .Paste => if wide >= SIDE_BY_SIDE { std.num.max(words_height(k, c), k.at(44.0)) + 24.0 } else { words_height(k, c) + 10.0 + k.at(44.0) + 24.0 } }
 }
 /// From here on what Paste Here says has its buttons beside it, not below.
 priv const SIDE_BY_SIDE: f64 = 560.0
-priv fn words_height(k: folio.kit.Kit) -> f64 { std.num.max(k.ink.line_height(k.style(13.0, 0).size) + 2.0 + k.ink.line_height(k.style(12.0, 0).size), k.at(44.0)) }
+priv fn words_height(k: folio.kit.Kit, c: folio.desk.Clipped) -> f64 { k.ink.line_height(k.style(13.0, 0).size) + (if c.from.is_empty() { 0.0 } else { 2.0 + k.ink.line_height(k.style(12.0, 0).size) }) }
 
 /// The bar is only drawn anew when something else is to be read in it.
 pub fn draw_bar(mut f: folio.front.Front, mut k: folio.kit.Kit, d: folio.desk.Desk, i: u64, scale: f64) needs { folio.sys.Sys } {
@@ -145,7 +145,7 @@ pub fn draw_bar(mut f: folio.front.Front, mut k: folio.kit.Kit, d: folio.desk.De
     let b = f.halves[i].box
     // Details beside the tiles or the list go down to the window's edge; the columns have theirs among them.
     let wide = b.w - (if f.halves[i].pane.mode == .Columns { 0.0 } else { f.halves[i].pane.details.w })
-    let high = bar_height(f, k, i, wide)
+    let high = bar_height(f, k, d.clip, i, wide)
     let own = k.side(folio.scene.box(b.x, b.bottom() - high, wide, high), b)
     let over: u32 = match f.over { .Act(h, what) if h == i && !f.keyboard => what, _ => 0 }
     let picked = std.num.min(f.halves[i].pane.here.folder.selected, 2)
@@ -167,27 +167,35 @@ pub fn draw_bar(mut f: folio.front.Front, mut k: folio.kit.Kit, d: folio.desk.De
     f.scene.layers[n].at = folio.scene.Spot { x: f.scene.layers[n].px(own.x), y: f.scene.layers[n].px(own.y) }
 }
 priv fn draw_actions(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.front.Front, i: u64, all: [u32], whole: folio.scene.Box, over: u32) needs { folio.sys.Sys } {
-    let each = (whole.w - 16.0) / all.len().to_f64()
+    // They share the width as their words need it.
+    let own: Vec<f64> = []
+    let sum: f64 = 0.0
+    let small = k.style(11.0, 0)
+    for what in all { let w = std.num.max(k.ink.width(k.tr(word(f, i, what)), small) + 16.0, 64.0); own.push(w); sum += w }
+    let x: f64 = 8.0
     for n in 0..all.len() {
-        let b = k.side(folio.scene.box(8.0 + n.to_f64() * each, ((whole.h - k.at(56.0)) / 2.0).floor(), each, k.at(56.0)), whole)
+        let w = own[n] * (whole.w - 16.0) / sum
+        let b = k.side(folio.scene.box(x, ((whole.h - k.at(56.0)) / 2.0).floor(), w, k.at(56.0)), whole)
         let off = is_off(f, i, all[n])
         folio.controls.bar_button(mut l, mut k, b, icon(all[n]), k.tr(word(f, i, all[n])), over == all[n] && !off, off)
         l.hit(l.area(b), all[n])
+        x += w
     }
 }
 /// What is on the clipboard and where it is from, with the buttons beside or below.
 priv fn draw_paste(mut l: folio.scene.Layer, mut k: folio.kit.Kit, c: folio.desk.Clipped, whole: folio.scene.Box, over: u32) needs { folio.sys.Sys } {
-    let row = folio.scene.box(16.0, 12.0, whole.w - 32.0, words_height(k))
+    let beside = whole.w >= SIDE_BY_SIDE
+    let row = folio.scene.box(16.0, 12.0, whole.w - 32.0, if beside { whole.h - 24.0 } else { words_height(k, c) })
     let (no, yes) = (k.tr("Cancel"), k.tr("Paste Here"))
     let (a, b) = (folio.controls.button_width(mut k, no, .Plain), folio.controls.button_width(mut k, yes, .Primary))
     let tall = k.at(44.0)
     let y = row.y + ((row.h - tall) / 2.0).floor()
     let words = folio.scene.box(row.x, row.y, row.w - a - b - 20.0, row.h)
-    if whole.w < SIDE_BY_SIDE { words = row; a = ((row.w - 10.0) / 2.0).floor(); b = a; y = row.bottom() + 10.0 }
+    if !beside { words = row; a = ((row.w - 10.0) * a / (a + b)).floor(); b = row.w - 10.0 - a; y = row.bottom() + 10.0 }
     let first = k.bold(13.0, k.theme.bright)
     let second = k.style(12.0, k.theme.second)
     let (up, down) = (k.ink.line_height(first.size), k.ink.line_height(second.size))
-    let top = words.y + ((words.h - (if c.from.is_empty() { up } else { up + 2.0 + down })) / 2.0).floor()
+    let top = words.y + ((words.h - words_height(k, c)) / 2.0).floor()
     let said = k.words.many(if c.cut { "%Ln items cut" } else { "%Ln items copied" }, c.count.to_i64())
     let _ = k.ink.label(mut l, k.side(folio.scene.box(words.x, top, words.w, up), whole), said, first, k.near())
     if !c.from.is_empty() { let _ = k.ink.label(mut l, k.side(folio.scene.box(words.x, top + up + 2.0, words.w, down), whole), k.words.fill(k.tr("from %1"), [c.from.clone()]), second, k.near(), true) }

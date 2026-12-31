@@ -1025,6 +1025,9 @@ pub fn Window.clear_clipboard(mut w: Window) {
     if w.ids.source != 0 { w.call(w.ids.source, 1, []); w.ids.source = 0 }
     w.copied = Parcel {}
     w.call(w.ids.board, 1, [0, w.serial])
+    // The compositor says so too, but until then nobody has to ask for what is gone.
+    w.ids.offer = 0
+    w.drop_offers()
     w.tell(.Clipboard)
 }
 
