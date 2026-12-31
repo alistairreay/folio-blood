@@ -111,6 +111,7 @@ struct Ids {
     touch: u32 = 0,
     viewporter: u32 = 0,
     viewport: u32 = 0,
+    subcompositor: u32 = 0,
     fraction_manager: u32 = 0,
     fraction: u32 = 0,
     shapes: u32 = 0,
@@ -221,6 +222,10 @@ pub struct Window {
     /// The buffer with the frame after that, which the surface has but does not show yet; 0 for
     /// none.
     priv next: u32 = 0,
+    /// The list that is being scrolled.
+    priv lift: Lift = Lift {},
+    /// The window's corners are round, which the compositor sees to.
+    pub round: bool = false,
     /// What moves did not come far enough to look different, so that the next frame is for later.
     priv skipped: bool = false,
     /// The compositor went away, or refused something.
@@ -278,7 +283,7 @@ priv fn Window.string(mut w: Window, s: str) {
     while w.out.len() % 4 != 0 { w.out.push_byte(0) }
 }
 /// A request whose arguments are all numbers or ids.
-priv fn Window.call(mut w: Window, object: u32, opcode: u32, args: [u32]) {
+fn Window.call(mut w: Window, object: u32, opcode: u32, args: [u32]) {
     let at = w.begin(object, opcode)
     for a in args { w.out.push_u32_le(a) }
     w.end(at)
@@ -290,7 +295,7 @@ priv fn Window.say(mut w: Window, object: u32, opcode: u32, text: str) {
     w.end(at)
 }
 /// A request that makes something.
-priv fn Window.make(mut w: Window, object: u32, opcode: u32, args: [u32]) -> u32 {
+fn Window.make(mut w: Window, object: u32, opcode: u32, args: [u32]) -> u32 {
     let id = w.new_id()
     let at = w.begin(object, opcode)
     w.out.push_u32_le(id)
@@ -523,6 +528,7 @@ priv fn Window.global(mut w: Window, name: u32, interface: str, version: u32) {
         "zxdg_output_manager_v1" => w.ids.screens = name,
         "zwp_linux_dmabuf_v1" => { w.offered.global = name; w.offered.version = version },
         "wp_viewporter" => w.ids.viewporter = w.bind(name, interface, 1),
+        "wl_subcompositor" => w.ids.subcompositor = w.bind(name, interface, 1),
         "wp_fractional_scale_manager_v1" => w.ids.fraction_manager = w.bind(name, interface, 1),
         "wp_cursor_shape_manager_v1" => w.ids.shapes = w.bind(name, interface, 1),
         "zxdg_decoration_manager_v1" => w.ids.decorations = w.bind(name, interface, 1),
@@ -624,6 +630,7 @@ priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { foli
         w.offered.tried = if op == 0 { get(d, 0) } else { 0 }
     } else {
         for n in 0..w.sheet.buffers.len() { if w.sheet.buffers[n].id == object { w.sheet.buffers[n].busy = false; return } }
+        if w.lift.release(object) { return }
         for n in 0..w.outputs.len() {
             if w.outputs[n].0 == object {
                 if op == 1 && get(d, 0) & 1 != 0 { w.outputs[n].2 = std.num.min(int(d, 4), int(d, 8)) }
@@ -1222,8 +1229,18 @@ priv fn Window.memory(mut w: Window, wide: i32, high: i32, format: u32) -> (u32,
     (id, fd)
 }
 
+/// A buffer to paint into.
+fn Window.shared(mut w: Window, wide: i32, high: i32) -> Option<Buffer> needs { folio.sys.Sys } {
+    let (id, fd) = w.memory(wide, high, 1)
+    if id == 0 { return .None }
+    let map = folio.sys.share(fd, (wide * high).to_u64() * 4)
+    let _ = folio.sys.Sys.close(fd)
+    if map == 0 { return .None }
+    .Some(Buffer { id, map, w: wide, h: high })
+}
+
 /// A buffer with a picture that never changes, or 0.
-priv fn Window.still(mut w: Window, wide: i32, high: i32, pixels: Vec<u32>) -> u32 needs { folio.sys.Sys } {
+fn Window.still(mut w: Window, wide: i32, high: i32, pixels: Vec<u32>) -> u32 needs { folio.sys.Sys } {
     if wide <= 0 || high <= 0 { return 0 }
     let (id, fd) = w.memory(wide, high, 0)
     if id == 0 { return 0 }
@@ -1232,7 +1249,7 @@ priv fn Window.still(mut w: Window, wide: i32, high: i32, pixels: Vec<u32>) -> u
     id
 }
 
-priv fn Window.drop(mut w: Window, b: Buffer, gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+fn Window.drop(mut w: Window, b: Buffer, gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
     w.call(b.id, 0, [])
     if b.map != 0 { folio.sys.Sys.munmap(b.map, (b.w * b.h).to_u64() * 4) } else if gpu is .Some(g) { g.drop(b.target) }
 }
@@ -1252,25 +1269,27 @@ priv fn Window.pick(mut w: Window, mut sheet: Sheet, wide: i32, high: i32, hard:
 
 /// Draws a scene in software. False when the surface already shows that.
 priv fn Window.paint(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, ink: folio.ink.Ink, gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
+    let .Some((n, damage)) = w.renew(mut sheet, s, ink, gpu) else { return false }
+    w.attach(mut sheet, n, s, wide, high, damage)
+    true
+}
+/// Has a buffer of a sheet show a scene. Answers which, and where that differs from what is shown;
+/// `.None` when it does not.
+priv fn Window.renew(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, ink: folio.ink.Ink, gpu: Option<folio.gpu.Gpu>) -> Option<(u64, Vec<folio.scene.Area>)> needs { folio.sys.Sys, folio.gpu.Gl } {
     let damage = s.changes(sheet.shown, false).areas
-    if damage.is_empty() { return false }
+    if damage.is_empty() { return .None }
     let at = w.pick(mut sheet, s.w, s.h, false, gpu)
     if at.is_none() {
-        let (id, fd) = w.memory(s.w, s.h, 1)
-        if id == 0 { return false }
-        let map = folio.sys.share(fd, (s.w * s.h).to_u64() * 4)
-        let _ = folio.sys.Sys.close(fd)
-        if map == 0 { return false }
-        sheet.buffers.push(Buffer { id, map, w: s.w, h: s.h })
+        let .Some(b) = w.shared(s.w, s.h) else { return .None }
+        sheet.buffers.push(b)
         at = .Some(sheet.buffers.len() - 1)
     }
-    let .Some(n) = at else { return false }
+    let .Some(n) = at else { return .None }
     let done = folio.soft.renew(sheet.buffers[n].map, s, ink, s.changes(sheet.buffers[n].shown, true), mut w.pixels)
     w.painted += done.0
     w.moved += done.1
     s.note(mut sheet.buffers[n].shown)
-    w.attach(mut sheet, n, s, wide, high, damage)
-    true
+    .Some((n, damage))
 }
 /// Gives the surface a buffer that was drawn.
 priv fn Window.attach(mut w: Window, mut sheet: Sheet, n: u64, s: folio.scene.Scene, wide: i32, high: i32, damage: Vec<folio.scene.Area>) {
@@ -1310,6 +1329,7 @@ priv fn Window.forget_next(mut w: Window) {
     for n in 0..w.sheet.buffers.len() { if w.sheet.buffers[n].id == w.next { w.sheet.buffers[n].busy = false } }
     w.next = 0
     w.sheet.shown = folio.scene.Shown.nothing()
+    w.lift.forget()
     w.tell(.Redraw)
 }
 
@@ -1324,15 +1344,21 @@ priv fn Window.commit(mut w: Window) {
 /// Shows a scene, if it differs from what is shown. `wide` by `high` is the window's size in
 /// interface pixels. While the last one waits to be shown, this one becomes the next. With `more`
 /// to come the compositor is asked when, even if this one looks like the last.
-pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32, more: bool) needs { folio.sys.Sys, folio.gpu.Gl } {
+pub fn Window.present(mut w: Window, mut s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32, more: bool) needs { folio.sys.Sys, folio.gpu.Gl } {
     let sheet = std.mem.replace(mut w.sheet, Sheet {})
     let new = false
     if w.hard { new = w.paint_hard(mut sheet, s, mut ink, mut gpu, wide, high) }
     if !w.hard {
+        w.choose(s, sheet.shown)
+        let seen = w.lift.hide(mut s)
         new = w.paint(mut sheet, s, ink, gpu, wide, high)
         if new && w.turned { w.call(w.ids.surface, 7, [0]); w.turned = false }
+        seen.show(mut s)
     }
+    // Meanwhile the window's own buffer stays as it is, and one is enough.
+    if !w.hard && w.lift.list.is_some() { let _ = w.pick(mut sheet, 0, 0, false, gpu) }
     w.sheet = move sheet
+    if w.carry(mut s, ink) { new = true; if w.waiting && w.next == 0 { w.next = NOTHING } }
     if w.waiting { w.skipped = !new && more } else if new || more { w.commit() }
 }
 
@@ -1366,14 +1392,16 @@ priv fn Window.paint_hard(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene,
     true
 }
 
-/// Gives back the memory that only the next frame needs: the buffers nobody shows.
-pub fn Window.rest(mut w: Window, gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+/// Gives back the memory that only the next frame needs: the buffers nobody shows. Answers whether
+/// it takes another frame until all of it can go.
+pub fn Window.rest(mut w: Window, gpu: Option<folio.gpu.Gpu>) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
     let sheet = std.mem.replace(mut w.sheet, Sheet {})
     let _ = w.pick(mut sheet, 0, 0, w.hard, gpu)
     w.sheet = move sheet
     w.pixels = []
     w.inbox = std.bytes.Bytes.new()
     w.out = std.bytes.Bytes.new()
+    w.lay_down()
 }
 
 /// Closes the window, and lets the compositor know at once.
@@ -1385,6 +1413,7 @@ pub fn Window.close(mut w: Window, mut gpu: Option<folio.gpu.Gpu>) needs { folio
         gpu = .Some(g)
     }
     for b in w.sheet.buffers { if b.map != 0 { folio.sys.Sys.munmap(b.map, (b.w * b.h).to_u64() * 4) } }
+    w.lift.unmap()
     for g in w.giving { let _ = folio.sys.Sys.close(g.fd) }
     for t in w.taking { let _ = folio.sys.Sys.close(t.fd) }
     let _ = folio.sys.Sys.close(w.fd)

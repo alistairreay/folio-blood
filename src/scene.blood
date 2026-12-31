@@ -85,6 +85,10 @@ pub struct Layer {
     pub scale: f64 = 1.0,
     /// Changes whenever the contents do.
     pub version: u32 = 0,
+    /// Under a list: how many layers with its rows follow, before the one with its scroll bar. For
+    /// these: how high they are, whether seen or not.
+    pub rows: u64 = 0,
+    pub tall: i32 = 0,
     pub flats: Vec<Flat> = [],
     pub shots: Vec<Shot> = [],
     pub stamps: Vec<Stamp> = [],
@@ -297,6 +301,18 @@ pub fn Scene.new(layers: u64) -> Scene {
 
 pub fn Scene.whole(s: Scene) -> Area { Area { x0: 0, y0: 0, x1: s.w, y1: s.h } }
 
+/// Whether anything lies on the list whose ground is the layer `list`, but its own scroll bar.
+pub fn Scene.is_covered(s: Scene, list: u64) -> bool {
+    let box = s.layers[list].box
+    for n in list + s.layers[list].rows + 2..s.layers.len() {
+        let seen = s.layers[n].box.and(box)
+        if !s.layers[n].shown || seen.empty() { continue }
+        if s.layers[n].ground != 0 { return true }
+        for p in s.layers[n].parts { if p.hash != 0 && !p.area.moved(s.layers[n].at).and(seen).empty() { return true } }
+    }
+    false
+}
+
 /// Notes which pictures are in a scene, seen or not.
 pub fn Scene.hold(s: Scene, mut held: Map<u32, bool>) { for l in s.layers { for t in l.shots { let _ = held.insert(t.picture, true) } } }
 
@@ -323,6 +339,8 @@ struct Trace { shown: bool = false, box: Area = NOWHERE, at: Spot = ORIGIN, grou
 pub struct Shown { size: Spot = ORIGIN, page: u32 = 0, layers: Vec<Trace> = [] }
 
 pub fn Shown.nothing() -> Shown { Shown {} }
+/// Whether it is of the same size and has the same layers, so that these can be compared.
+pub fn Shown.fits(old: Shown, s: Scene) -> bool { old.size.x == s.w && old.size.y == s.h && old.layers.len() == s.layers.len() }
 pub fn Shown.is_nothing(s: Shown) -> bool { s.size.x == 0 }
 
 /// Pixels a buffer already has, that only have to move down by `by`.
@@ -348,10 +366,10 @@ priv fn Changes.add(mut c: Changes, a: Area) {
 /// Rows that moved together within a buffer, from the layer `base` on: the one with the ground under
 /// them. What lies on them moves with them there and has to be painted anew.
 @derive(Copy)
-struct Roll { box: Area, by: i32, base: u64 }
+pub struct Roll { pub box: Area, pub by: i32, pub base: u64 }
 
 /// Finds what was scrolled. A list may be several layers with the same box.
-priv fn Scene.rolls(s: Scene, old: Shown) -> Vec<Roll> {
+pub fn Scene.rolls(s: Scene, old: Shown) -> Vec<Roll> {
     let out: Vec<Roll> = []
     for n in 0..s.layers.len() {
         let t = old.layers[n]
@@ -400,7 +418,7 @@ priv fn Scene.after(s: Scene, old: Shown, r: Roll) -> Option<Changes> {
 /// that only moved are not among the areas.
 pub fn Scene.changes(s: Scene, old: Shown, shift: bool) -> Changes {
     let out = Changes {}
-    if old.size.x != s.w || old.size.y != s.h || old.page != s.page || old.layers.len() != s.layers.len() { out.areas.push(s.whole()); return out }
+    if !old.fits(s) || old.page != s.page { out.areas.push(s.whole()); return out }
     let rolls = s.rolls(old)
     for r in rolls {
         let some: Option<Changes> = if shift { s.after(old, r) } else { .None }

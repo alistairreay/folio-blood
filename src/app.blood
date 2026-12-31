@@ -228,8 +228,9 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
 /// Whether a window is about to draw.
 pub fn Win.draws(w: Win) -> bool { w.shown && w.dirty && w.window.room() }
 
-priv fn Win.show(mut w: Win, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
-    w.window.present(w.front.scene, mut ink, mut gpu, w.wide, w.high, w.dirty)
+priv fn Win.show(mut w: Win, round: bool, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+    w.window.round = round
+    w.window.present(mut w.front.scene, mut ink, mut gpu, w.wide, w.high, w.dirty)
     if w.window.is_late(gpu) { w.dirty = true }
 }
 
@@ -243,7 +244,7 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     // What the pointer or files are held over may have moved, or be something else.
     if folio.hand.look_again(mut a.wins[i].front, a.wins[i].hand) { a.wins[i].dirty = true }
     if a.drag.window == a.wins[i].id { a.aim(i) }
-    a.wins[i].show(mut a.kit.ink, mut a.gpu)
+    a.wins[i].show(a.kit.theme.radius > 0.0, mut a.kit.ink, mut a.gpu)
     let typing: Option<(i32, i32, i32, i32)> = if a.wins[i].front.caret() is .Some(b) { .Some((b.x.to_i32(), b.y.to_i32(), b.w.to_i32(), b.h.to_i32())) } else { .None }
     if typing != a.wins[i].typing || typing.is_some() && !a.wins[i].window.takes_input() {
         a.wins[i].window.take_input(typing.is_some(), typing ?? (0, 0, 0, 0))

@@ -198,7 +198,7 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
         for n in 0..5u64 { if fds[4 + n].revents != 0 { if a.looks.notice(n, now, mut a.kit) != .Nothing { a.renew() } } }
         if rest_at != 0 && now >= rest_at {
             rest_at = 0
-            for i in 0..a.wins.len() { a.wins[i].window.rest(a.gpu) }
+            for i in 0..a.wins.len() { if a.wins[i].window.rest(a.gpu) { a.wins[i].dirty = true } }
             a.kit.ink.rest()
             folio.sys.Sys.trim()
         }
