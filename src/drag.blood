@@ -189,8 +189,8 @@ pub fn picture(mut k: folio.kit.Kit, mut gpu: Option<folio.gpu.Gpu>, f: folio.fr
         s.layers[0].begin(s.scale)
         area = s.layers[0].area(own)
         s.layers[0].box = area
-        if grid { folio.tiles.draw(mut s.layers[0], mut k, c.folder, look, g, wide, line, line, line + 1) }
-        else { folio.rows.draw(mut s.layers[0], mut k, c.folder, look, wide, line, line, line + 1) }
+        if grid { folio.tiles.draw(mut s.layers[0], mut k, c.folder, look, g, wide, line, line + 1) }
+        else { folio.rows.draw(mut s.layers[0], mut k, c.folder, look, wide, line, line + 1) }
         let fetched = fetch(s.layers[0], mut k.ink.pictures, mut gpu)
         let out: Vec<u32> = []
         folio.soft.paint(s, k.ink, area, mut out)
@@ -421,6 +421,42 @@ test "a folder springs open under files that stay" {
         assert d.since == 7690 && d.tick(7700) == .Nothing
         t.hold(mut d, t.spot(.Here, 3))
         assert d.since == 0
+        t.gone()
+    }
+}
+
+test "a pointer takes files up when it moves, and a finger when it has rested" {
+    provide { std.Unsafe, folio.sys.Sys } {
+        let t = stage("hand")
+        let h = folio.hand.Hand.new()
+        let (x, y) = t.spot(.Here, 2)
+        folio.hand.press(mut t.front, mut h, mut t.kit, mut t.desk, x, y)
+        folio.hand.motion(mut t.front, mut h, mut t.kit, mut t.desk, x + 5.0, y + 4.0)
+        assert h.taken().is_none()
+        folio.hand.motion(mut t.front, mut h, mut t.kit, mut t.desk, x + 6.0, y + 4.0)
+        assert h.taken() == .Some((0u64, folio.front.Which.Here, 2i64)) && folio.hand.carried(t.front, 0, .Here, 2) == ["${t.root}/file.txt"]
+        folio.hand.cancel(mut t.front, mut h)
+        assert h.taken().is_none()
+        // What is selected goes along, unless something else is dragged.
+        t.front.halves[0].pane.select(2, false)
+        t.front.halves[0].pane.here.folder.extend(3)
+        assert folio.hand.carried(t.front, 0, .Here, 3) == ["${t.root}/file.txt", "${t.root}/other.txt"] && folio.hand.carried(t.front, 0, .Here, 0) == ["${t.root}/a"]
+
+        // A finger that moves at once scrolls. After a while there is the menu, and then the file
+        // comes along instead.
+        t.desk.now = 1000
+        folio.hand.press(mut t.front, mut h, mut t.kit, mut t.desk, x, y, 1)
+        folio.hand.touch_move(mut t.front, mut h, mut t.kit, mut t.desk, 1, x, y + 30.0, 10)
+        assert h.taken().is_none() && !h.rests()
+        folio.hand.touch_up(mut t.front, mut h, mut t.kit, mut t.desk, 1, 20, 0.0)
+        folio.hand.press(mut t.front, mut h, mut t.kit, mut t.desk, x, y, 1)
+        t.desk.now = 1500
+        let _ = folio.hand.tick(mut t.front, mut h, mut t.desk, 0.0)
+        assert h.rests()
+        folio.hand.touch_move(mut t.front, mut h, mut t.kit, mut t.desk, 1, x + 3.0, y, 30)
+        assert h.taken().is_none()
+        folio.hand.touch_move(mut t.front, mut h, mut t.kit, mut t.desk, 1, x + 12.0, y, 40)
+        assert h.taken().is_some() && !t.front.pop.is_open()
         t.gone()
     }
 }

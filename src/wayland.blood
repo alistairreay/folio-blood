@@ -199,6 +199,12 @@ pub struct Window {
     priv cursor_size: u32,
     priv home: str,
     priv cursor_buffer: u32 = 0,
+    /// Pixels that were painted in software so far, and those that were only moved; for `--bench`.
+    pub painted: u64 = 0,
+    pub moved: u64 = 0,
+    /// Frames shown so far, and times that the screen could have shown another one in between.
+    pub frames: u64 = 0,
+    pub missed: u64 = 0,
     /// A frame was given and not yet shown.
     pub waiting: bool = false,
     /// When the compositor last asked for a frame, by its own clock and by ours, and the
@@ -211,6 +217,8 @@ pub struct Window {
     /// The buffer with the frame after that, which the surface has but does not show yet; 0 for
     /// none.
     priv next: u32 = 0,
+    /// What moves did not come far enough to look different, so that the next frame is for later.
+    priv skipped: bool = false,
     /// The compositor went away, or refused something.
     pub broken: bool = false,
     pub error: str = "",
@@ -524,10 +532,13 @@ priv fn Window.handle(mut w: Window, object: u32, op: u32, d: [u8]) needs { foli
     } else if object == i.frame {
         w.ids.frame = 0
         w.waiting = false
+        w.skipped = false
         // One refresh is what most frames are apart; pauses and doubled ones say nothing.
         let at = get(d, 0)
         let gone = (at.to_i64() - w.frame_at.to_i64()).to_f64()
         if gone >= 3.0 && gone < w.beat * 1.5 { w.beat += (gone - w.beat) * 0.1 }
+        w.frames += 1
+        w.missed += std.num.clamp((gone / w.beat + 0.5).floor() - 1.0, 0.0, 1000.0).to_u64()
         w.frame_at = at
         w.asked_at = folio.sys.now_ms()
     } else if object == i.wm {
@@ -1231,44 +1242,13 @@ priv fn Window.paint(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, ink:
         at = .Some(sheet.buffers.len() - 1)
     }
     let .Some(n) = at else { return false }
-    let map = sheet.buffers[n].map
-    let row = s.w.to_u64() * 4
-    let todo = s.changes(sheet.buffers[n].shown, true)
-    for m in todo.shifts { shift(map, row, m) }
-    for a in todo.areas {
-        // In strips, so that the pixels fit the processor's cache.
-        let y = a.y0
-        while y < a.y1 {
-            let strip = folio.scene.Area { x0: a.x0, y0: y, x1: a.x1, y1: std.num.min(y + STRIP, a.y1) }
-            folio.soft.paint(s, ink, strip, mut w.pixels)
-            let each = a.wide().to_u64()
-            let to = map + y.to_u64() * row + a.x0.to_u64() * 4
-            if a.wide() == s.w { folio.sys.Sys.copy_words(to, w.pixels.view_of()) } else {
-                for k in 0..strip.high().to_u64() { folio.sys.Sys.copy_words(to + k * row, w.pixels.view_of()[k * each..(k + 1) * each]) }
-            }
-            y = strip.y1
-        }
-    }
+    let done = folio.soft.renew(sheet.buffers[n].map, s, ink, s.changes(sheet.buffers[n].shown, true), mut w.pixels)
+    w.painted += done.0
+    w.moved += done.1
     s.note(mut sheet.buffers[n].shown)
     w.attach(mut sheet, n, s, wide, high, damage)
     true
 }
-priv const STRIP: i32 = 32
-
-/// Moves rows of pixels that stay the same within a buffer.
-priv fn shift(map: u64, row: u64, m: folio.scene.Shift) needs { folio.sys.Sys } {
-    let from = std.num.max(m.box.y0, m.box.y0 - m.by)
-    let rows = (m.box.high() - (if m.by < 0 { 0 - m.by } else { m.by })).to_u64()
-    let source = map + from.to_u64() * row + m.box.x0.to_u64() * 4
-    let target = map + (from + m.by).to_u64() * row + m.box.x0.to_u64() * 4
-    let bytes = m.box.wide().to_u64() * 4
-    if bytes == row { folio.sys.Sys.shift(target, source, rows * row); return }
-    for k in 0..rows {
-        let r = if m.by > 0 { rows - 1 - k } else { k }
-        folio.sys.Sys.shift(target + r * row, source + r * row, bytes)
-    }
-}
-
 /// Gives the surface a buffer that was drawn.
 priv fn Window.attach(mut w: Window, mut sheet: Sheet, n: u64, s: folio.scene.Scene, wide: i32, high: i32, damage: Vec<folio.scene.Area>) {
     s.note(mut sheet.shown)
@@ -1282,7 +1262,7 @@ priv fn Window.attach(mut w: Window, mut sheet: Sheet, n: u64, s: folio.scene.Sc
 /// Whether a frame can be drawn. While one waits to be shown, the next can be drawn: then that is
 /// ready as soon as the compositor asks, and a slow machine does not miss every other picture of
 /// the screen. Not while the size changes, which would make that a waste.
-pub fn Window.room(w: Window) -> bool { !w.waiting || w.settled && w.next == 0 }
+pub fn Window.room(w: Window) -> bool { !w.waiting || w.settled && w.next == 0 && !w.skipped }
 
 /// When a frame that is drawn now will be seen, in milliseconds by this program's clock. What moves
 /// is drawn where it is then, so that it moves evenly however long the drawing takes.
@@ -1319,8 +1299,9 @@ priv fn Window.commit(mut w: Window) {
 }
 
 /// Shows a scene, if it differs from what is shown. `wide` by `high` is the window's size in
-/// interface pixels. While the last one waits to be shown, this one becomes the next.
-pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) needs { folio.sys.Sys, folio.gpu.Gl } {
+/// interface pixels. While the last one waits to be shown, this one becomes the next. With `more`
+/// to come the compositor is asked when, even if this one looks like the last.
+pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32, more: bool) needs { folio.sys.Sys, folio.gpu.Gl } {
     let sheet = std.mem.replace(mut w.sheet, Sheet {})
     let new = false
     if w.hard { new = w.paint_hard(mut sheet, s, mut ink, mut gpu, wide, high) }
@@ -1329,12 +1310,15 @@ pub fn Window.present(mut w: Window, s: folio.scene.Scene, mut ink: folio.ink.In
         if new && w.turned { w.call(w.ids.surface, 7, [0]); w.turned = false }
     }
     w.sheet = move sheet
-    if new && !w.waiting { w.commit() }
+    if w.waiting { w.skipped = !new && more } else if new || more { w.commit() }
 }
+
+/// Whether pictures of the last frame are still to be sent to the graphics processor.
+pub fn Window.is_late(w: Window, gpu: Option<folio.gpu.Gpu>) -> bool { if gpu is .Some(g) { w.hard && g.is_late(w.number) } else { false } }
 
 /// The same with the graphics processor. When that has no memory left, the software goes on.
 priv fn Window.paint_hard(mut w: Window, mut sheet: Sheet, s: folio.scene.Scene, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>, wide: i32, high: i32) -> bool needs { folio.sys.Sys, folio.gpu.Gl } {
-    let late = if gpu is .Some(g) { g.late } else { false }
+    let late = w.is_late(gpu)
     let damage = s.changes(sheet.shown, false).areas
     if late && damage.is_empty() { damage.push(s.whole()) }
     if damage.is_empty() { return false }

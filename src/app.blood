@@ -205,7 +205,10 @@ priv fn App.list_rows(mut a: App) needs { folio.sys.Sys } {
 /// Whether a window is about to draw.
 pub fn Win.draws(w: Win) -> bool { w.shown && w.dirty && w.window.room() }
 
-priv fn Win.show(mut w: Win, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } { w.window.present(w.front.scene, mut ink, mut gpu, w.wide, w.high) }
+priv fn Win.show(mut w: Win, mut ink: folio.ink.Ink, mut gpu: Option<folio.gpu.Gpu>) needs { folio.sys.Sys, folio.gpu.Gl } {
+    w.window.present(w.front.scene, mut ink, mut gpu, w.wide, w.high, w.dirty)
+    if w.window.is_late(gpu) { w.dirty = true }
+}
 
 pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     let seen = a.wins[i].window.seen_at()
@@ -224,6 +227,11 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
         a.wins[i].typing = typing
     }
     if !a.kit.missing.is_empty() { let more = std.mem.replace(mut a.kit.missing, []); for m in move more { a.pictures.push(move m) } }
+    if a.kit.is_full() {
+        let held: Map<u32, bool> = Map.new()
+        for w in a.wins { w.front.scene.hold(mut held) }
+        a.kit.make_room(held)
+    }
 }
 
 // ---- what happens to a window
@@ -290,10 +298,16 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             if down { return a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) }
             a.wins[i].front.top_release(x, y)
         },
-        .Scroll { y, clicks_y, at, .. } => { let seen = a.wins[i].window.seen_at(); a.wins[i].front.pop.wheel(y, clicks_y, at, seen) },
-        .TouchDown { id, x, y, .. } => {
+        .Scroll { y, clicks_y, stop, at, .. } => {
+            let seen = a.wins[i].window.seen_at()
+            if y != 0.0 || clicks_y != 0 { a.wins[i].front.pop.wheel(y, clicks_y, at, seen) }
+            if stop { a.wins[i].front.pop.let_go(at, seen) }
+        },
+        .TouchDown { id, x, y, at } => {
             if a.wins[i].finger >= 0 { return true }
             a.wins[i].touched = y
+            // It stops what moves, and speeds count from here.
+            if a.wins[i].front.pop.menu.is_none() { a.wins[i].front.pop.wheel(0.0, 0, at, 0.0) }
             if !a.wins[i].front.top_press(mut a.kit, x, y, whole, a.desk.now, a.wins[i].hand.shift) { return false }
             a.wins[i].finger = id
         },
@@ -304,7 +318,12 @@ priv fn App.on_top(mut a: App, i: u64, e: folio.wayland.Event) -> bool needs { f
             a.wins[i].touched = y
             a.wins[i].front.top_motion(mut a.kit, x, y, whole)
         },
-        .TouchUp { id, .. } => if id == a.wins[i].finger { a.wins[i].finger = -1; a.wins[i].front.top_release(a.wins[i].front.pop_x, a.wins[i].touched) },
+        .TouchUp { id, at } => if id == a.wins[i].finger {
+            a.wins[i].finger = -1
+            let seen = a.wins[i].window.seen_at()
+            a.wins[i].front.pop.let_go(at, seen)
+            a.wins[i].front.top_release(a.wins[i].front.pop_x, a.wins[i].touched)
+        },
         .TouchCancel => a.wins[i].finger = -1,
         .Key { code, stroke } => {
             a.top_key(i, stroke)

@@ -33,12 +33,12 @@ pub fn arrow_at(text: f64, zoom: f64, depth: u32) -> (f64, f64) {
     (x, x + round(18.0 * text))
 }
 
-/// Where a row goes in a layer that begins with the row `base`. Each keeps its place on the screen's
+/// Where a row goes in a layer that begins with the row `from`. Each keeps its place on the screen's
 /// pixels, whichever is the first.
-pub fn top(l: folio.scene.Layer, high: f64, i: u64, base: u64) -> f64 { (l.px(i.to_f64() * high) - l.px(base.to_f64() * high)).to_f64() / l.scale }
+pub fn top(l: folio.scene.Layer, high: f64, i: u64, from: u64) -> f64 { (l.px(i.to_f64() * high) - l.px(from.to_f64() * high)).to_f64() / l.scale }
 
 /// Draws the rows `from` to `end` of a folder, `wide` across. The first one is at the top.
-pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, look: Look, wide: f64, base: u64, from: u64, end: u64) needs { folio.sys.Sys } {
+pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Folder, look: Look, wide: f64, from: u64, end: u64) needs { folio.sys.Sys } {
     let t = k.theme.clone()
     let high = row_height(k, look.zoom)
     let picture = round(20.0 * look.zoom * t.text)
@@ -50,7 +50,7 @@ pub fn draw(mut l: folio.scene.Layer, mut k: folio.kit.Kit, f: folio.folder.Fold
     let arrow = round(18.0 * t.text)
     for i in from..std.num.min(end, f.count()) {
         let r = f.row(i)
-        let y = top(l, high, i, base)
+        let y = top(l, high, i, from)
         let own = folio.scene.box(0.0, y, wide, high)
         let dir = r.kind == folio.listing.FOLDER
         let name = f.name(i)

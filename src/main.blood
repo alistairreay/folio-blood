@@ -71,6 +71,8 @@ priv const DRIVES: i64 = 15000
 priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, std.sys.Threads } {
     // Whoever pastes from here may be gone before it has read everything.
     folio.sys.Sys.ignore_pipes()
+    let gpu_wanted = if o.renderer.is_empty() { PREFERS_GPU } else { o.renderer == "gpu" }
+    if gpu_wanted { folio.sys.set_env(folio.gpu.NO_TURN.0, folio.gpu.NO_TURN.1) }
     let home = env("HOME", "/")
     let looks = folio.looks.Looks.new(home)
     let session = folio.wayland.Session {
@@ -99,7 +101,6 @@ priv fn run(o: Options) -> u8 needs { folio.sys.Sys, folio.gpu.Gl, std.sys.Env, 
     let _ = a.looks.take_fonts(mut a.kit)
     let _ = a.looks.ask_hyprland(mut a.kit)
 
-    let gpu_wanted = if o.renderer.is_empty() { PREFERS_GPU } else { o.renderer == "gpu" }
     let mounts = folio.sys.open("/proc/self/mountinfo", 0)
     let rest_at: i64 = 0
     let look_at: i64 = 0
