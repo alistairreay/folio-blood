@@ -58,13 +58,15 @@ pub fn main(args: [str], session: folio.wayland.Session, prefers_gpu: bool) -> u
     let kit = folio.kit.Kit.new()
     kit.home = session.home.clone()
     looks.read(mut kit)
-    let wish = folio.wayland.Wish { number: 1, title: folio.text.name_of(path), app: "folio-preview", least: (480, 360), token: std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") ?? "", parent: "" }
+    let touch = folio.settings.Settings.new(session.home).get("General", "touch")
+    let wish = folio.wayland.Wish { number: 1, title: folio.text.name_of(path), app: "folio-preview", least: least(folio.touch.decide(touch, false)), token: std.sys.Env.var_non_empty("XDG_ACTIVATION_TOKEN") ?? "", parent: "" }
     let .Some(window) = folio.wayland.Window.open(session, wish) else {
         let _ = folio.sys.write_all(2, "folio: no Wayland display to show a window on\n")
         return 1
     }
     let w = window
-    let own = measure(w.screen())
+    let screen = w.screen()
+    let own = measure(screen)
     let v = View.new(folio.mime.Types.load(folio.mime.data_dirs()))
     v.now = folio.sys.now_ms()
     v.resize(own.0.to_f64(), own.1.to_f64())
@@ -75,7 +77,10 @@ pub fn main(args: [str], session: folio.wayland.Session, prefers_gpu: bool) -> u
     v.item.language = looks.language.clone()
     v.item.show(path, v.types)
     // What the file is shown with is read while the rest gets ready.
-    let r = Room { looks, kit, window: w, own, view: v, follows: o.follow, name: folio.text.name_of(path), fits: (0, 0) }
+    let r = Room { looks, kit, window: w, own, view: v, follows: o.follow, name: folio.text.name_of(path), fits: (0, 0), touch, narrow: screen.0 > 0 && screen.0 < 1000 }
+    r.fingers(r.window.has_fingers())
+    // Its size is known before it is drawn.
+    if r.kit.touch && r.narrow { r.window.settle() }
     let jobs = folio.jobs.Jobs.new(folio.mime.data_dirs())
     let players = Vec.new_linear()
     let _ = r.serve(mut jobs, mut players)
@@ -89,6 +94,8 @@ pub fn main(args: [str], session: folio.wayland.Session, prefers_gpu: bool) -> u
     0
 }
 
+/// The least size of the window.
+priv fn least(touch: bool) -> (i32, i32) { if touch { (320, 320) } else { (480, 360) } }
 /// As large as is good to look at, and never the whole screen.
 priv fn measure(screen: (i32, i32)) -> (i32, i32) {
     if screen.0 <= 0 || screen.1 <= 0 { return (1100, 760) }
@@ -121,6 +128,10 @@ struct Room {
     /// Memory for the next picture of what plays.
     spare: folio.thumbs.Image = folio.thumbs.Image {},
     fits: (i32, i32),
+    /// What the settings say of touch mode; and that the screen is one of a phone, or of a tablet held
+    /// upright, all of which the window takes then.
+    touch: str = "",
+    narrow: bool = false,
     done: bool = false,
 }
 
@@ -320,6 +331,15 @@ priv fn Room.hear(mut r: Room) needs { folio.sys.Sys } {
 
 // ---- the window
 
+/// There is a touchscreen, or no longer.
+priv fn Room.fingers(mut r: Room, screen: bool) {
+    let on = folio.touch.decide(r.touch, screen)
+    if on == r.kit.touch { return }
+    r.kit.touch = on
+    r.window.least(least(on))
+    if on && r.narrow && !r.window.fullscreen { r.window.toggle_fullscreen() }
+    r.view.renew()
+}
 priv fn Room.event(mut r: Room, e: folio.wayland.Event) needs { folio.sys.Sys } {
     let seen = r.window.seen_at()
     match e {
@@ -347,6 +367,7 @@ priv fn Room.event(mut r: Room, e: folio.wayland.Event) needs { folio.sys.Sys } 
         .TouchMove { id, x, y, at } => r.view.touch_move(mut r.kit, id, x, y, at),
         .TouchUp { id, at } => r.view.touch_up(mut r.kit, id, at, seen),
         .TouchCancel => r.view.touch_cancel(),
+        .Fingers { on } => r.fingers(on),
         .Key { code, stroke } => {
             r.view.key(stroke, r.kit.words.mirrored, seen)
             if stroke.repeats && r.window.keys.rate > 0 { r.held = .Some(Held { code, stroke, at: r.view.now + r.window.keys.delay.to_i64() }) }

@@ -2,14 +2,15 @@
 namespace folio.controls
 
 /// How a control stands: under the pointer, on, or not to be used; and the color it lies on, when that
-/// isn't the window's own.
+/// isn't the window's own. What a finger presses is under the pointer too, and shows it a little more
+/// in touch mode.
 @derive(Copy)
 pub struct State { pub hover: bool = false, pub on: bool = false, pub off: bool = false, pub quiet: bool = false, pub keyed: bool = false, pub under: u32 = 0 }
 
 pub fn icon_button(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box, icon: folio.icon.Icon, size: f64, s: State) {
     let t = k.theme.clone()
     let under = if s.under == 0 { t.ground } else { s.under }
-    let ground = if s.on { folio.theme.over(under, t.accent, 0.16) } else if s.hover && !s.off { folio.theme.over(under, t.ink, 0.08) } else { 0 }
+    let ground = if s.on { folio.theme.over(under, t.accent, 0.16) } else if s.hover && !s.off { folio.theme.over(under, t.ink, if k.touch { 0.10 } else { 0.08 }) } else { 0 }
     if ground != 0 { l.round(mut k.ink.masks, l.area(b), k.corner(4.0) * l.scale, ground) }
     let color = if s.off { folio.theme.over(t.ground, t.ink, 0.35) } else if s.on { t.bright } else if s.quiet && !s.hover { folio.theme.over(t.ground, t.second, 0.6) } else { t.ink }
     k.icon(mut l, icon, b, k.at(size), color)
@@ -26,7 +27,7 @@ pub fn button(mut l: folio.scene.Layer, mut k: folio.kit.Kit, b: folio.scene.Box
     let fill = if tone == .Erases { t.red } else { t.accent }
     let r = k.corner(4.0)
     if s.keyed { l.round(mut k.ink.masks, l.area(b.inset(-3.0, -3.0)), (if r > 0.0 { r + 3.0 } else { 0.0 }) * l.scale, t.ground, 2 * l.hair(), fill); l.lift() }
-    let ground = if tone != .Plain { if s.hover { folio.theme.mix(fill, 0xffffffff, 0.08) } else { fill } } else { folio.theme.fade(t.ink, if s.hover { 0.10 } else { 0.05 }) }
+    let ground = if tone != .Plain { if s.hover { folio.theme.mix(fill, 0xffffffff, 0.08) } else { fill } } else { folio.theme.fade(t.ink, if !s.hover { 0.05 } else if k.touch { 0.15 } else { 0.10 }) }
     l.round(mut k.ink.masks, l.area(b), r * l.scale, ground)
     let st = if tone == .Erases { k.bold(13.0, t.ground) } else if tone == .Primary { k.bold(13.0, t.accent_ink) } else { k.style(13.0, t.ink) }
     let _ = k.ink.label(mut l, b.inset(8.0, 0.0), text, st, .Center)
