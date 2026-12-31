@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""Measures Wayland programs the same way, whatever they are made with: start, memory, scrolling, rest.
+
+    tools/measure blood=build/folio qt=/usr/bin/folio
+    tools/measure --quick blood="build/folio --renderer gpu"
+    tools/measure --table monday.txt tuesday.txt      puts what earlier runs printed into one table
+
+A program is NAME=COMMAND. It is started on a folder this script makes, whose path goes to the end
+of the command or where {} is. The process watched is the one that opens the window, with its
+children. Programs take turns, so that a machine that gets slower meanwhile is slower for all.
+
+    --runs N      whole runs of each program: start, open, scroll, rest (3)
+    --starts N    more starts, for the time only (10)
+    --cold N      starts after its files were pushed out of memory (3)
+    --rest S      seconds of rest at the end of a run (30)
+    --quick       --runs 1 --starts 5 --cold 1 --rest 10
+    --folder DIR  a folder of your own instead of 10,000 empty files
+    --open KEYS   what opens the folder, in the words of `drive` ("key Ctrl+l type {} wait 200 key Return")
+    --at X Y      where to scroll; it looks for a place that scrolls unless told
+    --shots DIR   pictures of each program's first frames and of each step, to see that they show the same
+
+docs/measuring.md says what each number means and where it misleads. Needs Python 3, /proc and a
+compositor that `drive` works with; `grim` only for --shots."""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import glob, importlib.machinery, importlib.util, json, os, platform, select, shlex, shutil, signal, socket, statistics, struct, subprocess, tempfile, time
+
+loader = importlib.machinery.SourceFileLoader("drive", os.path.join(os.path.dirname(os.path.realpath(__file__)), "drive"))
+drive = importlib.util.module_from_spec(importlib.util.spec_from_loader("drive", loader))
+loader.exec_module(drive)
+Wrong = drive.Wrong
+
+QUIET = 0.5  # Seconds without a new frame after which a window stands still.
+STEPS, STEP = 300, 40  # The scroll that is measured: as many steps of as many pixels, at 60 Hz.
+# In every Linux system, so nobody's burden.
+BASE = ("ld-linux-x86-64", "ld-linux-armhf", "ld-linux", "ld-musl-armhf", "libc", "libm", "libdl", "libpthread", "librt", "libresolv", "libgcc_s", "libstdc++")
+
+
+# Between the program and the compositor
+
+class Watch:
+    """Stands between a program and the compositor, passes everything on and notes when frames come.
+
+    It is a process of its own, so that what this script does meanwhile delays nothing.
+    After frame number `hold` it passes nothing on until `release`, so that a picture can be taken."""
+
+    def __init__(self, hold=0):
+        self.path = f"{drive.display_path()}.measure-{os.getpid()}"
+        door = drive.open_door(self.path)
+        self.told, tell = os.pipe()
+        wait, self.go_on = os.pipe()
+        self.pid = os.fork()
+        if self.pid == 0:
+            try:
+                os.close(self.told)
+                os.close(self.go_on)
+                notes = Notes(tell, wait, hold)
+                relay = drive.Relay(door, lambda client, server: Watched(client, server, notes))
+                # The other end closes when this script ends, however it ends.
+                relay.doors[wait] = lambda _: os._exit(0)
+                relay.run()
+            finally:
+                os._exit(0)
+        door.close()
+        os.close(tell)
+        os.close(wait)
+        self.rest = b""
+
+    def frames(self, seconds=0):
+        """The frames that came: when, from which process, and whether in memory both share."""
+        while select.select([self.told], [], [], seconds)[0]:
+            seconds = 0
+            data = os.read(self.told, 65536)
+            if not data:
+                break
+            self.rest += data
+        *lines, self.rest = self.rest.split(b"\n")
+        return [json.loads(line) for line in lines]
+
+    def release(self):
+        os.write(self.go_on, b"!")
+
+    def end(self):
+        os.kill(self.pid, signal.SIGTERM)
+        os.waitpid(self.pid, 0)
+        os.close(self.told)
+        os.close(self.go_on)
+        os.unlink(self.path)
+
+
+class Notes:
+    """The watching process's side of the pipes."""
+
+    def __init__(self, tell, wait, hold):
+        self.tell, self.wait, self.hold, self.last = tell, wait, hold, 0
+
+    def frame(self, at, pid, shared):
+        # A window made of several surfaces commits them together: one frame.
+        if at - self.last > 0.003:
+            os.write(self.tell, json.dumps((at, pid, shared)).encode() + b"\n")
+            self.hold -= 1
+            if self.hold == 0:
+                os.read(self.wait, 1)
+        self.last = at
+
+
+class Watched:
+    """A connection of the program's, and what is known of its windows."""
+
+    def __init__(self, client, server, notes):
+        self.ways = drive.Way(client, server, after=self.listen), drive.Way(server, client)
+        self.notes, self.rest = notes, b""
+        self.pid = struct.unpack("=3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        # Objects by number: what they are. Surfaces: whether they are part of a window, have something new to show, and where that is.
+        self.things, self.surfaces, self.roles = {1: "display"}, {}, {}
+
+    def listen(self, at, data):
+        found, self.rest = drive.messages(self.rest + data)
+        for thing, number, body, _ in found:
+            if thing in self.things:
+                self.request(at, thing, self.things[thing], number, body)
+
+    def request(self, at, thing, kind, number, body):
+        words = struct.unpack_from(f"={min(3, len(body) // 4)}I", body)
+        if kind == "display" and number == 1:
+            self.things[words[0]] = "registry"
+        elif kind == "registry" and number == 0:
+            name, end = drive.read_text(body, 4)
+            if name in ("wl_compositor", "wl_subcompositor", "xdg_wm_base", "wl_shm"):
+                self.things[struct.unpack_from("=II", body, end)[1]] = name
+        elif kind == "wl_compositor" and number == 0:
+            self.things[words[0]] = "surface"
+            self.surfaces[words[0]] = {"window": False, "new": False, "shared": False}
+        elif kind == "wl_shm" and number == 0:
+            self.things[words[0]] = "pool"
+        elif kind == "pool" and number == 0:
+            self.things[words[0]] = "buffer"
+        elif kind == "wl_subcompositor" and number == 1 and words[1] in self.surfaces:
+            self.surfaces[words[1]]["window"] = True
+        elif kind == "xdg_wm_base" and number == 2:
+            self.things[words[0]] = "xdg_surface"
+            self.roles[words[0]] = words[1]
+        elif kind == "xdg_surface" and number == 1 and self.roles[thing] in self.surfaces:
+            self.things[words[0]] = "toplevel"
+            self.surfaces[self.roles[thing]]["window"] = True
+        elif kind == "surface" and number == 1:
+            self.surfaces[thing]["new"] = words[0] != 0
+            self.surfaces[thing]["shared"] = self.things.get(words[0]) == "buffer"
+        elif kind == "surface" and number == 6:
+            surface = self.surfaces[thing]
+            if surface["window"] and surface["new"]:
+                surface["new"] = False
+                self.notes.frame(at, self.pid, surface["shared"])
+        elif number == 0 and kind in ("surface", "xdg_surface", "toplevel", "buffer") or number == 1 and kind == "pool":
+            del self.things[thing]
+            self.surfaces.pop(thing, None)
+
+
+# What /proc tells
+
+def lines(path):
+    try:
+        with open(path) as f:
+            return f.read().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return []
+
+
+def family(pid):
+    """A process and all below it."""
+    below = {}
+    for path in glob.glob("/proc/[0-9]*/stat"):
+        for line in lines(path):
+            below.setdefault(int(line.rpartition(")")[2].split()[1]), []).append(int(path.split("/")[2]))
+    found = [pid]
+    for p in found:
+        found += below.get(p, [])
+    return found
+
+
+def memory(pids):
+    """In MiB: what only these processes use, their share of what others use too, and how much of that is read from files."""
+    sums = dict.fromkeys(("Private_Clean", "Private_Dirty", "Private_Hugetlb", "Swap", "SwapPss", "Pss", "Pss_File"), 0)
+    for pid in pids:
+        for line in lines(f"/proc/{pid}/smaps_rollup") or lines(f"/proc/{pid}/smaps"):
+            name, _, value = line.partition(":")
+            if name in sums:
+                sums[name] += int(value.split()[0]) / 1024
+    return {
+        "private": sums["Private_Clean"] + sums["Private_Dirty"] + sums["Private_Hugetlb"] + sums["Swap"],
+        "share": sums["Pss"] + sums["SwapPss"],
+        "files": sums["Pss_File"],
+    }
+
+
+def status(pids, field):
+    """The sum of a field of `status`."""
+    return sum(int(line.split()[1]) for pid in pids for line in lines(f"/proc/{pid}/status") if line.startswith(field + ":"))
+
+
+class Sleep:
+    """How often the threads go to sleep from now on, which is as often as they wake."""
+
+    def __init__(self, pids):
+        self.pids, self.before = pids, self.read(pids)
+
+    @staticmethod
+    def read(pids):
+        return {
+            path: int(line.split()[1])
+            for pid in pids for path in glob.glob(f"/proc/{pid}/task/*/status") for line in lines(path) if line.startswith("voluntary")
+        }
+
+    def times(self):
+        return sum(count - self.before.get(path, 0) for path, count in self.read(self.pids).items())
+
+
+class Work:
+    """Processor time from now on."""
+
+    def __init__(self, pids):
+        self.pids, self.before = pids, self.read(pids)
+
+    @staticmethod
+    def read(pids):
+        """By thread, exact; and by process in ticks of 10 ms, with threads and children that have ended."""
+        threads, ticks = {}, 0
+        for pid in pids:
+            for path in glob.glob(f"/proc/{pid}/task/*/schedstat"):
+                for line in lines(path):
+                    threads[path] = int(line.split()[0]) / 1e6
+            for line in lines(f"/proc/{pid}/stat"):
+                ticks += sum(map(int, line.rpartition(")")[2].split()[11:15]))
+        return threads, ticks * 1000 / os.sysconf("SC_CLK_TCK")
+
+    def spent(self):
+        """In ms. The exact numbers, unless threads ended and took theirs along."""
+        threads, ticks = self.read(self.pids)
+        exact = sum(ms - self.before[0].get(path, 0) for path, ms in threads.items())
+        rough = ticks - self.before[1]
+        return exact if threads and abs(exact - rough) <= 20 * len(self.pids) else rough
+
+
+def stripped(path):
+    """A file's size without what `strip` removes: the names of its parts, and what debuggers read."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        head = f.read(64)
+        if head[:4] != b"\x7fELF" or len(head) < 64:
+            return size
+        wide = head[4] == 2
+        at, = struct.unpack_from("<Q", head, 40) if wide else struct.unpack_from("<I", head, 32)
+        each, count, names = struct.unpack_from("<3H", head, 58 if wide else 46)
+        f.seek(at)
+        table = f.read(each * count)
+        # Of each part: where its name is, where it begins and how long it is.
+        parts = [struct.unpack_from("<I20x2Q" if wide else "<I12x2I", table, i * each) for i in range(len(table) // each)]
+        if names >= len(parts):
+            return size
+        f.seek(parts[names][1])
+        words = f.read(parts[names][2])
+    for name, _, length in parts:
+        if words[name:].startswith((b".symtab", b".strtab", b".debug", b".zdebug")):
+            size -= length + each
+    return size
+
+
+def mapped(pids):
+    """The program, the libraries it has in memory with their sizes, and all files it has in memory."""
+    libraries, files = {}, set()
+    for pid in pids:
+        for line in lines(f"/proc/{pid}/maps"):
+            parts = line.split(None, 5)
+            if len(parts) == 6 and parts[4] != "0" and parts[5].startswith("/") and os.path.isfile(parts[5]) and not parts[5].startswith("/dev/"):
+                path = os.path.realpath(parts[5])
+                files.add(path)
+                name, library, _ = os.path.basename(path).partition(".so")
+                if library:
+                    # By name: of two versions of a library one would do.
+                    libraries[name] = stripped(path)
+    return os.path.realpath(f"/proc/{pids[0]}/exe"), libraries, files
+
+
+# A program at work
+
+class Run:
+    """A program that was started, with a window on the screen."""
+
+    def __init__(self, program, stage, hold=0):
+        self.stage, self.driver, self.frames, self.shared = stage, stage.driver, [], False
+        self.watch = Watch(hold)
+        words = shlex.split(program["command"])
+        words = [w.replace("{}", stage.start) for w in words] if any("{}" in w for w in words) else words + [stage.start]
+        home = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_SOCKET", "DISPLAY")} | {"WAYLAND_DISPLAY": os.path.basename(self.watch.path)}
+        log = drive.display_path() + ".log"
+        to_log = [(os.POSIX_SPAWN_OPEN, 1, log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), (os.POSIX_SPAWN_DUP2, 1, 2)]
+        self.began = time.monotonic()
+        try:
+            self.child = os.posix_spawnp(words[0], words, home, file_actions=to_log, setpgroup=0)
+        except OSError as e:
+            self.watch.end()
+            raise Wrong(f"can't start {words[0]}: {e.strerror}")
+        self.log, self.pid = log, None
+        while not self.frames:
+            self.look(0.5)
+            if not self.frames and time.monotonic() - self.began > 60:
+                said = "\n".join(lines(log)[-5:])
+                self.stop()
+                raise Wrong(f"{program['name']} showed no window within a minute. Is it running already, and hands over to that one? It said:\n{said}")
+
+    def look(self, seconds=0):
+        for at, pid, shared in self.watch.frames(seconds):
+            self.frames.append(at)
+            self.pid, self.shared = self.pid or pid, shared
+
+    def still(self, since, limit=20):
+        """Waits until the window has stood still for a while. Answers the ms from `since` to its last frame, or None if it never rests."""
+        while True:
+            self.look()
+            last = max(since, self.frames[-1])
+            left = last + QUIET - time.monotonic()
+            if left <= 0:
+                return (last - since) * 1000
+            if time.monotonic() - since > limit:
+                return None
+            self.driver.pause(left * 1000)
+
+    def all(self):
+        return family(self.pid)
+
+    def full(self, program):
+        """The ms until the first frame that has contents, by its number."""
+        while len(self.frames) < program["full"] and self.still(self.began, 5) is None:
+            pass
+        return (self.frames[:program["full"]][-1] - self.began) * 1000
+
+    def stop(self):
+        """Ends what was started, politely first."""
+        if self.pid and os.path.exists(f"/proc/{self.child}"):
+            try:
+                os.killpg(self.child, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        for i in range(100):
+            if os.waitpid(self.child, os.WNOHANG)[0]:
+                break
+            if i == 50:
+                try:
+                    os.killpg(self.child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.03)
+        self.watch.end()
+        # The compositor takes the window away and gives the keyboard to nobody.
+        self.driver.pause(150)
+
+
+class Stage:
+    """What all programs share: the folders, the pointer and the keyboard, and the options."""
+
+    def __init__(self, options):
+        self.options = options
+        self.driver = drive.Driver()
+        self.compositor = struct.unpack("=3i", self.driver.wire.socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0]
+        # In the home folder, since a program may show all folders on the way, and what lies in them.
+        self.start = tempfile.mkdtemp(prefix="measure-", dir=os.path.expanduser("~"))
+        self.many = os.path.realpath(options["folder"]) if options["folder"] else os.path.join(self.start, "many")
+        for name in ("Documents", "Music", "Pictures"):
+            os.mkdir(os.path.join(self.start, name))
+        for i in range(8):
+            open(os.path.join(self.start, f"note {i + 1}.txt"), "w").close()
+        if not options["folder"]:
+            os.mkdir(self.many)
+            for i in range(10000):
+                open(os.path.join(self.many, f"file-{i + 1:05}.txt"), "w").close()
+        self.count = len(os.listdir(self.many))
+
+    def end(self):
+        shutil.rmtree(self.start, ignore_errors=True)
+
+
+def picture(path=None):
+    """The screen into a file, or as (width, height, rows of pixels, one in eight)."""
+    done = subprocess.run(["grim", path] if path else ["grim", "-t", "ppm", "-"], capture_output=True)
+    if done.returncode:
+        raise Wrong(f"grim: {done.stderr.decode().strip()}")
+    if path:
+        return None
+    _, size, _, pixels = done.stdout.split(b"\n", 3)
+    wide = int(size.split()[0]) * 3
+    return [pixels[at : at + wide] for at in range(0, len(pixels), wide * 8)]
+
+
+def likeness(shown, before, finished):
+    """How much of what the window shows in the end is there already, from 0 to 1.
+
+    Edges are compared, by their contrast: an empty window has the right background, and one that fades in
+    has everything in its place long before it can be read."""
+    there = whole = 0
+    for a, b, c in zip(shown, before, finished):
+        for i in range(3, len(c), 3):
+            if c[i : i + 3] != c[i - 3 : i] and c[i : i + 3] != b[i : i + 3]:
+                end = sum(abs(c[j] - c[j - 3]) for j in range(i, i + 3))
+                whole += end
+                there += min(end, sum(abs(a[j] - a[j - 3]) for j in range(i, i + 3)))
+    return there / max(1, whole)
+
+
+def find_full(program, stage, shots):
+    """Which frame of a start is the first with contents. Some programs show an empty window first, and fade in."""
+    program["full"] = 1
+    if not shutil.which("grim"):
+        print("There is no grim to look at frames with: the first one counts, empty or not.", file=sys.stderr)
+        return
+    before, finished = picture(), None
+
+    def has_contents(number):
+        nonlocal finished
+        run = Run(program, stage, hold=number)
+        try:
+            limit = time.monotonic() + 3
+            while len(run.frames) < number and time.monotonic() < limit:
+                run.look(0.1)
+            stage.driver.pause(500)
+            shown = picture()
+            if shots:
+                picture(f"{shots}-frame-{number}.png")
+            if finished is None:
+                run.watch.release()
+                run.still(run.began)
+                stage.driver.pause(500)
+                finished = picture()
+        finally:
+            run.stop()
+        return len(run.frames) < number or likeness(shown, before, finished) > 0.5
+
+    empty, full = 0, 1
+    while not has_contents(full) and full < 64:
+        empty, full = full, full * 2
+    while full - empty > 1:
+        between = (empty + full) // 2
+        empty, full = (empty, between) if has_contents(between) else (between, full)
+    program["full"] = full
+
+
+def spot(run, stage, program):
+    """A place where scrolling moves the long list: there it moves for as long as one likes."""
+    if stage.options["at"]:
+        return stage.options["at"]
+    w, h = stage.driver.width, stage.driver.height
+    for x in (0.5, 0.4, 0.3, 0.6, 0.7, 0.8):
+        stage.driver.move(w * x, h * 0.55)
+        run.still(time.monotonic(), 3)
+        before = len(run.frames)
+        stage.driver.scroll(200, 30, lift=300)
+        run.look()
+        if len(run.frames) - before > 10:
+            return w * x, h * 0.55
+    raise Wrong(f"nothing scrolls in {program['name']}; see with --shots whether the folder opened, and say --at X Y")
+
+
+def whole(program, stage, note, rest, pictures=None):
+    """Start, open the folder, scroll, rest. `note` takes a name and a number."""
+    driver = stage.driver
+
+    def show(name):
+        if pictures:
+            picture(f"{pictures}-{name}.png")
+
+    def remember(when):
+        for kind, mib in memory(run.all()).items():
+            note(f"{kind} {when}", mib)
+
+    run = Run(program, stage)
+    try:
+        note("still", run.still(run.began))
+        note("first", run.full(program))
+        note("frame", (run.frames[0] - run.began) * 1000)
+        driver.pause(3000)
+        remember("start")
+        show("start")
+
+        words = [w.replace("{}", stage.many) for w in shlex.split(stage.options["open"])]
+        drive.play(driver, words[:-2])
+        run.look()
+        before = len(run.frames)
+        asked = time.monotonic()
+        drive.play(driver, words[-2:])
+        took = run.still(asked)
+        if len(run.frames) == before:
+            raise Wrong(f"{program['name']} did not open the folder on: {stage.options['open']}")
+        note("open", took)
+        driver.pause(2000)
+        remember("open")
+        show("open")
+
+        if "at" not in program:
+            program["at"] = spot(run, stage, program)
+        driver.move(*program["at"])
+        run.still(time.monotonic(), 3)
+        driver.pause(500)
+        pids = run.all()
+        work, theirs = Work(pids), Work([stage.compositor])
+        run.look()
+        before = len(run.frames)
+        # The finger rests before it is lifted, so that nothing coasts on: how far that goes is each program's own affair.
+        begun = time.monotonic()
+        driver.scroll(STEP, STEPS, 60, lift=300)
+        ended = time.monotonic()
+        run.still(ended, 3)
+        note("work", work.spent())
+        note("their work", theirs.spent())
+        frames = [at for at in run.frames[before:] if at < ended - 0.28]
+        note("frames", len(frames))
+        if len(frames) > 1:
+            note("gap", max(b - a for a, b in zip([begun, *frames], frames)) * 1000)
+        show("scrolled")
+
+        driver.scroll(stage.count * 40 / 180, 180, 60, lift=300)
+        run.still(time.monotonic(), 5)
+        driver.pause(500)
+        remember("scrolled")
+        show("end")
+
+        # What a program does once after work, it may do; what it does all the time counts.
+        driver.pause(min(5, rest / 3) * 1000)
+        pids = run.all()
+        work, sleep, since = Work(pids), Sleep(pids), time.monotonic()
+        driver.pause((rest - min(5, rest / 3)) * 1000)
+        seconds = time.monotonic() - since
+        note("wakes", sleep.times() / seconds)
+        note("rest work", work.spent() / seconds)
+        remember("rest")
+        note("threads", status(run.all(), "Threads"))
+        note("peak", status(run.all(), "VmHWM") / 1024)
+        binary, program["libraries"], program["files"] = mapped(run.all())
+        program["stripped"] = stripped(binary)
+        program["drawn"] = "by the processor" if run.shared else "by the graphics driver"
+        program["said"] = [line[:200] for line in lines(run.log)[-4:]]
+    finally:
+        run.stop()
+
+
+def quick(program, stage, note, name):
+    """Only a start."""
+    run = Run(program, stage)
+    try:
+        still = run.still(run.began)
+        note(name, run.full(program))
+        if name == "first":
+            note("still", still)
+            note("frame", (run.frames[0] - run.began) * 1000)
+    finally:
+        run.stop()
+
+
+def push_out(program):
+    """Asks the system to forget the files a program had in memory. Those that others have in use stay."""
+    for path in program["files"]:
+        fd = os.open(path, os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+
+
+# What is printed
+
+ROWS = [
+    ("", "Start", ""),
+    ("frame", "until the first frame, empty or not", "ms"),
+    ("first", "until a frame has contents", "ms"),
+    ("still", "until it stands still", "ms"),
+    ("cold", "contents, files not in memory", "ms"),
+    ("", "Memory of its own, and with its share of what others use too", ""),
+    ("start", "after start", "MiB"),
+    ("open", "after opening the folder", "MiB"),
+    ("scrolled", "after scrolling through it", "MiB"),
+    ("rest", "after resting", "MiB"),
+    ("files rest", "of that, read from files", "MiB "),
+    ("peak", "most at any time (RSS)", "MiB "),
+    ("", "Work", ""),
+    ("open", "opening the folder, until still", "ms"),
+    ("work", f"processor, {STEPS} steps at 60 Hz", "ms"),
+    ("their work", "the compositor's for these", "ms"),
+    ("frames", "frames shown meanwhile", ""),
+    ("gap", "longest wait for a frame", "ms"),
+    ("", "At rest", ""),
+    ("threads", "threads", ""),
+    ("wakes", "wake-ups a second", "/s"),
+    ("rest work", "processor a second", "ms/s"),
+]
+
+
+def middle(values, digits=0):
+    """The median, and in brackets the lowest and the highest."""
+    values = [v for v in values if v is not None]
+    if not values:
+        return "-"
+    low, mid, high = (f"{v:.{digits}f}" for v in (min(values), statistics.median(values), max(values)))
+    return mid if low == high else f"{mid} ({low}-{high})"
+
+
+def table(results):
+    rows = [["", *(r["name"] for r in results)]]
+    for key, label, unit in ROWS:
+        if not key:
+            rows.append([label])
+            continue
+        row = [f"  {label}{', ' + unit.strip() if unit else ''}"]
+        for r in results:
+            v = r["values"]
+            if unit == "MiB":
+                row.append(f"{middle(v.get(f'private {key}', []), 1)} / {middle(v.get(f'share {key}', []), 1)}")
+            else:
+                row.append(middle(v.get(key, []), 1 if unit in ("MiB ", "/s", "ms/s") else 0))
+        rows.append(row)
+    rows.append(["Files"])
+    shared = set.intersection(*(set(r["libraries"]) for r in results)) if len(results) > 1 else set()
+    own = [{name: size for name, size in r["libraries"].items() if name not in shared and name not in BASE} for r in results]
+    rows.append(["  program, stripped, KiB", *(f"{r['stripped'] / 1024:.0f}" for r in results)])
+    rows.append([f"  libraries{' only it uses' if len(results) > 1 else ' beyond the C library'}, KiB", *(f"{sum(o.values()) / 1024:.0f} in {len(o)}" for o in own)])
+    wide = [max(len(row[i]) for row in rows if len(row) > i and (i or len(row) > 1)) for i in range(len(rows[0]))]
+    text = "\n".join("  ".join(cell.ljust(wide[i]) if i == 0 and len(row) > 1 else cell.rjust(wide[i]) if i else cell for i, cell in enumerate(row)).rstrip() for row in rows)
+    for r, libraries in zip(results, own):
+        names = [f"{name} {size / 1024:.0f}" for name, size in sorted(libraries.items(), key=lambda x: -x[1])]
+        text += f"\n\n{r['name']}: {r['command']}\n  {r['machine']}\n  drawn {r['drawn']}\n  libraries, KiB: {', '.join(names) or 'none'}"
+        text += "".join(f"\n  it said: {line}" for line in r["said"])
+    return text
+
+
+def detour():
+    """How many ms watching adds each time a program waits for an answer of the compositor."""
+    def trip(path):
+        wire, took = drive.Wire(path), []
+        for _ in range(200):
+            began = time.monotonic()
+            wire.sync()
+            took.append(time.monotonic() - began)
+        wire.socket.close()
+        return statistics.median(took) * 1000
+
+    watch = Watch()
+    try:
+        return trip(watch.path) - trip(drive.display_path())
+    finally:
+        watch.end()
+
+
+def machine(driver):
+    cpu = next((line.split(":", 1)[1].strip() for name in ("model name", "Processor", "Hardware") for line in lines("/proc/cpuinfo") if line.startswith(name)), "")
+    governor = "".join(lines("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"))
+    return ", ".join(x for x in (f"{os.cpu_count()} x {cpu or platform.machine()}", governor, f"Linux {platform.release()}", f"{driver.width}x{driver.height}", f"watching adds {detour():.2f} ms to a round trip") if x)
+
+
+def busy():
+    load = os.getloadavg()[0]
+    return f"The machine has other work (load {load:.1f}): times are too long, and spread." if load > 0.3 * os.cpu_count() else ""
+
+
+def read_back(paths):
+    results = []
+    for path in paths:
+        results += [json.loads(line[5:]) for line in lines(path) if line.startswith("json ")]
+    if not results:
+        raise Wrong("no line in there begins with json")
+    return results
+
+
+def arguments(words):
+    o = {"runs": 3, "starts": 10, "cold": 3, "rest": 30, "folder": None, "open": "key Ctrl+l wait 200 type {} wait 200 key Return", "at": None, "shots": None}
+    programs = []
+    words = list(words)
+    while words:
+        word = words.pop(0)
+        name = word.removeprefix("--")
+        if word == "--quick":
+            o |= {"runs": 1, "starts": 5, "cold": 1, "rest": 10}
+        elif word.startswith("--") and name in o and words:
+            value = words.pop(0)
+            o[name] = int(value) if name in ("runs", "starts", "cold", "rest") else (float(value), float(words.pop(0))) if name == "at" else value
+        elif "=" in word and not word.startswith("-"):
+            name, _, command = word.partition("=")
+            programs.append({"name": name, "command": command, "values": {}})
+        else:
+            raise Wrong(f"can't make sense of {word}; see --help")
+    if not programs or o["runs"] < 1:
+        raise Wrong("say what to measure: NAME=COMMAND")
+    return o, programs
+
+
+def main():
+    words = sys.argv[1:]
+    if not words or words[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    if words[0] == "--table":
+        print(table(read_back(words[1:])))
+        return
+    options, programs = arguments(words)
+    if warning := busy():
+        print(warning, file=sys.stderr)
+    stage = Stage(options)
+    about = machine(stage.driver)
+
+    def noting(program):
+        return lambda name, value: program["values"].setdefault(name, []).append(value)
+
+    def say(what):
+        print(what, file=sys.stderr, flush=True)
+
+    try:
+        if options["shots"]:
+            os.makedirs(options["shots"], exist_ok=True)
+        for p in programs:
+            p["machine"] = about
+            say(f"{p['name']}: a first run that doesn't count, for the caches")
+            shots = options["shots"] and os.path.join(options["shots"], p["name"])
+            find_full(p, stage, shots)
+            whole(p, stage, lambda name, value: None, 3, shots)
+        for i in range(options["runs"]):
+            for p in programs:
+                say(f"{p['name']}: run {i + 1} of {options['runs']}")
+                whole(p, stage, noting(p), options["rest"])
+        say(f"{options['starts']} starts and {options['cold']} cold ones each")
+        for name, count in (("first", options["starts"]), ("cold", options["cold"])):
+            for i in range(count):
+                for p in programs:
+                    if name == "cold":
+                        push_out(p)
+                    quick(p, stage, noting(p), name)
+    finally:
+        stage.end()
+    print(table(programs))
+    print()
+    for p in programs:
+        p["values"] = {k: [v if v is None else round(v, 2) for v in vs] for k, vs in p["values"].items()}
+        print("json " + json.dumps({k: v for k, v in p.items() if k != "files"}))
+    if warning := busy():
+        print(warning, file=sys.stderr)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Wrong as e:
+        sys.exit(f"measure: {e}")
+    except KeyboardInterrupt:
+        sys.exit(130)
