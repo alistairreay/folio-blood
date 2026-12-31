@@ -26,6 +26,8 @@ enum Doing {
     Lifting,
     Drawer,
     Sheet,
+    /// It holds a button, which says what it is for and does nothing after that.
+    Telling,
     Sweeping,
 }
 
@@ -40,8 +42,10 @@ pub struct Hand {
     y0: f64 = 0.0,
     x: f64 = 0.0,
     y: f64 = 0.0,
-    /// The finger that is on the screen, or -1 for the mouse.
+    /// The finger that is on the screen, or -1 for the mouse; and whether it has rested on something
+    /// that means nothing.
     finger: i32 = -1,
+    rested: bool = false,
     since: i64 = 0,
     rolls: Rolls = .Nothing,
     /// Where a slider was taken hold of.
@@ -239,6 +243,7 @@ pub fn press(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d:
     h.x0 = x
     h.y0 = y
     h.finger = finger
+    h.rested = false
     h.since = d.now
     h.over = f.under(x, y)
     points(mut f, mut h)
@@ -690,14 +695,26 @@ pub fn tick(mut f: folio.front.Front, mut h: Hand, k: folio.kit.Kit, mut d: foli
         for t in 0..f.halves[i].pane.trail.len() { on = f.halves[i].pane.trail[t].scroll.tick(seen) || on }
     }
     if h.finger >= 0 && rests(h) && d.now - h.since >= REST {
-        // In touch mode a file is lifted, and has its menu beside it.
+        // In touch mode a file is lifted, and has its menu beside it. A button without a glyph has
+        // said what it is for already, and can still be let go of.
+        if k.touch && is_button(h.over) { if folio.tips.tell(mut f, k.words, d.now) { h.doing = .Telling } else { h.rested = true }; return on }
         if k.touch && h.over is .File(i, w, row, _) { h.doing = .Lifting; activate(mut f, i); to_files(mut f, mut d); folio.lifted.lift(mut f, mut d, i, w, row, h.x, h.y) }
         else { h.doing = .Resting; menu(mut f, mut h, mut d, h.x, h.y) }
     }
     on
 }
 /// Whether nothing was done yet but to press. In a field that is so until text is being selected.
-priv fn rests(h: Hand) -> bool { h.doing == .Waiting || h.doing == .Marking && (h.x - h.x0).abs() + (h.y - h.y0).abs() < 8.0 }
+priv fn rests(h: Hand) -> bool { h.doing == .Waiting && !h.rested || h.doing == .Marking && (h.x - h.x0).abs() + (h.y - h.y0).abs() < 8.0 }
+/// Whether that is a button, and not a place with a menu.
+priv fn is_button(o: folio.front.Over) -> bool {
+    match o {
+        .File(_, _, _, _) | .Empty(_, _) | .Blank(_) | .Slider(_, _) | .Below(_) | .Nothing => false,
+        .Side(what, _) => what != 0 && what != folio.side.ROW,
+        .Bar(_, what, _) => what != folio.bar.PATH && what != folio.bar.SEARCH,
+        .Ask(what) => what != folio.foot.NAME,
+        _ => true,
+    }
+}
 /// When `tick` is due though nothing moves, or 0.
 pub fn due(h: Hand) -> i64 { if h.finger >= 0 && rests(h) { h.since + REST } else { 0 } }
 

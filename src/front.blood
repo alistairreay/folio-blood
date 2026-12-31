@@ -236,7 +236,7 @@ pub fn Front.arrange(mut f: Front, mut k: folio.kit.Kit, mut d: folio.desk.Desk,
     let whole = folio.scene.box(0.0, 0.0, wide, high)
     let form = folio.touch.form(k.touch, wide)
     if form != f.form { f.form = form; folio.drawer.formed(mut f, mut d); f.renew() }
-    if f.chooser { f.foot = folio.foot.height(k) }
+    if f.chooser { f.foot = f.ask.height(k, wide) }
     let top = k.at(60.0)
     let left = f.left(k)
     let n = f.halves.len().to_f64()

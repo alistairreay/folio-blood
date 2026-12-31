@@ -41,33 +41,41 @@ pub fn Foot.verb(o: Foot, w: folio.words.Words) -> str {
     w.tr(match o.request.mode { .Open => "Open", .Folder => "Choose", .Save | .SaveFiles => "Save" })
 }
 
-pub fn height(k: folio.kit.Kit) -> f64 { std.num.max(k.at(60.0), k.at(38.0) + 16.0) }
+/// Whether the name has a line of its own, over the buttons: beside them a phone has no room for it.
+priv fn Foot.is_stacked(o: Foot, k: folio.kit.Kit, wide: f64) -> bool { o.request.names() && folio.touch.form(k.touch, wide) == .Narrow }
+/// How high it is in a window of that width.
+pub fn Foot.height(o: Foot, k: folio.kit.Kit, wide: f64) -> f64 { std.num.max(k.at(60.0), k.tall(38.0) + 16.0) + (if o.is_stacked(k, wide) { k.tall(38.0) + 8.0 } else { 0.0 }) }
 
 /// Draws it into a layer of its own. `hover` is what the pointer is on, `keyed` whether the keyboard
 /// is in the bar: it is in the name then if there is one, and else on the button that answers.
 pub fn Foot.draw(mut o: Foot, mut l: folio.scene.Layer, mut k: folio.kit.Kit, whole: folio.scene.Box, hover: u32, keyed: bool) needs { folio.sys.Sys } {
     let t = k.theme.clone()
-    let b = folio.scene.box(0.0, whole.h - height(k), whole.w, height(k))
+    let b = folio.scene.box(0.0, whole.h - o.height(k, whole.w), whole.w, o.height(k, whole.w))
+    let stacked = o.is_stacked(k, whole.w)
     l.ground = t.ground
     l.at = folio.scene.ORIGIN
     l.box = l.area(b)
     l.fill(l.area(b), t.ground)
     l.fill(l.area(folio.scene.box(b.x, b.y, b.w, 1.0)), folio.theme.over(t.ground, t.ink, 0.12))
     l.lift()
-    let high = k.at(36.0)
+    let tall = k.tall(38.0)
+    let high = k.tall(36.0)
+    // The line of the buttons.
+    let c = b
+    if stacked { c.y += tall + 8.0; c.h -= tall + 8.0 }
     let right = b.w - 12.0
     let names = o.request.names()
     let all: [(u32, str, folio.controls.Tone); 2] = [(ANSWER, o.verb(k.words), .Primary), (CANCEL, k.tr("Cancel"), .Plain)]
     for (what, text, tone) in all {
         let w = folio.controls.button_width(mut k, text, tone)
-        let own = k.side(folio.scene.box(right - w, b.y + ((b.h - high) / 2.0).floor(), w, high), whole)
+        if stacked { w = std.num.min(w, ((b.w - 34.0) / 2.0).floor()) }
+        let own = k.side(folio.scene.box(right - w, c.y + ((c.h - high) / 2.0).floor(), w, high), whole)
         folio.controls.button(mut l, mut k, own, text, tone, folio.controls.State { hover: hover == what, keyed: keyed && !names && what == ANSWER })
         l.hit(l.area(own), what)
         right -= w + 10.0
     }
     if !names { return }
-    let tall = k.at(38.0)
-    let own = k.side(folio.scene.box(12.0, b.y + ((b.h - tall) / 2.0).floor(), right - 12.0, tall), whole)
+    let own = k.side(if stacked { folio.scene.box(12.0, b.y + 8.0, b.w - 24.0, tall) } else { folio.scene.box(12.0, b.y + ((b.h - tall) / 2.0).floor(), right - 12.0, tall) }, whole)
     folio.controls.field_box(mut l, mut k, own, keyed)
     l.hit(l.area(own), NAME)
     o.place = own.inset(12.0, 1.0)

@@ -28,6 +28,9 @@ fn words(f: folio.front.Front, w: folio.words.Words, over: folio.front.Over) -> 
     }
 }
 
+/// A finger holds the button: its words are due at once. Answers whether it has any.
+pub fn tell(mut f: folio.front.Front, w: folio.words.Words, now: i64) -> bool { f.rest = Rest { over: f.over, since: now - RESTS }; !words(f, w, f.over).is_empty() }
+
 /// Shows the words when it is time, and takes them away when the pointer is elsewhere or keys are
 /// used. Answers when to come back, or 0; and whether something is to be drawn.
 pub fn tend(mut f: folio.front.Front, w: folio.words.Words, now: i64) -> (i64, bool) {

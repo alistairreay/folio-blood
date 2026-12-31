@@ -232,7 +232,7 @@ fn App.ask_server(a: App, half: u64, q: folio.mounter.Question) -> folio.popup.D
 }
 /// Any program there is, those for the type first.
 fn App.ask_program(mut a: App, half: u64, path: str, mime: str) -> folio.popup.Dialog needs { folio.sys.Sys, std.sys.Env } {
-    let rows = folio.popup.Rows { all: [], high: a.kit.at(34.0) }
+    let rows = folio.popup.Rows { all: [], high: a.kit.tall(34.0) }
     for p in a.apps.all(a.types, mime) { rows.shown.push(rows.all.len()); rows.all.push((p.id.clone(), if p.is_default { a.kit.words.fill(a.kit.tr("%1 (default)"), [p.name.clone()]) } else { p.name.clone() })) }
     let ok = button(folio.popup.OK, a.kit.tr("Open"), .Primary)
     ok.off = rows.all.is_empty()
