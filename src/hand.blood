@@ -361,6 +361,7 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
         match h.over {
             .File(i, w, row, false) => { activate(mut f, i); to_files(mut f, mut d); folio.picking.tap(mut f, mut d, i, w, row); return },
             .Empty(i, w) => { activate(mut f, i); to_files(mut f, mut d); folio.picking.tap_beside(mut f, mut d, i, w); return },
+            .Ask(folio.foot.NAME) => { foot_press(mut f, mut h, mut k, d.now); h.doing = .Nothing; return },
             _ => {},
         }
     }
