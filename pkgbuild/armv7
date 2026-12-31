@@ -57,15 +57,16 @@ cp "blood-$version"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} tree/fo
 
 if [ "${1:-}" = test ]; then
     # The compiler runs what it has linked, so what it links is a script that
-    # starts the emulator.
-    rm -rf ran
-    mkdir ran
-    cat > bin/test-clang <<END
+    # starts the emulator. It stays out of bin, where the compiler looks for a
+    # linker when it builds the package, too.
+    rm -rf ran emulated
+    mkdir ran emulated
+    cat > emulated/clang <<END
 #!/bin/sh
-case "\$*" in *-print-prog-name=ld.lld*) echo "$work/bin/ld.lld"; exit ;; esac
+case "\$*" in *-print-prog-name=ld.lld*) echo "$work/emulated/ld.lld"; exit ;; esac
 exec "$work/bin/$triple-clang" "\$@"
 END
-    cat > bin/ld.lld <<END
+    cat > emulated/ld.lld <<END
 #!/bin/bash
 $(command -v ld.lld) "\$@" || exit
 for a in "\$@"; do [ "\${before:-}" = -o ] && out=\$a; before=\$a; done
@@ -76,8 +77,8 @@ chmod +x "\$kept"
 printf '#!/bin/sh\nexec $(command -v qemu-arm) -cpu cortex-a9 -L $root "%s" "\$@"\n' "\$kept" > "\$out"
 chmod +x "\$out"
 END
-    chmod +x bin/test-clang bin/ld.lld
-    export BLOOD_CC="$work/bin/test-clang" BLOOD_NATIVE_TARGET=linux-armv7 BLOOD_CPU=cortex-a9 BLOOD_TEST_TIMEOUT_MS=120000
+    chmod +x emulated/clang emulated/ld.lld
+    export BLOOD_CC="$work/emulated/clang" BLOOD_NATIVE_TARGET=linux-armv7 BLOOD_CPU=cortex-a9 BLOOD_TEST_TIMEOUT_MS=120000
     cd tree/folio
     # Two tests see how a program fails to start, which the emulator hides. One
     # goes down two thousand folders, where the emulator takes minutes. One
@@ -87,14 +88,15 @@ END
     [ "${#tests[@]}" -gt 100 ] || { echo "only ${#tests[@]} tests found" >&2; exit 1; }
     pick=()
     for test in "${tests[@]}"; do pick+=(-k "$test"); done
-    exec "$blood" test --exact "${pick[@]}"
+    # Compiled for speed, as the package is: that is where 32 bits have gone wrong.
+    exec "$blood" test --release --exact "${pick[@]}"
 fi
 
 (cd tree/folio && BLOOD_CC="$work/bin/$triple-clang" "$blood" build -o folio --target linux-armv7 --cpu cortex-a9 --opt 2 --lto full --strip-blame)
 
 # The package, laid out by the PKGBUILD.
 . "$src/pkgbuild/PKGBUILD"
-said=$(qemu-arm -cpu cortex-a9 -L "$root" tree/folio/folio --version)
+said=$(qemu-arm -cpu cortex-a9 -L "$root" tree/folio/folio --version) || true
 [ "$said" = "folio $pkgver" ] || { echo "it says: $said" >&2; exit 1; }
 srcdir=$work/tree
 pkgdir=$work/package

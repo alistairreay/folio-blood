@@ -46,8 +46,11 @@ a screen and without a GPU: OpenGL was imitated by Mesa there. The program for
 nothing about how fast it is. Nobody has seen the port yet
 
 - on a third iPad, or any other ARM device,
-- with a real GPU,
+- with a real GPU: what OpenGL drew was compared with the software's pictures off
+  the screen, and never shown by a compositor,
 - with fingers on a real screen,
+- with a real USB stick: drives were formatted and burned through the real UDisks,
+  but they were files that looked like sticks,
 - under Hyprland, or with the real xdg-desktop-portal between it and another program.
 
 ## Install
@@ -148,7 +151,6 @@ Sway: it types, drags, answers questions, and looks at what became of the files.
 [docs/parity.md](docs/parity.md) has them all. The ones to know:
 
 - Wayland only. The original also runs on X11, through Qt.
-- Screen readers find nothing in it. The original gives its controls names for them.
 - On a touch screen a tap opens, a swipe scrolls, and a finger that rests opens the
   menu. In the original a tap opens the menu and a swipe doesn't scroll a list.
 - Emptying the trash and deleting for good follow no links and don't go into other
