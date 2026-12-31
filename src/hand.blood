@@ -288,7 +288,7 @@ pub fn cancel(mut f: folio.front.Front, mut h: Hand) {
     f.touch()
 }
 
-pub fn number(f: folio.front.Front) -> u64 { f.halves[f.active].pane.here.number }
+pub fn number(f: folio.front.Front) -> u64 { f.halves[f.active].pane.id }
 priv fn activate(mut f: folio.front.Front, i: u64) { if f.active != i { leave_bar(mut f); f.active = i; f.touch() } }
 /// The keyboard goes to the files. What was typed over them stays only if it still narrows them.
 pub fn to_files(mut f: folio.front.Front, mut d: folio.desk.Desk) { f.focus = .Files; leave_bar(mut f); f.touch() }
@@ -349,10 +349,10 @@ priv fn click(mut f: folio.front.Front, mut h: Hand, mut k: folio.kit.Kit, mut d
         .Banner(i, what, n) if now == h.over => match what {
             folio.front.DISMISS => { f.halves[i].pane.say(folio.words.nothing()) },
             folio.front.FOLD => { f.halves[i].unfolded = !f.halves[i].unfolded; f.touch() },
-            folio.front.CANCEL => d.wants.push(.Do(f.halves[i].pane.here.number, .Cancel)),
-            folio.front.CLEAR => d.wants.push(.Do(f.halves[i].pane.here.number, .ClearQueue)),
-            folio.front.DEQUEUE => d.wants.push(.Do(f.halves[i].pane.here.number, .Dequeue(n.to_u64()))),
-            folio.front.EMPTY => d.wants.push(.Do(f.halves[i].pane.here.number, .AskEmpty)),
+            folio.front.CANCEL => d.wants.push(.Do(f.halves[i].pane.id, .Cancel)),
+            folio.front.CLEAR => d.wants.push(.Do(f.halves[i].pane.id, .ClearQueue)),
+            folio.front.DEQUEUE => d.wants.push(.Do(f.halves[i].pane.id, .Dequeue(n.to_u64()))),
+            folio.front.EMPTY => d.wants.push(.Do(f.halves[i].pane.id, .AskEmpty)),
             _ => {},
         },
         .Foot(what) if now == h.over => foot(mut f, mut d, what),

@@ -11,6 +11,8 @@ pub enum Choice {
     OpenWith { path: str, app: str },
     OpenOther { path: str, mime: str },
     Burn { path: str, identity: str, name: str },
+    /// The same, confirmed.
+    Burnt { path: str, identity: str },
     Format { root: str },
     /// Something a plugin does with files, and to which of its targets.
     Plugin { plugin: str, action: str, paths: Vec<str>, target: str },

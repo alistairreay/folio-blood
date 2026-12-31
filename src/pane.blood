@@ -36,7 +36,7 @@ pub struct Column {
 @derive(Copy, Eq)
 pub struct Drawn { pub version: u64 = 0, pub from: u64 = 0, pub end: u64 = 0, pub hover: i64 = -1, pub arrow: bool = false, pub drop: i64 = -1, pub look: u64 = 0, pub wide: i32 = 0 }
 
-priv fn Column.new(mut d: folio.desk.Desk) -> Column { let c = Column { number: d.number() }; c.folder.language = d.language.clone(); c.folder.trash = d.trash.clone(); c }
+priv fn Column.new(mut d: folio.desk.Desk) -> Column { let c = Column { number: d.number() }; c.folder.language = d.language.clone(); c.folder.trash = d.trash.clone(); c.folder.home = d.trashes.clone(); c.folder.data = d.data.clone(); c }
 
 pub struct Pane {
     /// Tells it from all other panes, wherever its columns go.
@@ -110,6 +110,9 @@ priv fn Pane.go(mut p: Pane, mut d: folio.desk.Desk, path: str, record: bool, ar
     p.arrival = arrival
     d.settings.refresh()
     p.here.folder.items = items_of(d, clean)
+    p.here.folder.also = []
+    if clean == d.trash { if d.trashes is .Some(home) { for t in folio.ops.trash_dirs(home) { if "$t/files" != clean { p.here.folder.also.push("$t/files") } } } }
+    if clean == folio.folder.RECENT { let kept = folio.text.parent_of(folio.recent.file(d.data)); let _ = folio.sys.make_dirs(kept); p.here.folder.also = [kept] }
     p.here.folder.go(clean, d.settings.sort_of(clean), d.settings.folders_first(), d.now, mut d.cache)
     p.here.scroll.stop()
     p.lead(mut d)
@@ -177,10 +180,39 @@ priv fn Pane.pick(mut p: Pane) {
 /// Selects a file once the folder's list has it.
 pub fn Pane.expect(mut p: Pane, name: str) { p.pending = name.clone(); p.arrival = .Picked }
 
+/// Something was made in a folder: it is selected, here or in a folder opened in place.
+pub fn Pane.pick_made(mut p: Pane, folder: str, name: str) {
+    let row = p.here.folder.row_of(folio.text.join(folder, name))
+    if folder == p.path() { if row >= 0 { p.select(row, false) } else { p.expect(name) } }
+    else if row >= 0 { p.select(row, false) }
+}
+/// Files came or went somewhere: what folders say of their contents may be wrong.
+pub fn Pane.recount(mut p: Pane) {
+    p.here.folder.count_folders(true)
+    if !p.inside.folder.path.is_empty() { p.inside.folder.count_folders(true) }
+    for i in 0..p.trail.len() { if p.trail[i].folder.count() > 0 { p.trail[i].folder.count_folders(true) } }
+}
+/// A plugin's view lists other things now.
+pub fn Pane.relist(mut p: Pane, d: folio.desk.Desk) {
+    if !folio.folder.is_plugin_view(p.path()) { return }
+    let items = items_of(d, p.path())
+    p.here.folder.items = items
+    p.here.folder.reload(d.now)
+}
+/// The language is another one, and with it the order of names.
+pub fn Pane.speak(mut p: Pane, d: folio.desk.Desk) {
+    speak(mut p.here, d)
+    speak(mut p.inside, d)
+    for i in 0..p.trail.len() { speak(mut p.trail[i], d) }
+}
+priv fn speak(mut c: Column, d: folio.desk.Desk) { c.folder.language = d.language.clone(); c.folder.home = d.trashes.clone(); if c.folder.loading || c.folder.count() > 0 { c.folder.reload(d.now) } }
+/// The pane goes, and nothing it asked for is needed.
+pub fn Pane.close(mut p: Pane, mut d: folio.desk.Desk) { for i in 0..p.trail.len() { drop(mut d, p.trail[i]) }; drop(mut d, p.here); drop(mut d, p.inside) }
+
 /// Opens what is at a path: a folder here, a file in its program.
 pub fn Pane.open(mut p: Pane, mut d: folio.desk.Desk, path: str) needs { folio.sys.Sys } {
     if folio.folder.is_view(path) || path.starts_with("/") && folio.sys.is_dir(path) { p.navigate(mut d, path); return }
-    d.wants.push(.Open(p.here.number, path.clone()))
+    d.wants.push(.Open(p.id, path.clone()))
 }
 
 pub fn Pane.set_sort(mut p: Pane, mut d: folio.desk.Desk, sort: folio.listing.Sort) needs { folio.sys.Sys } {
