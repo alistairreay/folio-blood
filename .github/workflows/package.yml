@@ -63,10 +63,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install the cross compiler
+      - name: Install the cross compiler, and what the tests want
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld zstd libarchive-tools qemu-user gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+          sudo apt-get install -y --no-install-recommends clang lld zstd libarchive-tools qemu-user gcc-arm-linux-gnueabihf libc6-dev-armhf-cross \
+            fontconfig fonts-dejavu-core shared-mime-info
 
       - name: Run the tests, under emulation
         run: pkgbuild/armv7 test
