@@ -75,6 +75,13 @@ priv fn look(mut f: folio.front.Front, x: f64, y: f64) {
     if !is_list(over) || !is_list(f.over) { f.touch() }
     f.over = over
 }
+/// Looks again after something was drawn: other things may be under a pointer that rests. Answers
+/// whether they are.
+pub fn settle(mut f: folio.front.Front, h: Hand) -> bool {
+    let was = f.over
+    if h.doing == .Nothing && !f.keyboard && was != .Nothing { look(mut f, h.x, h.y) }
+    f.over != was
+}
 priv fn is_list(o: folio.front.Over) -> bool { match o { .File(_, _, _, _) => true, .Empty(_, _) => true, .Slider(_, _) => true, .Nothing => true, _ => false } }
 
 /// How the pointer looks where it is.

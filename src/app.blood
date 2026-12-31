@@ -192,7 +192,8 @@ pub fn App.draw(mut a: App, i: u64) needs { folio.sys.Sys, folio.gpu.Gl } {
     a.wins[i].dirty = moves
     a.wins[i].front.arrange(mut a.kit, mut a.desk, a.wins[i].wide.to_f64(), a.wins[i].high.to_f64(), a.wins[i].scale)
     a.wins[i].front.draw(mut a.kit, mut a.desk)
-    // What files are held over may have moved, or be something else.
+    // What the pointer or files are held over may have moved, or be something else.
+    if folio.hand.settle(mut a.wins[i].front, a.wins[i].hand) { a.wins[i].dirty = true }
     if a.drag.window == a.wins[i].id { a.aim(i) }
     a.wins[i].show(mut a.kit.ink, mut a.gpu)
     let typing: Option<(i32, i32, i32, i32)> = if a.wins[i].front.caret() is .Some(b) { .Some((b.x.to_i32(), b.y.to_i32(), b.w.to_i32(), b.h.to_i32())) } else { .None }
