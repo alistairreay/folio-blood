@@ -32,19 +32,42 @@ FreeType, xkbcommon, EGL, GBM and OpenGL ES are opened with `dlopen` when someth
 | `dialogs` | Opens a window for each request, and answers it |
 | `scene` | A window as retained layers, and what changed in them |
 | `ink`, `raster`, `shaping`, `ligatures`, `pictures` | Text, icons and pictures, as masks and pixels all windows share |
-| `gpu`, `soft` | Two painters for the same scene |
+| `lists` | The rows of a folder, in blocks |
+| `gpu`, `soft`, `lift` | Two painters for the same scene, and lists on surfaces of their own |
 
 ## A frame
 
-A window is about a dozen layers: the bar at the top, the sidebar, each folder, a menu. A layer
-keeps what was drawn into it, in coordinates of its own contents. Only a layer whose contents
-changed is drawn again. Scrolling changes one thing, where its contents begin.
+A window is made of layers: the bar at the top, the sidebar, each folder, a menu. A layer keeps
+what was drawn into it, in coordinates of its own contents. Only a layer whose contents changed is
+drawn again. Scrolling changes one thing, where its contents begin.
+
+The rows of a folder are in five layers, each a block half as high as the view (`lists`). Blocks in
+sight are drawn when they are needed, others ahead of that, no more than one in a frame. So there is
+never much to do at once, however long the list.
 
 - With OpenGL ES each layer has a vertex buffer that stays with the driver. A scrolled frame sends
-  one offset for each layer and draws from the buffers as they are. No vertices are sent, no text is
-  measured and no pixel is touched by the processor.
-- Without it, a buffer of shared memory remembers what it shows. Rows that only moved are moved, and
-  just the strip that came into sight is painted.
+  one offset for each layer and draws from the buffers as they are; about one in twelve also sends
+  the vertices of a new block. `gpu` is written for tile-based chips such as the PowerVR SGX: it
+  clears first, draws what is opaque without blending, has a program without branches for each of
+  three kinds of things, passes texture coordinates on unchanged, and uploads before the first draw.
+  Large pictures are uploaded a few at a time.
+- Without it, a list that is scrolled gets surfaces of its own on the window, one for each block,
+  whose buffers hold more than is in sight (`lift`). A scrolled frame says where they are and what
+  part of them shows (`wl_subsurface.set_position`, `wp_viewport.set_source`), and the compositor has
+  the pixels already. Before anything is drawn over the list, and two seconds after it stood still,
+  it goes back into the window's buffer and the memory is given back.
+- Where that can't be, as with a scale of 1.5 or without these protocols, the window's buffers
+  remember what they show. Rows that only moved are moved, and just the strip that came into sight
+  is painted.
+
+A frame is drawn when the compositor says that the last one was shown (`wl_surface.frame`), and one
+more ahead of that. What moves by itself is drawn where it will be when the frame is seen. There are
+no timers for it, and nothing is sent while nothing changes. How fast a list was thrown comes from
+the times in the touch events, not from when they were read.
+
+`folio --bench SECONDS FOLDER` scrolls a folder by itself in each view, first steadily, then with
+flicks, with each painter that works, and prints what the frames cost. It needs no other program and
+finds the compositor when it is started over ssh.
 
 ## Rules for the modules behind the window
 
