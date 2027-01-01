@@ -25,7 +25,7 @@ where this port has it, and how anyone knows that it works.
   something between UDisks and the port made look like USB sticks.
 
 None of this was done on a real GPU, a real touch screen, Hyprland or an ARM device. Only scrolling was
-measured on a third iPad, with its GPU: see
+measured on an iPad 3, with its GPU: see
 [what nobody has seen](#what-nobody-has-seen).
 
 ## Windows and views
@@ -248,8 +248,8 @@ with the made-up ones, which carry no serial number of their own.
 
 Until someone tries it there, this is not known to work:
 
-- most of it on a third iPad, or any ARM device. There `folio --bench` scrolled the three views under labwc
-  ([the numbers](../README.md#on-a-third-ipad)), and nothing else was reported. The program for ARMv7, compiled for
+- most of it on an iPad 3, or any ARM device. There `folio --bench` scrolled the three views under labwc
+  ([the numbers](../README.md#on-an-ipad-3)), and nothing else was reported. The program for ARMv7, compiled for
   speed, passed the tests in an emulated Cortex-A9, but for four that the emulator can't run. It drew the same picture
   there, pixel by pixel, as on x86-64; only pictures shown at half their size are shrunk in another way, since the usual
   one crashes on 32 bits;

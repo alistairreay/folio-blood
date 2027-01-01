@@ -3,7 +3,12 @@
 A port of [Folio](https://github.com/omacom/folio), Omarchy's file manager, from
 Qt Quick and C++ to [Blood](https://github.com/anomalyco/blood). It exists for
 machines on which every megabyte and every millisecond counts, above all the
-third iPad.
+iPad 3.
+
+<p>
+  <img width="480" alt="Folio in Blood grid view running on an iPad 3" src="screenshots/folio-grid.png" />
+  <img width="280" alt="Folio in Blood touch mode in portrait orientation" src="screenshots/folio-touch.png" />
+</p>
 
 It uses no toolkit. It speaks the protocols of Wayland and D-Bus itself, and draws
 in software or with the GPU, whichever suits the machine. A list that is scrolled
@@ -48,9 +53,9 @@ Touch mode was off, and there was no touchscreen.
 [docs/measuring.md](docs/measuring.md) says what each number means and where it
 misleads; `tools/measure` makes the table on your own machine.
 
-### On a third iPad
+### On an iPad 3
 
-It scrolls at 60 pictures a second there, **if the display's driver shows a picture at
+It scrolls at 60 frames a second there, **if the display's driver shows a picture at
 every refresh**. `folio --bench` on the device (PowerVR SGX543MP4, Omarchy A with labwc,
 2048 by 1472 pixels), in `/usr/bin` with its 2,465 files, drawn by the GPU:
 
@@ -75,7 +80,7 @@ The original was not measured on the iPad.
 machine without a screen and without a GPU. Nobody has reported yet how the port does
 
 - with fingers on a real screen: the bench moves everything by itself, and touch mode was
-  only played with made-up fingers,
+  only tested with simulated touch input,
 - with touch mode on that iPad: these numbers are older. `folio --bench` now also slides
   the sidebar and the details, in a window narrow enough for them,
 - with a real USB stick: drives were formatted and burned through the real UDisks,
@@ -105,8 +110,16 @@ in `~/.config/folio/folio.conf` decides it for you.
 
 ## Install
 
-There is no release yet, so nothing to download. On Omarchy, or any Arch Linux, on
-x86-64, and on aarch64, where nobody has tried it:
+On Omarchy, or any Arch Linux, x86-64:
+
+    curl -LO https://github.com/alistairreay/folio-blood/releases/latest/download/folio-blood-x86_64.pkg.tar.zst
+    sudo pacman -U folio-blood-x86_64.pkg.tar.zst
+
+On aarch64 the same with `folio-blood-aarch64.pkg.tar.zst`, and on 32-bit ARM
+(ARMv7 with NEON, such as the iPad 3) with `folio-blood-armv7h.pkg.tar.zst`.
+The checksums are in `SHA256SUMS` beside them in
+[Releases](https://github.com/alistairreay/folio-blood/releases). To compile it
+yourself on x86-64 or aarch64:
 
     git clone https://github.com/alistairreay/folio-blood
     cd folio-blood/pkgbuild
